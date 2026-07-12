@@ -1,4 +1,5 @@
 import { PrismaClient } from "@prisma/client";
+import { replaceOpenKeyInfoDraft } from "../src/lib/key-info-lifecycle.mjs";
 
 const prisma = new PrismaClient();
 const shouldFix = process.argv.includes("--fix");
@@ -144,6 +145,8 @@ async function main() {
   const papers = await prisma.paper.findMany({
     select: {
       id: true,
+      userId: true,
+      workspaceId: true,
       title: true,
       abstract: true,
       keywords: true,
@@ -155,7 +158,9 @@ async function main() {
       theoreticalBases: true,
       keyInfoExtractions: {
         select: { id: true, resultJson: true, status: true },
+        where: { status: { in: ["confirmed", "pending", "needs_review"] } },
         orderBy: { createdAt: "desc" },
+        take: 2,
       },
     },
   });
@@ -173,13 +178,11 @@ async function main() {
       }
     }
 
-    if (shouldFix && Object.keys(updates).length) {
-      await prisma.paper.update({ where: { id: paper.id }, data: updates });
-    }
-
-    for (const extraction of paper.keyInfoExtractions) {
-      const payload = safeParseJson(extraction.resultJson);
-      let payloadChanged = false;
+    const extraction = paper.keyInfoExtractions.find((item) => item.status === "pending" || item.status === "needs_review") ?? paper.keyInfoExtractions.find((item) => item.status === "confirmed");
+    let payloadChanged = false;
+    let payload = {};
+    if (extraction) {
+      payload = safeParseJson(extraction.resultJson);
       for (const field of ["researchMethods", "dataSources", "coreVariables", "theoreticalBases"]) {
         const before = clean(payload[field], 180);
         const repaired = repairField(field, payload[field], context);
@@ -189,15 +192,20 @@ async function main() {
           changes.push({ paperId: paper.id, title: paper.title, field: `keyInfo.${field}`, before, after: repaired.value, reason: repaired.reason });
         }
       }
-      if (shouldFix && payloadChanged) {
-        await prisma.keyInfoExtraction.update({
-          where: { id: extraction.id },
-          data: {
-            resultJson: JSON.stringify(payload),
-            status: extraction.status === "confirmed" ? "pending" : extraction.status,
-          },
-        });
-      }
+    }
+
+    if (shouldFix && payloadChanged) {
+      await replaceOpenKeyInfoDraft(prisma, {
+        userId: paper.userId,
+        workspaceId: paper.workspaceId,
+        paperId: paper.id,
+        resultJson: JSON.stringify(payload),
+        status: "needs_review",
+        supersedeConfirmed: Object.keys(updates).length > 0 || extraction?.status === "confirmed",
+        mutate: Object.keys(updates).length ? (tx) => tx.paper.update({ where: { id: paper.id }, data: updates }) : undefined,
+      });
+    } else if (shouldFix && Object.keys(updates).length) {
+      await prisma.paper.update({ where: { id: paper.id }, data: updates });
     }
   }
 

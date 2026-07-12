@@ -1,4 +1,5 @@
 import { PrismaClient } from "@prisma/client";
+import { replaceOpenKeyInfoDraft } from "../src/lib/key-info-lifecycle.mjs";
 
 const prisma = new PrismaClient();
 const shouldFix = process.argv.includes("--fix");
@@ -101,10 +102,13 @@ async function main() {
   const papers = await prisma.paper.findMany({
     select: {
       id: true,
+      userId: true,
+      workspaceId: true,
       title: true,
       keyInfoExtractions: {
+        where: { status: { in: ["confirmed", "pending", "needs_review"] } },
         orderBy: { createdAt: "desc" },
-        take: 1,
+        take: 2,
         select: { id: true, resultJson: true, status: true },
       },
       ...Object.fromEntries(fields.map((field) => [field, true])),
@@ -114,7 +118,7 @@ async function main() {
   const changes = [];
   for (const paper of papers) {
     const paperUpdates = {};
-    const extraction = paper.keyInfoExtractions?.[0];
+    const extraction = paper.keyInfoExtractions.find((item) => item.status === "pending" || item.status === "needs_review") ?? paper.keyInfoExtractions.find((item) => item.status === "confirmed");
     const payload = parseJson(extraction?.resultJson);
     let payloadChanged = false;
 
@@ -140,17 +144,15 @@ async function main() {
       });
     }
 
-    if (shouldFix && Object.keys(paperUpdates).length) {
-      await prisma.paper.update({ where: { id: paper.id }, data: paperUpdates });
-    }
-
-    if (shouldFix && extraction?.id && payloadChanged) {
-      await prisma.keyInfoExtraction.update({
-        where: { id: extraction.id },
-        data: {
-          status: "pending",
-          resultJson: JSON.stringify(payload),
-        },
+    if (shouldFix && payloadChanged) {
+      await replaceOpenKeyInfoDraft(prisma, {
+        userId: paper.userId,
+        workspaceId: paper.workspaceId,
+        paperId: paper.id,
+        resultJson: JSON.stringify(payload),
+        status: "needs_review",
+        supersedeConfirmed: true,
+        mutate: Object.keys(paperUpdates).length ? (tx) => tx.paper.update({ where: { id: paper.id }, data: paperUpdates }) : undefined,
       });
     }
   }

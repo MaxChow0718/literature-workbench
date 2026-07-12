@@ -297,14 +297,17 @@ function toHealthPaper(paper: HealthPaperRecord) {
 
 function extractKeyInfoSuggestionFields(extractions: Array<{ resultJson: string; status: string }>) {
   const fields = new Set<string>();
-  for (const extraction of extractions) {
-    const payload = parseJsonRecord(extraction.resultJson);
-    const sourceRecord = parseRecord(payload.sources);
-    for (const field of ["researchTopic", "researchMethods", "mainFindings", "mainArguments", "theoreticalBases", "dataSources", "researchGaps", "futureDirections"]) {
-      const source = parseRecord(sourceRecord[field]);
-      const value = cleanSuggestionText(payload[field] ?? source.suggestion ?? source.value);
-      if (value) fields.add(field);
-    }
+  const extraction =
+    extractions.find((item) => item.status === "pending" || item.status === "needs_review") ??
+    extractions.find((item) => item.status === "confirmed");
+  if (!extraction) return [];
+
+  const payload = parseJsonRecord(extraction.resultJson);
+  const sourceRecord = parseRecord(payload.sources);
+  for (const field of ["researchTopic", "researchMethods", "mainFindings", "mainArguments", "theoreticalBases", "dataSources", "researchGaps", "futureDirections"]) {
+    const source = parseRecord(sourceRecord[field]);
+    const value = cleanSuggestionText(payload[field] ?? source.suggestion ?? source.value);
+    if (value) fields.add(field);
   }
   return Array.from(fields);
 }

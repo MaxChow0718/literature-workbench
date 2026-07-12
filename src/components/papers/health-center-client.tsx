@@ -89,7 +89,7 @@ type CleanupResponse = {
     id: string;
     label: string;
     reason: string;
-    action: "clear_field" | "delete";
+    action: "clear_field" | "delete" | "reject";
     field?: string;
   }>;
   reviewReminder: string;
@@ -560,7 +560,9 @@ function CleanupResultPanel({ result, cleaning, onApply, onPreview }: { result: 
                   <span className="font-semibold text-[#18212f]">{issue.label}</span>
                 </div>
                 <p className="mt-1 text-[#667085]">{issue.reason}</p>
-                <p className="mt-1 text-xs text-[#92400e]">处理方式：{issue.action === "clear_field" ? "清空可重新生成的派生字段" : "删除未确认的低质候选"}</p>
+                <p className="mt-1 text-xs text-[#92400e]">
+                  处理方式：{issue.action === "clear_field" ? "清空派生字段；涉及 KeyInfo 时同步失效对应版本" : issue.action === "reject" ? "拒绝 KeyInfo 草稿并同步关闭 AI 建议" : "删除未确认的低质候选"}
+                </p>
               </div>
             ))}
             {result.issues.length > 8 ? <div className="text-xs text-[#667085]">其余 {result.issues.length - 8} 项已折叠，执行清理会按同样规则处理。</div> : null}

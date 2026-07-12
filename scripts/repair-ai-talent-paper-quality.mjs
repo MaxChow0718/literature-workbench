@@ -1,4 +1,5 @@
 import { PrismaClient } from "@prisma/client";
+import { confirmKeyInfoVersionInTransaction } from "../src/lib/key-info-lifecycle.mjs";
 
 const prisma = new PrismaClient();
 const shouldFix = process.argv.includes("--fix");
@@ -154,7 +155,7 @@ function buildSource(field, suggestion) {
 async function main() {
   const paper = await prisma.paper.findFirst({
     where: { title: { contains: targetTitle } },
-    include: { keyInfoExtractions: { orderBy: { createdAt: "desc" }, take: 1 } },
+    include: { keyInfoExtractions: { where: { status: { in: ["confirmed", "pending", "needs_review"] } }, orderBy: { createdAt: "desc" }, take: 1 } },
   });
   if (!paper) {
     console.log(JSON.stringify({ found: false, message: "target paper not found" }, null, 2));
@@ -195,7 +196,14 @@ async function main() {
   if (shouldFix) {
     await prisma.$transaction(async (tx) => {
       await tx.paper.update({ where: { id: paper.id }, data: paperData });
-      if (latest) await tx.keyInfoExtraction.update({ where: { id: latest.id }, data: { resultJson: JSON.stringify(payload), status: "confirmed", confirmedAt: new Date() } });
+      if (latest) {
+        await confirmKeyInfoVersionInTransaction(tx, {
+          userId: paper.userId,
+          paperId: paper.id,
+          extractionId: latest.id,
+          resultJson: JSON.stringify(payload),
+        });
+      }
       for (const [field, content] of Object.entries(sources)) {
         if (!["mainFindings", "mainArguments", "researchGaps", "quotableStatements"].includes(field)) continue;
         const exists = await tx.excerpt.findFirst({ where: { paperId: paper.id, content }, select: { id: true } });

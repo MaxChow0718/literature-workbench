@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { getDefaultUserId } from "@/lib/bootstrap";
 import { aiService } from "@/lib/ai-service";
 import { prisma } from "@/lib/prisma";
+import { replaceOpenKeyInfoDraft } from "@/lib/key-info-lifecycle.mjs";
 import { assessTextQuality, cleanExtractedText, safeCleanValue } from "@/lib/text-quality";
 
 export const runtime = "nodejs";
@@ -20,7 +21,6 @@ export async function POST(request: Request) {
   const requestedIds = Array.isArray(body.paperIds) ? body.paperIds.filter((id: unknown) => typeof id === "string" && id.trim()) : [];
   const limit = Math.max(1, Math.min(Number(body.limit || 8), 12));
   const offset = Math.max(0, Number(body.offset || 0));
-  const clearOld = body.clearOld !== false;
   const includeWeakText = Boolean(body.includeWeakText);
 
   const papers = await prisma.paper.findMany({
@@ -60,19 +60,6 @@ export async function POST(request: Request) {
       continue;
     }
 
-    if (clearOld) {
-      await prisma.$transaction([
-        prisma.keyInfoExtraction.updateMany({
-          where: { userId, paperId: paper.id, status: "pending" },
-          data: { status: "superseded" },
-        }),
-        prisma.aiSuggestion.updateMany({
-          where: { userId, paperId: paper.id, type: "key_info_extraction", status: "pending" },
-          data: { status: "superseded" },
-        }),
-      ]);
-    }
-
     const keyInfo = await aiService.extractKeyInfoFromPaper({
       title: paper.title,
       keywords: paper.keywords || undefined,
@@ -88,27 +75,15 @@ export async function POST(request: Request) {
       generatedBy: "batch_rebuild_key_info",
     });
 
-    const extraction = await prisma.keyInfoExtraction.create({
-      data: {
-        userId,
-        workspaceId: paper.workspaceId,
-        paperId: paper.id,
-        resultJson,
-        status: "pending",
-        aiGenerated: true,
-      },
-    });
-
-    await prisma.aiSuggestion.create({
-      data: {
-        userId,
-        workspaceId: paper.workspaceId,
-        paperId: paper.id,
-        type: "key_info_extraction",
+    const { extraction } = await replaceOpenKeyInfoDraft(prisma, {
+      userId,
+      workspaceId: paper.workspaceId,
+      paperId: paper.id,
+      resultJson,
+      suggestion: {
         content: resultJson,
         reason: "批量重建生成的新精读候选。请进入文献详情页核对、采用、修改或标记需补证据。",
         sourceText: safeCleanValue(sourceText, "", 1400),
-        status: "pending",
       },
     });
 

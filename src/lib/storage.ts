@@ -2,7 +2,9 @@ import { mkdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 
-export const pdfStorageDir = path.join(process.cwd(), "storage", "pdfs");
+export const pdfStorageDir = process.env.WORKBENCH_STORAGE_ROOT
+  ? path.resolve(process.env.WORKBENCH_STORAGE_ROOT)
+  : path.join(process.cwd(), "storage", "pdfs");
 
 export async function ensurePdfStorage() {
   await mkdir(pdfStorageDir, { recursive: true });

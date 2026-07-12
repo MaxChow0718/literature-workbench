@@ -4,9 +4,9 @@ import { aiService, type KeyInfo } from "@/lib/ai-service";
 import { runPdfOcr } from "@/lib/ocr-service";
 import { splitAuthors, syncPaperAuthors } from "@/lib/papers";
 import { prisma } from "@/lib/prisma";
-import { assessTextQuality, choosePaperTitle, cleanExtractedText, extractMetadataFromText, isUsefulMetadataTitle, safeCleanValue } from "@/lib/text-quality";
-import { isReliableInsight } from "@/lib/paper-insights";
+import { assessTextQuality, choosePaperTitle, cleanExtractedText, extractMetadataFromText, isUsefulMetadataTitle } from "@/lib/text-quality";
 import { sanitizeJournalForPaper } from "@/lib/metadata-quality";
+import { replaceOpenKeyInfoDraft } from "@/lib/key-info-lifecycle.mjs";
 
 export const runtime = "nodejs";
 
@@ -73,20 +73,11 @@ export async function POST(request: Request, context: Context) {
       aiService.extractKeyInfoFromPaper({ text: sourceTextForAi, title: shouldRepairTitle ? title : paper.title, keywords: metadata.keywords || paper.keywords || undefined }),
     ]);
 
-    await prisma.keyInfoExtraction.updateMany({
-      where: { userId, paperId: id, status: "pending" },
-      data: { status: "superseded" },
-    });
-
-    await prisma.keyInfoExtraction.create({
-      data: {
-        userId,
-        workspaceId,
-        paperId: id,
-        resultJson: JSON.stringify(keyInfo),
-        status: "pending",
-        aiGenerated: true,
-      },
+    await replaceOpenKeyInfoDraft(prisma, {
+      userId,
+      workspaceId,
+      paperId: id,
+      resultJson: JSON.stringify(keyInfo),
     });
 
     await prisma.note.create({
@@ -111,8 +102,8 @@ export async function POST(request: Request, context: Context) {
 
   const updated = await prisma.paper.update({
     where: { id },
-      data: {
-        title: shouldRepairTitle ? title : paper.title,
+    data: {
+      title: shouldRepairTitle ? title : paper.title,
       pdfText: shouldUseOcrAsFullText ? cleanedText : paper.pdfText,
       extractedText: shouldUseOcrAsFullText ? cleanedText : paper.extractedText,
       textExtractedAt: new Date(),
@@ -122,28 +113,6 @@ export async function POST(request: Request, context: Context) {
       doi: paper.doi || metadata.doi || null,
       journal,
       year: paper.year || metadata.year || null,
-      ...(keyInfo
-        ? {
-            researchTopic: actionableValue(keyInfo.researchTopic, "researchTopic", paper.title),
-            researchObject: actionableValue(keyInfo.researchObject, "researchObject", paper.title),
-            researchRegion: actionableValue(keyInfo.researchRegion, "researchRegion", paper.title),
-            dataSources: actionableValue(keyInfo.dataSources, "dataSources", paper.title),
-            researchMethod: actionableValue(keyInfo.researchMethods, "researchMethods", paper.title),
-            theoreticalBases: actionableValue(keyInfo.theoreticalBases, "theoreticalBases", paper.title),
-            coreVariables: actionableValue(keyInfo.coreVariables, "coreVariables", paper.title),
-            researchHypotheses: actionableValue(keyInfo.researchHypotheses, "researchHypotheses", paper.title),
-            mainArguments: actionableValue(keyInfo.mainArguments, "mainArguments", paper.title),
-            secondaryArguments: actionableValue(keyInfo.secondaryArguments, "secondaryArguments", paper.title),
-            mainFindings: actionableValue(keyInfo.mainFindings, "mainFindings", paper.title),
-            academicContribution: actionableValue(keyInfo.academicContribution, "academicContribution", paper.title),
-            researchGaps: actionableValue(keyInfo.researchGaps, "researchGaps", paper.title),
-            futureDirections: actionableValue(keyInfo.futureDirections, "futureDirections", paper.title),
-            innovations: actionableValue(keyInfo.innovations, "innovations", paper.title),
-            limitations: actionableValue(keyInfo.limitations, "limitations", paper.title),
-            quotableStatements: actionableValue(keyInfo.quotableStatements, "quotableStatements", paper.title),
-            relevanceToUser: actionableValue(keyInfo.relevanceToUser, "relevanceToUser", paper.title),
-          }
-        : {}),
     },
   });
 
@@ -160,12 +129,4 @@ export async function POST(request: Request, context: Context) {
     keyInfo,
     reviewReminder: ocr.quality.usable ? "OCR 结果已保存并生成待复核摘要/关键信息。" : "OCR 后文本仍不稳定，建议人工补录摘要或提高扫描质量后重试。",
   });
-}
-
-function actionableValue(value?: string | null, field = "general", title?: string | null) {
-  const cleaned = safeCleanValue(value, "", 320);
-  if (!cleaned) return undefined;
-  if (/待识别|文本质量不足|暂不生成|需要 OCR|无法可靠|人工判断|待人工确认/.test(cleaned)) return undefined;
-  if (!isReliableInsight(cleaned, field, title)) return undefined;
-  return cleaned;
 }

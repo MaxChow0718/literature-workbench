@@ -24,6 +24,7 @@ import { collectKnowledgeNodeCandidates } from "@/lib/knowledge-extraction";
 import { isReliableInsight } from "@/lib/paper-insights";
 import { extractFirstPageTitleWithOcr, runPdfOcr } from "@/lib/ocr-service";
 import { sanitizeJournalForPaper } from "@/lib/metadata-quality";
+import { replaceOpenKeyInfoDraft } from "@/lib/key-info-lifecycle.mjs";
 
 export const runtime = "nodejs";
 
@@ -775,20 +776,11 @@ async function autoSummarizeAndClassify(paperId: string, text: string, ocrStatus
     aiService.extractKeyInfoFromPaper({ text, title: paperTitle || undefined, keywords: keywords || undefined }),
   ]);
 
-  await prisma.keyInfoExtraction.updateMany({
-    where: { userId, paperId, status: "pending" },
-    data: { status: "superseded" },
-  });
-
-  await prisma.keyInfoExtraction.create({
-    data: {
-      userId,
-      workspaceId,
-      paperId,
-      resultJson: JSON.stringify(keyInfo),
-      status: "pending",
-      aiGenerated: true,
-    },
+  await replaceOpenKeyInfoDraft(prisma, {
+    userId,
+    workspaceId,
+    paperId,
+    resultJson: JSON.stringify(keyInfo),
   });
 
   await prisma.note.create({
@@ -814,28 +806,6 @@ async function autoSummarizeAndClassify(paperId: string, text: string, ocrStatus
       status: "processed",
       readingStatus: "processed",
       ocrStatus,
-      ...(ocrStatus === "needs_ocr"
-        ? {}
-        : {
-            researchTopic: actionableValue(keyInfo.researchTopic, "researchTopic", paperTitle),
-            researchObject: actionableValue(keyInfo.researchObject, "researchObject", paperTitle),
-            researchRegion: actionableValue(keyInfo.researchRegion, "researchRegion", paperTitle),
-            dataSources: actionableValue(keyInfo.dataSources, "dataSources", paperTitle),
-            researchMethod: actionableValue(keyInfo.researchMethods, "researchMethods", paperTitle),
-            theoreticalBases: actionableValue(keyInfo.theoreticalBases, "theoreticalBases", paperTitle),
-            coreVariables: actionableValue(keyInfo.coreVariables, "coreVariables", paperTitle),
-            researchHypotheses: actionableValue(keyInfo.researchHypotheses, "researchHypotheses", paperTitle),
-            mainArguments: actionableValue(keyInfo.mainArguments, "mainArguments", paperTitle),
-            secondaryArguments: actionableValue(keyInfo.secondaryArguments, "secondaryArguments", paperTitle),
-            mainFindings: actionableValue(keyInfo.mainFindings, "mainFindings", paperTitle),
-            academicContribution: actionableValue(keyInfo.academicContribution, "academicContribution", paperTitle),
-            researchGaps: actionableValue(keyInfo.researchGaps, "researchGaps", paperTitle),
-            futureDirections: actionableValue(keyInfo.futureDirections, "futureDirections", paperTitle),
-            innovations: actionableValue(keyInfo.innovations, "innovations", paperTitle),
-            limitations: actionableValue(keyInfo.limitations, "limitations", paperTitle),
-            quotableStatements: actionableValue(keyInfo.quotableStatements, "quotableStatements", paperTitle),
-            relevanceToUser: actionableValue(keyInfo.relevanceToUser, "relevanceToUser", paperTitle),
-          }),
     },
   });
 

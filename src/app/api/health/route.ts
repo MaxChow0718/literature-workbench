@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
-import path from "node:path";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { pdfStorageDir } from "@/lib/storage";
 
 export async function GET() {
   const checks = {
@@ -17,9 +17,8 @@ export async function GET() {
   }
 
   try {
-    const pdfDir = path.join(process.cwd(), "storage", "pdfs");
-    await fs.mkdir(pdfDir, { recursive: true });
-    await fs.access(pdfDir);
+    await fs.mkdir(pdfStorageDir, { recursive: true });
+    await fs.access(pdfStorageDir);
   } catch (error) {
     checks.storage = error instanceof Error ? error.message : "storage check failed";
   }

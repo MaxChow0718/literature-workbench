@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getCurrentWorkspaceId, getDefaultUserId } from "@/lib/bootstrap";
 import { aiService } from "@/lib/ai-service";
+import { KeyInfoLifecycleConflict, rejectOpenKeyInfoSuggestion } from "@/lib/key-info-lifecycle.mjs";
 
 export async function GET(request: Request) {
   const userId = await getDefaultUserId();
@@ -69,12 +70,36 @@ export async function PATCH(request: Request) {
   const id = String(body.id || "");
   if (!id) return NextResponse.json({ error: "缺少建议 ID。" }, { status: 400 });
 
+  const requestedStatus = typeof body.status === "string" ? body.status : "accepted";
+  if (!new Set(["accepted", "rejected"]).has(requestedStatus)) {
+    return NextResponse.json({ error: "建议状态只能是 accepted 或 rejected。" }, { status: 400 });
+  }
+
   const suggestion = await prisma.aiSuggestion.findFirst({ where: { id, userId } });
   if (!suggestion) return NextResponse.json({ error: "建议不存在。" }, { status: 404 });
 
+  if (suggestion.type === "key_info_extraction") {
+    if (requestedStatus !== "rejected") {
+      return NextResponse.json(
+        { error: "KeyInfo 建议只能通过文献详情页的 KeyInfo 确认接口采用。" },
+        { status: 409 },
+      );
+    }
+
+    try {
+      const rejected = await rejectOpenKeyInfoSuggestion(prisma, { suggestionId: suggestion.id, userId });
+      return NextResponse.json({ suggestion: rejected.suggestion });
+    } catch (error) {
+      if (error instanceof KeyInfoLifecycleConflict) {
+        return NextResponse.json({ error: error.message }, { status: 409 });
+      }
+      throw error;
+    }
+  }
+
   const updated = await prisma.aiSuggestion.update({
     where: { id },
-    data: { status: body.status || "accepted" },
+    data: { status: requestedStatus },
   });
   return NextResponse.json({ suggestion: updated });
 }

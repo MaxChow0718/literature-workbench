@@ -31,6 +31,9 @@
 # misc
 .DS_Store
 *.pem
+*.key
+*.p12
+*.pfx
 /.playwright-cli/
 /.tmp_*/
 

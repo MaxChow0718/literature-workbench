@@ -2,11 +2,11 @@ import { NextResponse } from "next/server";
 import { getDefaultUserId } from "@/lib/bootstrap";
 import { aiService } from "@/lib/ai-service";
 import { paperDetailInclude } from "@/lib/papers";
-import { derivePaperInsights, isReliableInsight } from "@/lib/paper-insights";
 import { prisma } from "@/lib/prisma";
 import { analyzePaperHealth, QUALITY_EXCELLENT_SCORE } from "@/lib/research-intelligence";
 import { assessTextQuality, choosePaperTitle, cleanExtractedText, extractMetadataFromText, isUnknown, safeCleanValue } from "@/lib/text-quality";
 import { syncPaperAuthors } from "@/lib/papers";
+import { replaceOpenKeyInfoDraft } from "@/lib/key-info-lifecycle.mjs";
 
 type RepairResult = {
   paperId: string;
@@ -107,75 +107,20 @@ export async function POST(request: Request) {
       warnings.push(quality.reason);
     }
 
-    if (quality.usable && (forceKeyInfo || shouldRepairKeyInfo(paper))) {
-      const keyInfo = deepAi
-        ? await aiService.extractKeyInfoFromPaper({
-            text: sourceText.slice(0, 30000),
-            title: String(data.title || paper.title),
-            keywords: String(data.keywords || paper.keywords || ""),
-          })
-        : derivePaperInsights({
-            text: sourceText.slice(0, 30000),
-            title: String(data.title || paper.title),
-            abstract: String(data.abstract || paper.abstract || ""),
-            keywords: String(data.keywords || paper.keywords || ""),
-          });
-      if (deepAi) {
-        await createPendingKeyInfoExtraction({
-          userId,
-          workspaceId: paper.workspaceId,
-          paperId: paper.id,
-          keyInfo,
-          sourceText,
-        });
-        addFixed(fixed, "AI 精读建议");
-      }
-      applyMissing(data, fixed, "researchTopic", "研究主题", paper.researchTopic, keyInfo.researchTopic);
-      applyMissing(data, fixed, "researchObject", "研究对象", paper.researchObject, keyInfo.researchObject);
-      applyMissing(data, fixed, "researchRegion", "研究区域", paper.researchRegion, keyInfo.researchRegion);
-      applyMissing(data, fixed, "dataSources", "数据来源", paper.dataSources, keyInfo.dataSources);
-      applyMissing(data, fixed, "researchMethod", "研究方法", paper.researchMethod, keyInfo.researchMethods);
-      applyMissing(data, fixed, "theoreticalBases", "理论基础", paper.theoreticalBases, keyInfo.theoreticalBases);
-      applyMissing(data, fixed, "coreVariables", "核心变量", paper.coreVariables, keyInfo.coreVariables);
-      applyMissing(data, fixed, "researchHypotheses", "研究假设", paper.researchHypotheses, keyInfo.researchHypotheses);
-      applyMissing(data, fixed, "mainArguments", "主要观点", paper.mainArguments, keyInfo.mainArguments);
-      applyMissing(data, fixed, "secondaryArguments", "次要观点", paper.secondaryArguments, keyInfo.secondaryArguments);
-      applyMissing(data, fixed, "mainFindings", "主要结论", paper.mainFindings, keyInfo.mainFindings);
-      applyMissing(data, fixed, "academicContribution", "学术贡献", paper.academicContribution, keyInfo.academicContribution);
-      applyMissing(data, fixed, "researchGaps", "研究空白", paper.researchGaps, keyInfo.researchGaps);
-      applyMissing(data, fixed, "futureDirections", "发展方向", paper.futureDirections, keyInfo.futureDirections);
-      applyMissing(data, fixed, "innovations", "创新点", paper.innovations, keyInfo.innovations);
-      applyMissing(data, fixed, "limitations", "局限性", paper.limitations, keyInfo.limitations);
-      applyMissing(data, fixed, "quotableStatements", "可引用语句", paper.quotableStatements, keyInfo.quotableStatements);
-      applyMissing(data, fixed, "relevanceToUser", "相关性", paper.relevanceToUser, keyInfo.relevanceToUser);
-      if (forceKeyInfo) {
-        applyRepairValue(data, fixed, "researchTopic", "研究主题", paper.researchTopic, keyInfo.researchTopic, true);
-        applyRepairValue(data, fixed, "researchObject", "研究对象", paper.researchObject, keyInfo.researchObject, true);
-        applyRepairValue(data, fixed, "researchRegion", "研究区域", paper.researchRegion, keyInfo.researchRegion, true);
-        applyRepairValue(data, fixed, "dataSources", "数据来源", paper.dataSources, keyInfo.dataSources, true);
-        applyRepairValue(data, fixed, "researchMethod", "研究方法", paper.researchMethod, keyInfo.researchMethods, true);
-        applyRepairValue(data, fixed, "theoreticalBases", "理论基础", paper.theoreticalBases, keyInfo.theoreticalBases, true);
-        applyRepairValue(
-          data,
-          fixed,
-          "coreVariables",
-          "核心变量",
-          paper.coreVariables,
-          normalizeCoreVariableCandidate(keyInfo.coreVariables, sourceText, String(data.title || paper.title || "")),
-          true,
-        );
-        applyRepairValue(data, fixed, "researchHypotheses", "研究假设", paper.researchHypotheses, keyInfo.researchHypotheses, true);
-        applyRepairValue(data, fixed, "mainArguments", "主要观点", paper.mainArguments, keyInfo.mainArguments, true);
-        applyRepairValue(data, fixed, "secondaryArguments", "次要观点", paper.secondaryArguments, keyInfo.secondaryArguments, true);
-        applyRepairValue(data, fixed, "mainFindings", "主要结论", paper.mainFindings, keyInfo.mainFindings, true);
-        applyRepairValue(data, fixed, "academicContribution", "学术贡献", paper.academicContribution, keyInfo.academicContribution, true);
-        applyRepairValue(data, fixed, "researchGaps", "研究空白", paper.researchGaps, keyInfo.researchGaps, true);
-        applyRepairValue(data, fixed, "futureDirections", "发展方向", paper.futureDirections, keyInfo.futureDirections, true);
-        applyRepairValue(data, fixed, "innovations", "创新点", paper.innovations, keyInfo.innovations, true);
-        applyRepairValue(data, fixed, "limitations", "局限性", paper.limitations, keyInfo.limitations, true);
-        applyRepairValue(data, fixed, "quotableStatements", "可引用语句", paper.quotableStatements, keyInfo.quotableStatements, true);
-        applyRepairValue(data, fixed, "relevanceToUser", "相关性", paper.relevanceToUser, keyInfo.relevanceToUser, true);
-      }
+    if (quality.usable && deepAi && (forceKeyInfo || shouldRepairKeyInfo(paper))) {
+      const keyInfo = await aiService.extractKeyInfoFromPaper({
+        text: sourceText.slice(0, 30000),
+        title: String(data.title || paper.title),
+        keywords: String(data.keywords || paper.keywords || ""),
+      });
+      await createPendingKeyInfoExtraction({
+        userId,
+        workspaceId: paper.workspaceId,
+        paperId: paper.id,
+        keyInfo,
+        sourceText,
+      });
+      addFixed(fixed, "AI 精读建议");
     }
 
     if (buildEvidence && paper.excerpts.length + paper.evidenceLinks.length + paper.evidences.length === 0) {
@@ -369,68 +314,27 @@ async function createPendingKeyInfoExtraction(input: {
     generatedBy: "deep_ai_repair",
   });
 
-  await prisma.$transaction([
-    prisma.keyInfoExtraction.updateMany({
-      where: { paperId: input.paperId, userId: input.userId, status: "pending" },
-      data: { status: "superseded" },
-    }),
-    prisma.aiSuggestion.updateMany({
-      where: { paperId: input.paperId, userId: input.userId, type: "key_info_extraction", status: "pending" },
-      data: { status: "superseded" },
-    }),
-    prisma.keyInfoExtraction.create({
-      data: {
-        userId: input.userId,
-        workspaceId: input.workspaceId,
-        paperId: input.paperId,
-        resultJson,
-        status: "pending",
-        aiGenerated: true,
-      },
-    }),
-    prisma.aiSuggestion.create({
-      data: {
-        userId: input.userId,
-        workspaceId: input.workspaceId,
-        paperId: input.paperId,
-        type: "key_info_extraction",
-        content: resultJson,
-        reason: "DeepSeek 重新精读生成的结构化候选结果，等待用户采用或修改。",
-        sourceText: safeCleanValue(input.sourceText, "", 1200),
-        status: "pending",
-      },
-    }),
-  ]);
+  await replaceOpenKeyInfoDraft(prisma, {
+    userId: input.userId,
+    workspaceId: input.workspaceId,
+    paperId: input.paperId,
+    resultJson,
+    suggestion: {
+      content: resultJson,
+      reason: "DeepSeek 重新精读生成的结构化候选结果，等待用户采用或修改。",
+      sourceText: safeCleanValue(input.sourceText, "", 1200),
+    },
+  });
 }
 
 function addFixed(fixed: string[], label: string) {
   if (!fixed.includes(label)) fixed.push(label);
 }
 
-function applyRepairValue(
-  data: Record<string, string | number | Date | null>,
-  fixed: string[],
-  field: string,
-  label: string,
-  current: string | number | null | undefined,
-  candidate: string | number | null | undefined,
-  force = false,
-) {
-  if (!force) return applyMissing(data, fixed, field, label, current, candidate);
-  if (!isUsefulRepairValue(candidate, field)) return;
-  const finalValue = typeof candidate === "string" ? safeCleanValue(candidate, "", field === "abstract" ? 1800 : 900) : candidate;
-  if (finalValue === undefined) return;
-  if (typeof finalValue === "string" && isKeyInfoRepairField(field) && !isReliableInsight(finalValue, normalizeRepairInsightField(field))) return;
-  if (String(current || "").trim() === String(finalValue || "").trim()) return;
-  data[field] = finalValue;
-  addFixed(fixed, label);
-}
-
 function applyMissing(data: Record<string, string | number | Date | null>, fixed: string[], field: string, label: string, current: string | number | null | undefined, candidate: string | number | null | undefined) {
   if (!isWeakCurrentField(field, current) || !isUsefulRepairValue(candidate, field)) return;
   const finalValue = typeof candidate === "string" ? safeCleanValue(candidate, "", field === "abstract" ? 1800 : 700) : candidate;
   if (finalValue === undefined) return;
-  if (typeof finalValue === "string" && isKeyInfoRepairField(field) && !isReliableInsight(finalValue, normalizeRepairInsightField(field))) return;
   data[field] = finalValue;
   addFixed(fixed, label);
 }
@@ -440,34 +344,6 @@ function isWeakCurrentField(field: string, current?: string | number | null) {
   if (field === "journal") return !isUsefulJournalValue(current);
   if (field === "year") return !isUsefulYearValue(current);
   return false;
-}
-
-function isKeyInfoRepairField(field: string) {
-  return [
-    "researchTopic",
-    "researchObject",
-    "researchRegion",
-    "dataSources",
-    "researchMethod",
-    "theoreticalBases",
-    "coreVariables",
-    "researchHypotheses",
-    "mainArguments",
-    "secondaryArguments",
-    "mainFindings",
-    "academicContribution",
-    "researchGaps",
-    "futureDirections",
-    "innovations",
-    "limitations",
-    "quotableStatements",
-    "relevanceToUser",
-  ].includes(field);
-}
-
-function normalizeRepairInsightField(field: string) {
-  if (field === "researchMethod") return "researchMethods";
-  return field;
 }
 
 function isWeakField(value?: string | number | null) {
@@ -535,48 +411,6 @@ async function buildAiAbstractDraft(text: string, title?: string | null, keyword
   const summary = await aiService.summarizePaper({ text: text.slice(0, 22000), title: title || undefined, keywords: keywords || undefined });
   const cleaned = safeCleanValue(summary.summary, "", 900);
   return cleaned ? `AI 摘要草稿：${cleaned}` : undefined;
-}
-
-function normalizeCoreVariableCandidate(candidate: string | null | undefined, sourceText: string, title: string) {
-  const cleaned = safeCleanValue(candidate, "", 700);
-  if (!looksLikeEmpiricalVariablePaper(`${title}\n${sourceText.slice(0, 8000)}`)) return candidate;
-  if (/待人工确认|待确认|未识别|待识别|暂无|未定位|缺失/.test(cleaned)) {
-    return inferCoreVariablesForEmpiricalPaper(`${title}\n${sourceText.slice(0, 16000)}`);
-  }
-  if (!/(不以变量模型为中心|可不纳入正式矩阵)/.test(cleaned)) return candidate;
-  return inferCoreVariablesForEmpiricalPaper(`${title}\n${sourceText.slice(0, 16000)}`);
-}
-
-function looksLikeEmpiricalVariablePaper(text: string) {
-  return /(影响|效应|因素|生产率|效率|全要素|回归|面板|DID|变量|模型|impact|effect|productivity|efficiency|regression|panel|variable|factor|TFP|GTFP)/i.test(text);
-}
-
-function inferCoreVariablesForEmpiricalPaper(text: string) {
-  const items: string[] = [];
-  if (/绿色全要素生产率|green total factor productivity|GTFP/i.test(text)) {
-    items.push("被解释变量：农业绿色全要素生产率（GTFP）");
-  } else if (/全要素生产率|total factor productivity|TFP/i.test(text)) {
-    items.push("被解释变量：全要素生产率（TFP）");
-  } else if (/增收|收入|income/i.test(text)) {
-    items.push("被解释变量：农民收入或增收水平");
-  } else {
-    items.push("被解释变量：论文核心结果变量，需回到模型设定表核对");
-  }
-
-  if (/气候变化|climate change|降水|precipitation|温度|temperature|湿度|humidity/i.test(text)) {
-    items.push("核心解释变量：气候变化指标（降水、温度、湿度等）");
-  }
-  if (/极端天气|extreme weather|灾害|disaster/i.test(text)) {
-    items.push("冲击变量：极端天气或受灾程度");
-  }
-  if (/产出效应|投入效应|结构效应|output effect|input effect|structural? effect/i.test(text)) {
-    items.push("机制变量：产出效应、投入效应和结构效应");
-  }
-  if (/控制变量|control variable|controls/i.test(text)) {
-    items.push("控制变量：经济、资源和农业生产条件等控制项");
-  }
-
-  return Array.from(new Set(items)).join("；");
 }
 
 function pickRepairEvidenceText(paper: {

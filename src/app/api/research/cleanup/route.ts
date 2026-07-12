@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getDefaultUserId } from "@/lib/bootstrap";
 import { prisma } from "@/lib/prisma";
+import { invalidateKeyInfoForPaperInTransaction, rejectOpenKeyInfoDraftsInTransaction } from "@/lib/key-info-lifecycle.mjs";
 
 export const runtime = "nodejs";
 
@@ -9,8 +10,10 @@ type CleanupIssue = {
   id: string;
   label: string;
   reason: string;
-  action: "clear_field" | "delete";
+  action: "clear_field" | "delete" | "reject";
   field?: string;
+  paperId?: string | null;
+  suggestionType?: string;
 };
 
 const repairablePaperFields = [
@@ -35,13 +38,18 @@ const repairablePaperFields = [
   "relevanceToUser",
 ] as const;
 
+const keyInfoPaperFields = new Set<(typeof repairablePaperFields)[number]>(repairablePaperFields.filter((field) => field !== "researchArea"));
+
 export async function GET() {
   return cleanup({ apply: false });
 }
 
 export async function POST(request: Request) {
-  const body = await request.json().catch(() => ({}));
-  return cleanup({ apply: Boolean(body.apply) });
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.apply !== "boolean") {
+    return NextResponse.json({ error: "apply 必须是布尔值。" }, { status: 400 });
+  }
+  return cleanup({ apply: body.apply });
 }
 
 async function cleanup({ apply }: { apply: boolean }) {
@@ -56,7 +64,7 @@ async function cleanup({ apply }: { apply: boolean }) {
       where: { userId },
       select: { id: true, title: true, description: true, userNote: true, aiSuggested: true, confirmedByUser: true, evidenceCount: true, paperCount: true },
     }),
-    prisma.aiSuggestion.findMany({ where: { userId, status: "pending" }, select: { id: true, type: true, content: true, reason: true } }),
+    prisma.aiSuggestion.findMany({ where: { userId, status: "pending" }, select: { id: true, paperId: true, type: true, content: true, reason: true } }),
   ]);
 
   const issues: CleanupIssue[] = [];
@@ -108,7 +116,9 @@ async function cleanup({ apply }: { apply: boolean }) {
         id: suggestion.id,
         label: `${suggestion.type} · ${suggestion.content.slice(0, 48)}`,
         reason: "待确认 AI 建议含乱码或不可读内容，继续展示会干扰用户判断。",
-        action: "delete",
+        action: suggestion.type === "key_info_extraction" ? "reject" : "delete",
+        paperId: suggestion.paperId,
+        suggestionType: suggestion.type,
       });
     }
   }
@@ -116,8 +126,27 @@ async function cleanup({ apply }: { apply: boolean }) {
   if (apply && issues.length) {
     await prisma.$transaction(async (tx) => {
       const paperFieldIssues = issues.filter((issue) => issue.type === "paper_field" && issue.field);
+      const paperFieldsByPaper = new Map<string, Set<(typeof repairablePaperFields)[number]>>();
       for (const issue of paperFieldIssues) {
-        await tx.paper.update({ where: { id: issue.id }, data: { [issue.field as string]: null } });
+        const fields = paperFieldsByPaper.get(issue.id) ?? new Set<(typeof repairablePaperFields)[number]>();
+        fields.add(issue.field as (typeof repairablePaperFields)[number]);
+        paperFieldsByPaper.set(issue.id, fields);
+      }
+
+      const invalidatedKeyInfoPaperIds = new Set<string>();
+      for (const [paperId, fields] of paperFieldsByPaper) {
+        const paperData = Object.fromEntries([...fields].map((field) => [field, null]));
+        if ([...fields].some((field) => keyInfoPaperFields.has(field))) {
+          invalidatedKeyInfoPaperIds.add(paperId);
+          await invalidateKeyInfoForPaperInTransaction(tx, {
+            paperId,
+            userId,
+            supersedeConfirmed: true,
+            mutate: (lifecycleTx: typeof tx) => lifecycleTx.paper.update({ where: { id: paperId }, data: paperData }),
+          });
+        } else {
+          await tx.paper.update({ where: { id: paperId }, data: paperData });
+        }
       }
 
       const tagIds = issues.filter((issue) => issue.type === "tag").map((issue) => issue.id);
@@ -126,8 +155,30 @@ async function cleanup({ apply }: { apply: boolean }) {
       const nodeIds = issues.filter((issue) => issue.type === "knowledge_node").map((issue) => issue.id);
       if (nodeIds.length) await tx.knowledgeNode.deleteMany({ where: { id: { in: nodeIds }, userId, confirmedByUser: false } });
 
-      const suggestionIds = issues.filter((issue) => issue.type === "ai_suggestion").map((issue) => issue.id);
-      if (suggestionIds.length) await tx.aiSuggestion.deleteMany({ where: { id: { in: suggestionIds }, userId, status: "pending" } });
+      const keyInfoSuggestionIssues = issues.filter(
+        (issue) => issue.type === "ai_suggestion" && issue.suggestionType === "key_info_extraction",
+      );
+      const rejectedKeyInfoPaperIds = new Set(
+        keyInfoSuggestionIssues
+          .map((issue) => issue.paperId)
+          .filter((paperId): paperId is string => typeof paperId === "string" && paperId.length > 0 && !invalidatedKeyInfoPaperIds.has(paperId)),
+      );
+      for (const paperId of rejectedKeyInfoPaperIds) {
+        await rejectOpenKeyInfoDraftsInTransaction(tx, { paperId, userId });
+      }
+
+      const detachedKeyInfoSuggestionIds = keyInfoSuggestionIssues.filter((issue) => !issue.paperId).map((issue) => issue.id);
+      if (detachedKeyInfoSuggestionIds.length) {
+        await tx.aiSuggestion.updateMany({
+          where: { id: { in: detachedKeyInfoSuggestionIds }, userId, type: "key_info_extraction", status: "pending" },
+          data: { status: "rejected" },
+        });
+      }
+
+      const genericSuggestionIds = issues
+        .filter((issue) => issue.type === "ai_suggestion" && issue.suggestionType !== "key_info_extraction")
+        .map((issue) => issue.id);
+      if (genericSuggestionIds.length) await tx.aiSuggestion.deleteMany({ where: { id: { in: genericSuggestionIds }, userId, status: "pending" } });
     });
   }
 
@@ -137,7 +188,7 @@ async function cleanup({ apply }: { apply: boolean }) {
     issues: issues.slice(0, 120),
     reviewReminder: apply
       ? "已清理明显低质的派生内容。正式题录未被自动删除；建议回到文献详情页重新生成 AI 建议。"
-      : "这是预览结果。只有点击执行清理后，才会删除低质候选或清空可重新生成的派生字段。",
+      : "这是预览结果。只有点击执行清理后，才会删除或拒绝低质候选，并清空可重新生成的派生字段。",
   });
 }
 

@@ -1,4 +1,5 @@
 import { PrismaClient } from "@prisma/client";
+import { replaceOpenKeyInfoDraft } from "../src/lib/key-info-lifecycle.mjs";
 
 const prisma = new PrismaClient();
 
@@ -229,26 +230,15 @@ async function main() {
   );
   for (const paper of missing) {
     const result = buildResult(paper);
-    await prisma.keyInfoExtraction.updateMany({ where: { paperId: paper.id, status: "pending" }, data: { status: "superseded" } });
-    await prisma.keyInfoExtraction.create({
-      data: {
-        userId: paper.userId,
-        workspaceId: paper.workspaceId,
-        paperId: paper.id,
-        resultJson: JSON.stringify(result),
-        status: "pending",
-        aiGenerated: true,
-      },
-    });
-    await prisma.aiSuggestion.create({
-      data: {
-        userId: paper.userId,
-        workspaceId: paper.workspaceId,
-        paperId: paper.id,
-        type: "key_info_extraction",
-        content: JSON.stringify(result),
+    const resultJson = JSON.stringify(result);
+    await replaceOpenKeyInfoDraft(prisma, {
+      userId: paper.userId,
+      workspaceId: paper.workspaceId,
+      paperId: paper.id,
+      resultJson,
+      suggestion: {
+        content: resultJson,
         reason: "HTTP 生成超时时的本地兜底结构化建议。",
-        status: "pending",
       },
     });
     console.log(`OK ${paper.title}`);

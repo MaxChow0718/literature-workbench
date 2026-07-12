@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { getCurrentWorkspaceId, getDefaultUserId } from "@/lib/bootstrap";
 import { aiService, type KeyInfo } from "@/lib/ai-service";
 import { derivePaperInsights } from "@/lib/paper-insights";
+import { replaceOpenKeyInfoDraft } from "@/lib/key-info-lifecycle.mjs";
 import { cleanExtractedText, isLikelyMojibake, safeCleanValue } from "@/lib/text-quality";
 
 type Context = { params: Promise<{ id: string }> };
@@ -171,37 +172,16 @@ export async function POST(request: Request, context: Context) {
         "AI 建议是对题名、摘要、关键词和已提取正文的结构化整理；原文证据句只是定位依据，不会再被当成可采用建议。没有可靠依据的字段会说明原因，并等待用户补证或标记不适用。",
     };
 
-    await prisma.keyInfoExtraction.updateMany({
-      where: { paperId: id, userId, status: "pending" },
-      data: { status: "superseded" },
-    });
-
-    await prisma.aiSuggestion.updateMany({
-      where: { paperId: id, userId, type: "key_info_extraction", status: "pending" },
-      data: { status: "superseded" },
-    });
-
-    const extraction = await prisma.keyInfoExtraction.create({
-      data: {
-        userId,
-        workspaceId,
-        paperId: id,
-        resultJson: JSON.stringify(enrichedKeyInfo),
-        status: "pending",
-        aiGenerated: true,
-      },
-    });
-
-    await prisma.aiSuggestion.create({
-      data: {
-        userId,
-        workspaceId,
-        paperId: id,
-        type: "key_info_extraction",
-        content: JSON.stringify(enrichedKeyInfo),
+    const resultJson = JSON.stringify(enrichedKeyInfo);
+    const { extraction } = await replaceOpenKeyInfoDraft(prisma, {
+      userId,
+      workspaceId,
+      paperId: id,
+      resultJson,
+      suggestion: {
+        content: resultJson,
         reason: "生成结构化文献建议，并附带未生成原因、原文证据定位和人工复核提示。",
         sourceText,
-        status: "pending",
       },
     });
 

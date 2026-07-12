@@ -1,16 +1,30 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
+import { assertShareChild, validatePackageName, validatePreferredPort } from "./share-package-boundaries.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
-const packageName = process.argv[2] || "LiteratureWorkbench-FriendTrial";
-const preferredPort = process.argv[3] || "3000";
-const shareDir = path.join(root, "share");
-const packageRoot = path.join(shareDir, packageName);
-const zipPath = path.join(shareDir, `${packageName}.zip`);
+const packageName = validatePackageName(process.argv[2] || "LiteratureWorkbench-FriendTrial");
+const preferredPort = validatePreferredPort(process.argv[3] || "3000");
+const shareDir = path.resolve(root, "share");
+const finalPackageRoot = assertShareChild(shareDir, path.resolve(shareDir, packageName));
+const zipPath = assertShareChild(shareDir, path.resolve(shareDir, `${packageName}.zip`));
+const stagingRoot = assertShareChild(shareDir, path.resolve(shareDir, `.build-${process.pid}-${Date.now()}`));
+const packageRoot = assertShareChild(shareDir, path.resolve(stagingRoot, packageName));
 const standaloneDir = path.join(root, ".next", "standalone");
 const popplerBinDir = findCommandDir("pdftoppm");
 
@@ -21,7 +35,7 @@ function info(message) {
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
     stdio: "inherit",
-    shell: process.platform === "win32",
+    shell: false,
     ...options,
   });
   if (result.error) throw result.error;
@@ -43,10 +57,11 @@ function standaloneFilter(source) {
   const relative = path.relative(standaloneDir, source);
   if (!relative) return true;
   const parts = relative.split(path.sep);
-  if (["storage", "scripts", "docs"].includes(parts[0])) return false;
+  if (parts[0] === "storage") return false;
   const base = path.basename(source);
-  if (base === ".env") return false;
+  if (base === ".env" || base.startsWith(".env.")) return false;
   if (/\.db(?:-(?:journal|wal|shm))?$/i.test(base)) return false;
+  if (/\.(?:pem|key|p12|pfx)$/i.test(base)) return false;
   if (/\.tmp/i.test(base)) return false;
   return true;
 }
@@ -58,7 +73,7 @@ function writeUtf8Bom(filePath, content) {
 function findCommandDir(command) {
   const result = spawnSync("where.exe", [command], {
     encoding: "utf8",
-    shell: process.platform === "win32",
+    shell: false,
   });
   if (result.status !== 0 || !result.stdout) return "";
   const first = result.stdout
@@ -94,13 +109,61 @@ function copyNodePackageWithDeps(packageName, copied = new Set()) {
   }
 }
 
+function walkFilesSync(directory) {
+  if (!existsSync(directory)) return [];
+  const files = [];
+  const pending = [directory];
+  while (pending.length) {
+    const current = pending.pop();
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const fullPath = path.join(current, entry.name);
+      if (entry.isDirectory()) pending.push(fullPath);
+      else if (entry.isFile()) files.push(fullPath);
+    }
+  }
+  return files;
+}
+
+function isSanitizableTextFile(file) {
+  return /\.(?:js|mjs|cjs|json|html|css|map|txt|md|xml|prisma|ps1|cmd|bat|yml|yaml)$/i.test(file);
+}
+
+function identityVariants(value) {
+  const raw = path.resolve(value);
+  const forward = raw.replaceAll("\\", "/");
+  return [...new Set([raw, raw.replaceAll("\\", "\\\\"), forward, encodeURI(forward)])].sort(
+    (left, right) => right.length - left.length,
+  );
+}
+
+function sanitizeBuildMetadata(directory) {
+  const replacements = [
+    ...identityVariants(root).map((needle) => [needle, "."]),
+    ...identityVariants(homedir()).map((needle) => [needle, "."]),
+  ];
+  let changed = 0;
+  for (const file of walkFilesSync(directory).filter(isSanitizableTextFile)) {
+    let content = readFileSync(file, "utf8");
+    const original = content;
+    for (const [needle, replacement] of replacements) content = content.replaceAll(needle, replacement);
+    if (content !== original) {
+      writeFileSync(file, content, "utf8");
+      changed += 1;
+    }
+  }
+  info(`Removed local path metadata from ${changed} copied files.`);
+}
+
+mkdirSync(shareDir, { recursive: true });
+// A failed rebuild must never leave an older zip looking current.
+rmSync(zipPath, { force: true });
 if (!existsSync(standaloneDir)) {
   throw new Error("Standalone build not found. Run npm run build first.");
 }
-
-rmSync(packageRoot, { recursive: true, force: true });
+rmSync(stagingRoot, { recursive: true, force: true });
 mkdirSync(packageRoot, { recursive: true });
-mkdirSync(shareDir, { recursive: true });
+
+try {
 
 info("Copying standalone app without local data...");
 copyDir(standaloneDir, packageRoot, standaloneFilter);
@@ -197,26 +260,27 @@ if (popplerBinDir && existsSync(popplerBinDir)) {
   info("Poppler pdftoppm was not found locally; OCR will ask the user to install Poppler if needed.");
 }
 
-const serverJs = path.join(packageRoot, "server.js");
-if (existsSync(serverJs)) {
-  const content = readFileSync(serverJs, "utf8").replaceAll(root, ".");
-  writeFileSync(serverJs, content, "utf8");
-}
+sanitizeBuildMetadata(packageRoot);
 
 writeUtf8Bom(
   path.join(packageRoot, "scripts", "start-share.ps1"),
   String.raw`param(
-  [int]$PreferredPort = 3000
+  [ValidateRange(1, 65525)]
+  [int]$PreferredPort = 3000,
+  [switch]$NoBrowser
 )
 
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $Root = Split-Path -Parent $PSScriptRoot
-$Node = Join-Path $Root "node\node.exe"
-if (-not (Test-Path $Node)) {
-  $Node = "node.exe"
+$BundledNode = Join-Path $Root "node\node.exe"
+if (Test-Path -LiteralPath $BundledNode -PathType Leaf) {
+  $Node = (Resolve-Path -LiteralPath $BundledNode).Path
+} else {
+  $Node = (Get-Command "node.exe" -ErrorAction Stop).Source
 }
+$Server = (Resolve-Path -LiteralPath (Join-Path $Root "server.js")).Path
 $PopplerBin = Join-Path $Root "tools\poppler\bin"
 if (Test-Path $PopplerBin) {
   $env:PATH = "$PopplerBin;$env:PATH"
@@ -256,7 +320,7 @@ for ($candidate = $PreferredPort; $candidate -le ($PreferredPort + 10); $candida
     $Port = $candidate
     $Url = "http://127.0.0.1:$Port"
     Write-Host "文献工作台已经在运行：$Url" -ForegroundColor Cyan
-    Start-Process $Url
+    if (-not $NoBrowser) { Start-Process $Url }
     exit 0
   }
   if (-not (Test-PortBusy $candidate)) {
@@ -274,20 +338,39 @@ $Url = "http://127.0.0.1:$Port"
 Write-Host "正在启动文献工作台..." -ForegroundColor Cyan
 Write-Host "地址：$Url" -ForegroundColor Cyan
 
-$process = Start-Process -FilePath $Node -ArgumentList "server.js" -WorkingDirectory $Root -WindowStyle Hidden -PassThru -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog
-Set-Content -LiteralPath $PidFile -Value $process.Id -Encoding UTF8
+$ServerArgument = '"' + $Server + '"'
+$process = Start-Process -FilePath $Node -ArgumentList @($ServerArgument) -WorkingDirectory $Root -WindowStyle Hidden -PassThru -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog
+$process.Refresh()
+$processState = [ordered]@{
+  Pid = $process.Id
+  Port = $Port
+  ExecutablePath = [System.IO.Path]::GetFullPath($Node)
+  ServerPath = [System.IO.Path]::GetFullPath($Server)
+  StartedAtUtc = $process.StartTime.ToUniversalTime().ToString("o")
+}
+$processState | ConvertTo-Json -Compress | Set-Content -LiteralPath $PidFile -Encoding UTF8
 
 $deadline = (Get-Date).AddSeconds(60)
 do {
   Start-Sleep -Seconds 1
+  $process.Refresh()
+  if ($process.HasExited) { break }
   if (Test-Health $Port) {
-    Write-Host "启动成功，正在打开浏览器。" -ForegroundColor Green
-    Start-Process $Url
+    if ($NoBrowser) {
+      Write-Host "启动成功。" -ForegroundColor Green
+    } else {
+      Write-Host "启动成功，正在打开浏览器。" -ForegroundColor Green
+      Start-Process $Url
+    }
     Write-Host "关闭时请双击：停止服务.bat" -ForegroundColor Yellow
     exit 0
   }
 } while ((Get-Date) -lt $deadline)
 
+if (-not $process.HasExited) {
+  Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+}
+Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
 Write-Host "启动失败，请查看日志：" -ForegroundColor Red
 Write-Host $OutLog
 Write-Host $ErrLog
@@ -300,13 +383,45 @@ writeUtf8Bom(
   String.raw`$ErrorActionPreference = "SilentlyContinue"
 $Root = Split-Path -Parent $PSScriptRoot
 $PidFile = Join-Path $Root "tmp\logs\server.pid"
+$ExpectedNode = [System.IO.Path]::GetFullPath((Join-Path $Root "node\node.exe"))
+$ExpectedServer = [System.IO.Path]::GetFullPath((Join-Path $Root "server.js"))
 if (Test-Path $PidFile) {
-  $pidValue = Get-Content -LiteralPath $PidFile -Raw
-  if ($pidValue) {
-    Stop-Process -Id ([int]$pidValue) -Force
+  try {
+    $state = Get-Content -LiteralPath $PidFile -Raw | ConvertFrom-Json -ErrorAction Stop
+    $pidValue = 0
+    if (-not [int]::TryParse([string]$state.Pid, [ref]$pidValue)) { throw "invalid pid" }
+
+    $processInfo = Get-CimInstance Win32_Process -Filter "ProcessId = $pidValue" -ErrorAction SilentlyContinue
+    if (-not $processInfo) {
+      Remove-Item -LiteralPath $PidFile -Force
+      Write-Host "服务已经停止，陈旧状态文件已清理。" -ForegroundColor Yellow
+      exit 0
+    }
+
+    $recordedNode = [System.IO.Path]::GetFullPath([string]$state.ExecutablePath)
+    $recordedServer = [System.IO.Path]::GetFullPath([string]$state.ServerPath)
+    $actualNode = [System.IO.Path]::GetFullPath([string]$processInfo.ExecutablePath)
+    $commandLine = [string]$processInfo.CommandLine
+    $expectedStart = [DateTime]::Parse(
+      [string]$state.StartedAtUtc,
+      [System.Globalization.CultureInfo]::InvariantCulture,
+      [System.Globalization.DateTimeStyles]::RoundtripKind
+    ).ToUniversalTime()
+    $actualStart = (Get-Process -Id $pidValue -ErrorAction Stop).StartTime.ToUniversalTime()
+
+    $nodeMatches = $recordedNode.Equals($ExpectedNode, [System.StringComparison]::OrdinalIgnoreCase) -and $actualNode.Equals($ExpectedNode, [System.StringComparison]::OrdinalIgnoreCase)
+    $serverMatches = $recordedServer.Equals($ExpectedServer, [System.StringComparison]::OrdinalIgnoreCase) -and $commandLine.IndexOf($ExpectedServer, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+    $startMatches = [Math]::Abs(($actualStart - $expectedStart).TotalSeconds) -lt 5
+    if (-not ($nodeMatches -and $serverMatches -and $startMatches)) { throw "process identity mismatch" }
+
+    Stop-Process -Id $pidValue -Force -ErrorAction Stop
     Remove-Item -LiteralPath $PidFile -Force
     Write-Host "文献工作台服务已停止。" -ForegroundColor Green
     exit 0
+  } catch {
+    Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+    Write-Host "拒绝停止：状态文件对应的进程身份不匹配，已仅清理陈旧状态。" -ForegroundColor Red
+    exit 1
   }
 }
 Write-Host "没有找到正在运行的文献工作台服务。" -ForegroundColor Yellow
@@ -609,10 +724,34 @@ writeFileSync(
   "utf8",
 );
 
-rmSync(zipPath, { force: true });
+info("Auditing package for private data and missing runtime assets...");
+run(process.execPath, [path.join(root, "scripts", "audit-share-package.mjs"), packageRoot], { cwd: root });
+
+assertShareChild(shareDir, finalPackageRoot);
+rmSync(finalPackageRoot, { recursive: true, force: true });
+renameSync(packageRoot, finalPackageRoot);
 info("Compressing package...");
-run("powershell.exe", ["-NoProfile", "-Command", `Compress-Archive -LiteralPath '${packageRoot.replaceAll("'", "''")}' -DestinationPath '${zipPath.replaceAll("'", "''")}' -Force`], { cwd: root });
+run(
+  "powershell.exe",
+  [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    path.join(root, "scripts", "compress-share.ps1"),
+    "-Source",
+    finalPackageRoot,
+    "-Destination",
+    zipPath,
+  ],
+  { cwd: root },
+);
 
 info("Done.");
-console.log(`Folder: ${packageRoot}`);
+console.log(`Folder: ${finalPackageRoot}`);
 console.log(`Zip:    ${zipPath}`);
+} finally {
+  if (existsSync(stagingRoot) && statSync(stagingRoot).isDirectory()) {
+    rmSync(stagingRoot, { recursive: true, force: true });
+  }
+}

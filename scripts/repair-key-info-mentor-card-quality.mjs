@@ -1,4 +1,5 @@
 import { PrismaClient } from "@prisma/client";
+import { replaceOpenKeyInfoDraft } from "../src/lib/key-info-lifecycle.mjs";
 
 const prisma = new PrismaClient();
 const shouldFix = process.argv.includes("--fix");
@@ -119,14 +120,14 @@ function markNoSafeSuggestion(source, field, existingValue = "") {
 async function main() {
   const papers = await prisma.paper.findMany({
     include: {
-      keyInfoExtractions: { orderBy: { createdAt: "desc" }, take: 1 },
+      keyInfoExtractions: { where: { status: { in: ["confirmed", "pending", "needs_review"] } }, orderBy: { createdAt: "desc" }, take: 2 },
     },
   });
   const changes = [];
 
   for (const paper of papers) {
     const paperUpdates = {};
-    const extraction = paper.keyInfoExtractions[0];
+    const extraction = paper.keyInfoExtractions.find((item) => item.status === "pending" || item.status === "needs_review") ?? paper.keyInfoExtractions.find((item) => item.status === "confirmed");
     const payload = parseJson(extraction?.resultJson);
     const sources = payload.sources || {};
     let payloadChanged = false;
@@ -157,14 +158,20 @@ async function main() {
     if (Object.keys(paperUpdates).length || payloadChanged) {
       changes.push({ id: paper.id, title: paper.title, updates: Object.keys(paperUpdates), fields: fieldChanges });
       if (shouldFix) {
-        if (Object.keys(paperUpdates).length) {
-          await prisma.paper.update({ where: { id: paper.id }, data: paperUpdates });
-        }
-        if (payloadChanged && extraction) {
-          await prisma.keyInfoExtraction.update({
-            where: { id: extraction.id },
-            data: { resultJson: JSON.stringify(payload), status: "needs_review" },
+        if (payloadChanged) {
+          await replaceOpenKeyInfoDraft(prisma, {
+            userId: paper.userId,
+            workspaceId: paper.workspaceId,
+            paperId: paper.id,
+            resultJson: JSON.stringify(payload),
+            status: "needs_review",
+            supersedeConfirmed: Object.keys(paperUpdates).length > 0 || extraction?.status === "confirmed",
+            mutate: Object.keys(paperUpdates).length
+              ? (tx) => tx.paper.update({ where: { id: paper.id }, data: paperUpdates })
+              : undefined,
           });
+        } else if (Object.keys(paperUpdates).length) {
+          await prisma.paper.update({ where: { id: paper.id }, data: paperUpdates });
         }
       }
     }

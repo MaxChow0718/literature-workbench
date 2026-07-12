@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { getDefaultUserId } from "@/lib/bootstrap";
 import type { KeyInfo } from "@/lib/ai-service";
 import { canonicalizeKnowledgeCandidate, isUsefulKnowledgeNodeTitle, type KnowledgeCandidate } from "@/lib/knowledge-extraction";
+import { confirmOpenKeyInfoDraft, KeyInfoLifecycleConflict } from "@/lib/key-info-lifecycle.mjs";
 
 type Context = { params: Promise<{ id: string }> };
 type ConfirmedKeyInfo = {
@@ -63,77 +64,79 @@ const polishableConfirmedFields = new Set<keyof ConfirmedKeyInfo>([
 export async function POST(request: Request, context: Context) {
   const { id } = await context.params;
   const userId = await getDefaultUserId();
-  const body = await request.json();
-  const extractionId = body.extractionId as string | undefined;
-
-  const extraction = extractionId
-    ? await prisma.keyInfoExtraction.findFirst({ where: { id: extractionId, paperId: id, userId } })
-    : await prisma.keyInfoExtraction.findFirst({ where: { paperId: id, userId, status: "pending" }, orderBy: { createdAt: "desc" } });
-
-  if (!extraction) return NextResponse.json({ error: "没有可确认的提取结果。" }, { status: 404 });
-
-  const keyInfo = JSON.parse(extraction.resultJson) as KeyInfo;
+  const rawBody = await request.json().catch(() => ({}));
+  const body = isRecord(rawBody) ? rawBody : {};
+  const hasExtractionId = Object.prototype.hasOwnProperty.call(body, "extractionId");
+  if (hasExtractionId && (typeof body.extractionId !== "string" || !body.extractionId.trim())) {
+    return NextResponse.json({ error: "extractionId 必须是非空字符串；如需确认最新草稿，请省略该字段。" }, { status: 400 });
+  }
+  const extractionId = hasExtractionId ? String(body.extractionId).trim() : undefined;
   const userKeyInfo = isRecord(body.keyInfo) ? body.keyInfo : {};
-  const confirmedKeyInfo = {
-    researchTopic: cleanConfirmedKeyInfoValue("researchTopic", userKeyInfo.researchTopic ?? keyInfo.researchTopic),
-    researchObject: cleanConfirmedKeyInfoValue("researchObject", userKeyInfo.researchObject ?? keyInfo.researchObject),
-    researchRegion: cleanConfirmedKeyInfoValue("researchRegion", userKeyInfo.researchRegion ?? keyInfo.researchRegion),
-    dataSources: cleanConfirmedKeyInfoValue("dataSources", userKeyInfo.dataSources ?? keyInfo.dataSources),
-    researchMethods: cleanConfirmedKeyInfoValue("researchMethods", userKeyInfo.researchMethods ?? keyInfo.researchMethods),
-    theoreticalBases: cleanConfirmedKeyInfoValue("theoreticalBases", userKeyInfo.theoreticalBases ?? keyInfo.theoreticalBases),
-    coreVariables: cleanConfirmedKeyInfoValue("coreVariables", userKeyInfo.coreVariables ?? keyInfo.coreVariables),
-    researchHypotheses: cleanConfirmedKeyInfoValue("researchHypotheses", userKeyInfo.researchHypotheses ?? keyInfo.researchHypotheses),
-    mainArguments: cleanConfirmedKeyInfoValue("mainArguments", userKeyInfo.mainArguments ?? keyInfo.mainArguments),
-    secondaryArguments: cleanConfirmedKeyInfoValue("secondaryArguments", userKeyInfo.secondaryArguments ?? keyInfo.secondaryArguments),
-    mainFindings: cleanConfirmedKeyInfoValue("mainFindings", userKeyInfo.mainFindings ?? keyInfo.mainFindings),
-    academicContribution: cleanConfirmedKeyInfoValue("academicContribution", userKeyInfo.academicContribution ?? keyInfo.academicContribution),
-    researchGaps: cleanConfirmedKeyInfoValue("researchGaps", userKeyInfo.researchGaps ?? keyInfo.researchGaps),
-    futureDirections: cleanConfirmedKeyInfoValue("futureDirections", userKeyInfo.futureDirections ?? keyInfo.futureDirections),
-    innovations: cleanConfirmedKeyInfoValue("innovations", userKeyInfo.innovations ?? keyInfo.innovations),
-    limitations: cleanConfirmedKeyInfoValue("limitations", userKeyInfo.limitations ?? keyInfo.limitations),
-    quotableStatements: cleanConfirmedKeyInfoValue("quotableStatements", userKeyInfo.quotableStatements ?? keyInfo.quotableStatements),
-    relevanceToUser: cleanConfirmedKeyInfoValue("relevanceToUser", userKeyInfo.relevanceToUser ?? keyInfo.relevanceToUser),
-  };
-  const filteredFields = buildFilteredKeyInfoMessages(userKeyInfo, keyInfo, confirmedKeyInfo);
-  const polishedFields = buildPolishedKeyInfoMessages(userKeyInfo, keyInfo, confirmedKeyInfo);
-  const paper = await prisma.paper.update({
-    where: { id },
-    data: {
-      researchTopic: confirmedKeyInfo.researchTopic,
-      researchObject: confirmedKeyInfo.researchObject,
-      researchRegion: confirmedKeyInfo.researchRegion,
-      dataSources: confirmedKeyInfo.dataSources,
-      researchMethod: confirmedKeyInfo.researchMethods,
-      theoreticalBases: confirmedKeyInfo.theoreticalBases,
-      coreVariables: confirmedKeyInfo.coreVariables,
-      researchHypotheses: confirmedKeyInfo.researchHypotheses,
-      mainArguments: confirmedKeyInfo.mainArguments,
-      secondaryArguments: confirmedKeyInfo.secondaryArguments,
-      mainFindings: confirmedKeyInfo.mainFindings,
-      academicContribution: confirmedKeyInfo.academicContribution,
-      researchGaps: confirmedKeyInfo.researchGaps,
-      futureDirections: confirmedKeyInfo.futureDirections,
-      innovations: confirmedKeyInfo.innovations,
-      limitations: confirmedKeyInfo.limitations,
-      quotableStatements: confirmedKeyInfo.quotableStatements,
-      relevanceToUser: confirmedKeyInfo.relevanceToUser,
-    },
-  });
 
-  await prisma.keyInfoExtraction.update({
-    where: { id: extraction.id },
-    data: { status: "confirmed", confirmedAt: new Date() },
-  });
-
-  await prisma.aiSuggestion.updateMany({
-    where: {
-      userId,
+  let confirmation;
+  try {
+    confirmation = await confirmOpenKeyInfoDraft(prisma, {
       paperId: id,
-      type: "key_info_extraction",
-      status: "pending",
-    },
-    data: { status: "accepted" },
-  });
+      userId,
+      extractionId,
+      prepare(extraction: { resultJson: string }) {
+        const keyInfo = JSON.parse(extraction.resultJson) as KeyInfo;
+        const confirmedKeyInfo = {
+          researchTopic: cleanConfirmedKeyInfoValue("researchTopic", userKeyInfo.researchTopic ?? keyInfo.researchTopic),
+          researchObject: cleanConfirmedKeyInfoValue("researchObject", userKeyInfo.researchObject ?? keyInfo.researchObject),
+          researchRegion: cleanConfirmedKeyInfoValue("researchRegion", userKeyInfo.researchRegion ?? keyInfo.researchRegion),
+          dataSources: cleanConfirmedKeyInfoValue("dataSources", userKeyInfo.dataSources ?? keyInfo.dataSources),
+          researchMethods: cleanConfirmedKeyInfoValue("researchMethods", userKeyInfo.researchMethods ?? keyInfo.researchMethods),
+          theoreticalBases: cleanConfirmedKeyInfoValue("theoreticalBases", userKeyInfo.theoreticalBases ?? keyInfo.theoreticalBases),
+          coreVariables: cleanConfirmedKeyInfoValue("coreVariables", userKeyInfo.coreVariables ?? keyInfo.coreVariables),
+          researchHypotheses: cleanConfirmedKeyInfoValue("researchHypotheses", userKeyInfo.researchHypotheses ?? keyInfo.researchHypotheses),
+          mainArguments: cleanConfirmedKeyInfoValue("mainArguments", userKeyInfo.mainArguments ?? keyInfo.mainArguments),
+          secondaryArguments: cleanConfirmedKeyInfoValue("secondaryArguments", userKeyInfo.secondaryArguments ?? keyInfo.secondaryArguments),
+          mainFindings: cleanConfirmedKeyInfoValue("mainFindings", userKeyInfo.mainFindings ?? keyInfo.mainFindings),
+          academicContribution: cleanConfirmedKeyInfoValue("academicContribution", userKeyInfo.academicContribution ?? keyInfo.academicContribution),
+          researchGaps: cleanConfirmedKeyInfoValue("researchGaps", userKeyInfo.researchGaps ?? keyInfo.researchGaps),
+          futureDirections: cleanConfirmedKeyInfoValue("futureDirections", userKeyInfo.futureDirections ?? keyInfo.futureDirections),
+          innovations: cleanConfirmedKeyInfoValue("innovations", userKeyInfo.innovations ?? keyInfo.innovations),
+          limitations: cleanConfirmedKeyInfoValue("limitations", userKeyInfo.limitations ?? keyInfo.limitations),
+          quotableStatements: cleanConfirmedKeyInfoValue("quotableStatements", userKeyInfo.quotableStatements ?? keyInfo.quotableStatements),
+          relevanceToUser: cleanConfirmedKeyInfoValue("relevanceToUser", userKeyInfo.relevanceToUser ?? keyInfo.relevanceToUser),
+        };
+        return {
+          confirmedKeyInfo,
+          filteredFields: buildFilteredKeyInfoMessages(userKeyInfo, keyInfo, confirmedKeyInfo),
+          polishedFields: buildPolishedKeyInfoMessages(userKeyInfo, keyInfo, confirmedKeyInfo),
+          paperData: {
+            researchTopic: confirmedKeyInfo.researchTopic,
+            researchObject: confirmedKeyInfo.researchObject,
+            researchRegion: confirmedKeyInfo.researchRegion,
+            dataSources: confirmedKeyInfo.dataSources,
+            researchMethod: confirmedKeyInfo.researchMethods,
+            theoreticalBases: confirmedKeyInfo.theoreticalBases,
+            coreVariables: confirmedKeyInfo.coreVariables,
+            researchHypotheses: confirmedKeyInfo.researchHypotheses,
+            mainArguments: confirmedKeyInfo.mainArguments,
+            secondaryArguments: confirmedKeyInfo.secondaryArguments,
+            mainFindings: confirmedKeyInfo.mainFindings,
+            academicContribution: confirmedKeyInfo.academicContribution,
+            researchGaps: confirmedKeyInfo.researchGaps,
+            futureDirections: confirmedKeyInfo.futureDirections,
+            innovations: confirmedKeyInfo.innovations,
+            limitations: confirmedKeyInfo.limitations,
+            quotableStatements: confirmedKeyInfo.quotableStatements,
+            relevanceToUser: confirmedKeyInfo.relevanceToUser,
+          },
+        };
+      },
+    });
+  } catch (error) {
+    if (error instanceof KeyInfoLifecycleConflict) {
+      return NextResponse.json({ error: "该精读草稿已失效、被拒绝或已经确认，请刷新后重试。" }, { status: 409 });
+    }
+    throw error;
+  }
+
+  const { paper, prepared } = confirmation;
+  const { confirmedKeyInfo, filteredFields, polishedFields } = prepared;
 
   const networkUpdates = await syncConfirmedKeyInfoToKnowledgeNetwork({
     userId,

@@ -7,8 +7,8 @@ import { assessTextQuality, choosePaperTitle, cleanExtractedText, extractMetadat
 import { extractFirstPageTitleWithOcr } from "@/lib/ocr-service";
 import { extractPdfText } from "@/lib/pdf-service";
 import { aiService } from "@/lib/ai-service";
-import { isReliableInsight } from "@/lib/paper-insights";
 import { isSuspiciousJournalForPaper, sanitizeJournalForPaper } from "@/lib/metadata-quality";
+import { replaceOpenKeyInfoDraft } from "@/lib/key-info-lifecycle.mjs";
 
 export async function POST(request: Request) {
   const userId = await getDefaultUserId();
@@ -230,46 +230,15 @@ async function repairTextAndMetadataForPaper(paper: {
       year: paper.year || metadata.year || null,
       doi: paper.doi || metadata.doi || null,
       keywords: finalKeywords,
-      ...(keyInfo
-        ? {
-            researchTopic: actionableValue(keyInfo.researchTopic, "researchTopic", finalTitle),
-            researchObject: actionableValue(keyInfo.researchObject, "researchObject", finalTitle),
-            researchRegion: actionableValue(keyInfo.researchRegion, "researchRegion", finalTitle),
-            dataSources: actionableValue(keyInfo.dataSources, "dataSources", finalTitle),
-            researchMethod: actionableValue(keyInfo.researchMethods, "researchMethods", finalTitle),
-            theoreticalBases: actionableValue(keyInfo.theoreticalBases, "theoreticalBases", finalTitle),
-            coreVariables: actionableValue(keyInfo.coreVariables, "coreVariables", finalTitle),
-            researchHypotheses: actionableValue(keyInfo.researchHypotheses, "researchHypotheses", finalTitle),
-            mainArguments: actionableValue(keyInfo.mainArguments, "mainArguments", finalTitle),
-            secondaryArguments: actionableValue(keyInfo.secondaryArguments, "secondaryArguments", finalTitle),
-            mainFindings: actionableValue(keyInfo.mainFindings, "mainFindings", finalTitle),
-            academicContribution: actionableValue(keyInfo.academicContribution, "academicContribution", finalTitle),
-            researchGaps: actionableValue(keyInfo.researchGaps, "researchGaps", finalTitle),
-            futureDirections: actionableValue(keyInfo.futureDirections, "futureDirections", finalTitle),
-            innovations: actionableValue(keyInfo.innovations, "innovations", finalTitle),
-            limitations: actionableValue(keyInfo.limitations, "limitations", finalTitle),
-            quotableStatements: actionableValue(keyInfo.quotableStatements, "quotableStatements", finalTitle),
-            relevanceToUser: actionableValue(keyInfo.relevanceToUser, "relevanceToUser", finalTitle),
-          }
-        : {}),
     },
   });
 
   if (keyInfo) {
-    await prisma.keyInfoExtraction.updateMany({
-      where: { userId, paperId: paper.id, status: "pending" },
-      data: { status: "superseded" },
-    });
-
-    await prisma.keyInfoExtraction.create({
-      data: {
-        userId,
-        workspaceId,
-        paperId: paper.id,
-        resultJson: JSON.stringify(keyInfo),
-        status: "pending",
-        aiGenerated: true,
-      },
+    await replaceOpenKeyInfoDraft(prisma, {
+      userId,
+      workspaceId,
+      paperId: paper.id,
+      resultJson: JSON.stringify(keyInfo),
     });
   }
 
@@ -288,14 +257,6 @@ async function repairTextAndMetadataForPaper(paper: {
       ),
     );
   }
-}
-
-function actionableValue(value?: string | null, field = "general", title?: string | null) {
-  const cleaned = String(value || "").trim();
-  if (!cleaned) return undefined;
-  if (/待识别|待人工确认|未可靠识别|文本质量不足|暂不生成|需要 OCR|无法可靠|人工判断/.test(cleaned)) return undefined;
-  if (!isReliableInsight(cleaned, field, title)) return undefined;
-  return cleaned;
 }
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string) {

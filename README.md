@@ -41,7 +41,11 @@ npm run dev
 ```bash
 npm run lint
 npm run build
+npm test
+npm run audit:data
 ```
+
+生产构建启动后，可运行 `npm run test:smoke` 检查八个主页面、`/api/health` 和 `/api/papers` 的响应结构。`npm run health` 在应用不可达或健康检查失败时会返回非零退出码，适合接入自动化质量门。
 
 ## 数据库初始化
 
@@ -63,7 +67,7 @@ npm run db:generate
 - 知识树：创建主题、理论、方法、变量、结论等节点，AI 建议需确认，支持关联文献和摘录。
 - 观点证据链：观点、原文语句、解释、来源文献、适用位置和导出。
 - 文献矩阵：选择文献生成矩阵，支持 CSV、Markdown、Word 兼容文本和引用导出。
-- 设置页：术语表、引用格式模板、AI 配置占位、导出入口和后续 OCR/Zotero 扩展说明。
+- 设置页：术语表、引用格式模板、真实 AI Provider、OCR 和 Zotero 连接状态，以及数据导出入口。
 
 ## API 路由概览
 
@@ -82,9 +86,9 @@ npm run db:generate
 - `GET /api/export/bibtex`，`GET /api/export/ris`，`GET /api/export/matrix`，`GET /api/export/evidence`，`GET /api/export/excerpts`，`GET /api/export/word`
 - `GET/POST /api/settings/glossary`，`GET/POST /api/settings/citation-styles`
 
-## AI Service Mock
+## AI Service
 
-AI 统一封装在 `src/lib/ai-service.ts`，页面和 API 不直接写死模型调用。当前返回结构化 mock JSON，后续可替换为 OpenAI、DeepSeek、通义或智谱等服务。
+AI 统一封装在 `src/lib/ai-service.ts`，页面和 API 不直接写死模型调用。系统支持 OpenAI、DeepSeek、通义、智谱及 OpenAI-compatible Provider；没有配置密钥或真实调用失败时，会回退到本地规则，并明确标记需要人工复核。
 
 已预留函数：
 
@@ -136,24 +140,33 @@ AI 统一封装在 `src/lib/ai-service.ts`，页面和 API 不直接写死模型
 - 文献矩阵、综述素材和多格式导出
 - `.env.example` 和开发说明
 
-## 已预留但未完整实现
+## 已实现但仍需加强
 
-- OCR Service：已保留 `ocrStatus` 和服务层扩展位置，扫描版 PDF 后续接入 Tesseract 或云 OCR。
+- OCR Service：已支持页面级文本提取、质量判断和 Tesseract OCR；扫描版长文仍需人工抽查页码和识别质量。
 - 向量检索：当前为关键词与简单相似度，后续可接入 embeddings 和本地/云向量库。
-- 真实 AI Provider：当前为 mock，后续按 `AI_SERVICE_PROVIDER` 和 API Key 接入多模型。
-- Zotero API：当前支持 BibTeX/RIS 导入导出兼容，后续可接入 Zotero OAuth/API。
+- 真实 AI Provider：已接入统一 Provider 层，但所有提取、综述和研究空白仍是候选，不能替代人工核验。
+- Zotero：已提供状态检查和单篇同步接口；批量双向同步、冲突合并和 OAuth 仍需完善。
 - 团队协作权限：已预留 Workspace/WorkspaceMember，后续扩展 owner/editor/viewer。
-- Word 插件和正式 `.docx` 导出：当前为 Word 兼容 Markdown/HTML 思路预留。
+- Word 导出：已有导出路由，正式投稿前仍需检查引用格式、图表和版式。
 - 浏览器插件和移动端：后续可复用现有 API Routes。
 
 ## 后续路线图
 
-1. 接入真实 AI Provider，并增加模型配置、调用日志、费用控制和失败重试。
-2. 引入 OCR 与页面级 PDF 坐标定位，支持扫描版 PDF 的可验证摘录。
+1. 为真实 AI 调用增加更清晰的费用边界、失败重试和可审计结果状态。
+2. 完善页面坐标定位和人工页码确认，使证据可回到“文献—原句—页码—PDF”。
 3. 增加向量检索与相似观点聚类，提升本地库搜索和证据链合并质量。
 4. 完善知识树可视化、节点证据强度评分和研究问题视图。
 5. 增加 Zotero 同步、团队协作权限、云同步和对象存储。
 6. 增加 Word 插件、浏览器插件和移动端采集入口。
+
+## 数据、版本与 KeyInfo 生命周期
+
+- `prisma/dev.db` 和 `storage/pdfs/` 是用户真实数据，只能进入私有、带哈希的异盘备份，不能进入 Git 或朋友试用包。
+- `.env` 可能包含真实 API Key，永远不提交；仓库只保存无密钥的 `.env.example`。
+- `npm run build` 会生成并净化 Next.js standalone 包：复制浏览器静态资源，同时阻止 `.env`、数据库、PDF、证书和已配置运行时密钥值进入可部署目录；本机用 `npm start` 从项目根目录加载运行时配置。
+- 项目已初始化本地 Git，但没有配置远程仓库。每次重要修改应在 `npm test`、`npm run lint` 和 `npm run build` 通过后提交。
+- 每篇文献最多保留一个 `confirmed` 版本和一个 `pending/needs_review` 草稿。生成新草稿会淘汰旧草稿；确认新草稿时会在同一事务内淘汰旧确认版本和其他草稿，历史记录只改为 `superseded`，不物理删除。
+- 完整维护、备份和恢复规则见 `docs/MAINTENANCE.md`。
 
 ## 真实 AI 与 OCR 配置
 

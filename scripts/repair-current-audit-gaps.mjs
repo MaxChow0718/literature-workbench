@@ -1,4 +1,5 @@
 import { PrismaClient } from "@prisma/client";
+import { confirmKeyInfoVersionInTransaction } from "../src/lib/key-info-lifecycle.mjs";
 
 const prisma = new PrismaClient();
 const shouldFix = process.argv.includes("--fix");
@@ -100,7 +101,7 @@ async function upsertEvidenceExcerpt(tx, paper, content, writingUse) {
 async function main() {
   const paper = await prisma.paper.findUnique({
     where: { id: DIGITAL_ECONOMY_PAPER_ID },
-    include: { keyInfoExtractions: { orderBy: { createdAt: "desc" }, take: 1 } },
+    include: { keyInfoExtractions: { where: { status: { in: ["confirmed", "pending", "needs_review"] } }, orderBy: { createdAt: "desc" }, take: 1 } },
   });
   if (!paper) {
     console.log(JSON.stringify({ found: false, id: DIGITAL_ECONOMY_PAPER_ID }, null, 2));
@@ -124,7 +125,14 @@ async function main() {
   if (shouldFix) {
     await prisma.$transaction(async (tx) => {
       await tx.paper.update({ where: { id: paper.id }, data: digitalEconomyPatch });
-      if (latest) await tx.keyInfoExtraction.update({ where: { id: latest.id }, data: { resultJson: JSON.stringify(payload), status: "confirmed", confirmedAt: new Date() } });
+      if (latest) {
+        await confirmKeyInfoVersionInTransaction(tx, {
+          userId: paper.userId,
+          paperId: paper.id,
+          extractionId: latest.id,
+          resultJson: JSON.stringify(payload),
+        });
+      }
       await upsertEvidenceExcerpt(tx, paper, sourceEvidence.mainFindings, "研究结论比较");
       await upsertEvidenceExcerpt(tx, paper, sourceEvidence.academicContribution, "创新点/贡献比较");
       await upsertEvidenceExcerpt(tx, paper, sourceEvidence.researchGaps, "研究空白");

@@ -1,4 +1,5 @@
 import { PrismaClient } from "@prisma/client";
+import { replaceOpenKeyInfoDraft } from "../src/lib/key-info-lifecycle.mjs";
 
 const prisma = new PrismaClient();
 const shouldFix = process.argv.includes("--fix");
@@ -89,26 +90,26 @@ async function main() {
   const ids = Object.keys(replacements);
   const papers = await prisma.paper.findMany({
     where: { id: { in: ids } },
-    include: { keyInfoExtractions: { orderBy: { createdAt: "desc" }, take: 1 } },
+    include: { keyInfoExtractions: { where: { status: { in: ["confirmed", "pending", "needs_review"] } }, orderBy: { createdAt: "desc" }, take: 2 } },
   });
 
   const changes = [];
   for (const paper of papers) {
     const patch = replacements[paper.id];
     if (!patch) continue;
-    const latest = paper.keyInfoExtractions[0];
+    const latest = paper.keyInfoExtractions.find((item) => item.status === "pending" || item.status === "needs_review") ?? paper.keyInfoExtractions.find((item) => item.status === "confirmed");
     const payload = parseJson(latest?.resultJson);
-    const data = {};
     for (const [field, value] of Object.entries(patch)) {
-      data[field] = value;
       payload[field] = value;
       updateSource(payload, field, value, evidenceFor(payload, field, paper));
       changes.push({ id: paper.id, title: paper.title, field, value });
     }
     if (shouldFix) {
-      await prisma.$transaction(async (tx) => {
-        await tx.paper.update({ where: { id: paper.id }, data });
-        if (latest) await tx.keyInfoExtraction.update({ where: { id: latest.id }, data: { resultJson: JSON.stringify(payload), status: "pending" } });
+      await replaceOpenKeyInfoDraft(prisma, {
+        userId: paper.userId,
+        workspaceId: paper.workspaceId,
+        paperId: paper.id,
+        resultJson: JSON.stringify(payload),
       });
     }
   }
