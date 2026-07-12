@@ -1,0 +1,995 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>文献工作台效果图</title>
+    <style>
+      :root {
+        --bg: #f5f6f3;
+        --panel: #ffffff;
+        --panel-soft: #fafbf8;
+        --line: #d9ded7;
+        --line-soft: #e7ebe5;
+        --text: #18212f;
+        --muted: #667085;
+        --green: #0f766e;
+        --green-soft: #dff4ec;
+        --blue: #2457a6;
+        --blue-soft: #e8f0ff;
+        --amber: #b45309;
+        --amber-soft: #fff3d8;
+        --violet: #6d28d9;
+        --violet-soft: #ede9fe;
+        --red: #b42318;
+        --shadow: 0 18px 45px rgba(24, 33, 47, 0.11);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        background: #e8ebe5;
+        color: var(--text);
+        font-family:
+          Inter, "Segoe UI", "Microsoft YaHei", "PingFang SC", Arial, sans-serif;
+      }
+
+      .page {
+        display: grid;
+        gap: 40px;
+        padding: 40px;
+      }
+
+      .screen-wrap {
+        display: grid;
+        gap: 14px;
+      }
+
+      .caption {
+        color: #344054;
+        font-size: 18px;
+        font-weight: 700;
+      }
+
+      .screen {
+        width: 1440px;
+        height: 900px;
+        overflow: hidden;
+        border: 1px solid #cbd5d1;
+        border-radius: 8px;
+        background: var(--bg);
+        box-shadow: var(--shadow);
+      }
+
+      .app {
+        display: grid;
+        grid-template-columns: 228px minmax(0, 1fr);
+        height: 100%;
+      }
+
+      .side {
+        border-right: 1px solid var(--line);
+        background: #fbfcfa;
+        padding: 18px 14px;
+      }
+
+      .brand {
+        margin-bottom: 18px;
+        padding: 4px 8px 18px;
+        border-bottom: 1px solid var(--line-soft);
+      }
+
+      .brand-title {
+        font-size: 18px;
+        font-weight: 800;
+      }
+
+      .brand-sub {
+        margin-top: 4px;
+        color: var(--muted);
+        font-size: 12px;
+      }
+
+      .nav {
+        display: grid;
+        gap: 6px;
+      }
+
+      .nav-item {
+        display: grid;
+        gap: 3px;
+        border-radius: 6px;
+        padding: 10px 11px;
+        color: #344054;
+        font-size: 13px;
+      }
+
+      .nav-item.active {
+        background: var(--green-soft);
+        color: #064e49;
+        font-weight: 700;
+      }
+
+      .nav-help {
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 400;
+      }
+
+      .main {
+        display: grid;
+        grid-template-rows: auto minmax(0, 1fr);
+        min-width: 0;
+      }
+
+      .topbar {
+        display: flex;
+        min-height: 72px;
+        align-items: center;
+        justify-content: space-between;
+        gap: 18px;
+        border-bottom: 1px solid var(--line);
+        background: #fff;
+        padding: 16px 24px;
+      }
+
+      .title-block {
+        min-width: 0;
+      }
+
+      .eyebrow {
+        color: var(--green);
+        font-size: 12px;
+        font-weight: 800;
+        letter-spacing: 0.03em;
+      }
+
+      h1 {
+        margin: 2px 0 0;
+        font-size: 24px;
+        line-height: 1.2;
+      }
+
+      .search {
+        width: 360px;
+        height: 38px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: #f9faf7;
+        color: var(--muted);
+        padding: 10px 13px;
+        font-size: 13px;
+      }
+
+      .content {
+        min-height: 0;
+        overflow: hidden;
+        padding: 20px 24px 24px;
+      }
+
+      .grid {
+        display: grid;
+        gap: 16px;
+      }
+
+      .cols-library {
+        grid-template-columns: minmax(0, 1fr) 330px;
+      }
+
+      .cols-reader {
+        grid-template-columns: 260px minmax(0, 1fr) 360px;
+      }
+
+      .cols-knowledge {
+        grid-template-columns: 360px minmax(0, 1fr);
+      }
+
+      .panel {
+        overflow: hidden;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--panel);
+      }
+
+      .panel.pad {
+        padding: 16px;
+      }
+
+      .panel-head {
+        display: flex;
+        min-height: 48px;
+        align-items: center;
+        justify-content: space-between;
+        border-bottom: 1px solid var(--line-soft);
+        padding: 0 16px;
+        font-size: 14px;
+        font-weight: 800;
+      }
+
+      .toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+
+      .button {
+        display: inline-flex;
+        height: 36px;
+        align-items: center;
+        justify-content: center;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: #fff;
+        color: #344054;
+        padding: 0 12px;
+        font-size: 13px;
+        font-weight: 700;
+      }
+
+      .button.primary {
+        border-color: var(--green);
+        background: var(--green);
+        color: #fff;
+      }
+
+      .button.blue {
+        border-color: var(--blue);
+        background: var(--blue);
+        color: #fff;
+      }
+
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 12px;
+        margin-bottom: 16px;
+      }
+
+      .stat {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: #fff;
+        padding: 14px;
+      }
+
+      .stat-num {
+        font-size: 24px;
+        font-weight: 800;
+      }
+
+      .stat-label {
+        margin-top: 4px;
+        color: var(--muted);
+        font-size: 12px;
+      }
+
+      .upload-queue {
+        display: grid;
+        gap: 10px;
+        padding: 14px;
+      }
+
+      .queue-row {
+        display: grid;
+        grid-template-columns: 1fr 110px 110px 128px;
+        align-items: center;
+        gap: 12px;
+        border: 1px solid var(--line-soft);
+        border-radius: 7px;
+        background: var(--panel-soft);
+        padding: 10px 12px;
+        font-size: 13px;
+      }
+
+      .table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 13px;
+      }
+
+      .table th,
+      .table td {
+        border-bottom: 1px solid var(--line-soft);
+        padding: 12px 14px;
+        text-align: left;
+        vertical-align: top;
+      }
+
+      .table th {
+        background: #fafbf8;
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 800;
+      }
+
+      .paper-title {
+        color: var(--text);
+        font-weight: 800;
+      }
+
+      .paper-meta {
+        margin-top: 4px;
+        color: var(--muted);
+        font-size: 12px;
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        border-radius: 4px;
+        background: #eef1ed;
+        color: #475467;
+        padding: 3px 7px;
+        font-size: 11px;
+        font-weight: 800;
+      }
+
+      .badge.green {
+        background: var(--green-soft);
+        color: var(--green);
+      }
+
+      .badge.amber {
+        background: var(--amber-soft);
+        color: var(--amber);
+      }
+
+      .badge.blue {
+        background: var(--blue-soft);
+        color: var(--blue);
+      }
+
+      .badge.violet {
+        background: var(--violet-soft);
+        color: var(--violet);
+      }
+
+      .right-note {
+        display: grid;
+        gap: 12px;
+        padding: 16px;
+        font-size: 13px;
+        line-height: 1.7;
+      }
+
+      .task-card {
+        border: 1px solid var(--line-soft);
+        border-radius: 8px;
+        background: #fafbf8;
+        padding: 12px;
+      }
+
+      .task-title {
+        font-weight: 800;
+      }
+
+      .task-desc {
+        margin-top: 5px;
+        color: var(--muted);
+      }
+
+      .mini-list {
+        display: grid;
+        gap: 8px;
+        padding: 12px;
+      }
+
+      .mini-paper {
+        border-radius: 7px;
+        padding: 10px;
+        font-size: 12px;
+      }
+
+      .mini-paper.active {
+        background: var(--green-soft);
+      }
+
+      .reader-paper {
+        display: grid;
+        grid-template-rows: auto minmax(0, 1fr);
+        height: 790px;
+      }
+
+      .pdf-area {
+        margin: 16px;
+        border: 1px solid #cfd6d0;
+        border-radius: 7px;
+        background: #f8f8f5;
+        padding: 28px 44px;
+        font-family: Georgia, "Times New Roman", serif;
+        color: #222;
+        line-height: 1.7;
+      }
+
+      .pdf-title {
+        margin-bottom: 18px;
+        font-family: Inter, "Microsoft YaHei", sans-serif;
+        font-size: 22px;
+        font-weight: 800;
+      }
+
+      .selected {
+        border-radius: 3px;
+        background: #fff2a8;
+        box-decoration-break: clone;
+        padding: 1px 2px;
+      }
+
+      .work-panel {
+        display: grid;
+        gap: 12px;
+        padding: 14px;
+      }
+
+      .step {
+        display: grid;
+        grid-template-columns: 24px 1fr;
+        gap: 10px;
+        align-items: start;
+      }
+
+      .step-num {
+        display: grid;
+        width: 24px;
+        height: 24px;
+        place-items: center;
+        border-radius: 50%;
+        background: var(--green);
+        color: #fff;
+        font-size: 12px;
+        font-weight: 900;
+      }
+
+      .textarea-like {
+        min-height: 118px;
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        background: #fff;
+        color: #344054;
+        padding: 10px;
+        font-size: 13px;
+        line-height: 1.6;
+      }
+
+      .segmented {
+        display: flex;
+        gap: 6px;
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        padding: 4px;
+      }
+
+      .segment {
+        flex: 1;
+        border-radius: 5px;
+        padding: 8px;
+        text-align: center;
+        font-size: 12px;
+        font-weight: 800;
+      }
+
+      .segment.active {
+        background: var(--green);
+        color: #fff;
+      }
+
+      .node-board {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 14px;
+      }
+
+      .node-col {
+        display: grid;
+        align-content: start;
+        gap: 10px;
+        min-height: 690px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: #fff;
+        padding: 12px;
+      }
+
+      .node-card {
+        border: 1px solid var(--line-soft);
+        border-radius: 8px;
+        background: #fafbf8;
+        padding: 12px;
+      }
+
+      .node-title {
+        margin-top: 8px;
+        font-weight: 800;
+      }
+
+      .node-desc {
+        margin-top: 6px;
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.6;
+      }
+
+      .meter {
+        height: 7px;
+        overflow: hidden;
+        border-radius: 99px;
+        background: #e7ebe5;
+        margin-top: 10px;
+      }
+
+      .meter > span {
+        display: block;
+        height: 100%;
+        border-radius: 99px;
+        background: var(--green);
+      }
+
+      .evidence-layout {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 410px;
+        gap: 16px;
+      }
+
+      .evidence-card {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: #fff;
+        padding: 16px;
+      }
+
+      blockquote {
+        margin: 12px 0;
+        border-left: 3px solid var(--green);
+        padding-left: 12px;
+        color: #344054;
+        font-size: 13px;
+        line-height: 1.7;
+      }
+
+      .matrix-grid {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 14px;
+      }
+
+      .matrix-card {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: #fff;
+        padding: 16px;
+      }
+
+      .field-grid {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 8px;
+        margin-top: 12px;
+      }
+
+      .field {
+        border: 1px solid var(--line-soft);
+        border-radius: 6px;
+        background: #fafbf8;
+        padding: 8px;
+      }
+
+      .field-label {
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 800;
+      }
+
+      .field-value {
+        margin-top: 4px;
+        font-size: 12px;
+        line-height: 1.5;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="page">
+      <section class="screen-wrap">
+        <div class="caption">效果图 1：文献库 + 批量上传结果</div>
+        <div class="screen" id="mock-library">
+          <div class="app">
+            <aside class="side">
+              <div class="brand">
+                <div class="brand-title">文献工作台</div>
+                <div class="brand-sub">Literature Workbench</div>
+              </div>
+              <nav class="nav">
+                <div class="nav-item active">文献库<span class="nav-help">上传、检索、归档文献</span></div>
+                <div class="nav-item">PDF 阅读<span class="nav-help">阅读、摘录、翻译改写</span></div>
+                <div class="nav-item">知识树<span class="nav-help">主题、理论、方法网络</span></div>
+                <div class="nav-item">证据链<span class="nav-help">观点与原文证据</span></div>
+                <div class="nav-item">文献矩阵<span class="nav-help">综述素材表</span></div>
+                <div class="nav-item">设置<span class="nav-help">AI、OCR、引用格式</span></div>
+              </nav>
+            </aside>
+            <main class="main">
+              <header class="topbar">
+                <div class="title-block">
+                  <div class="eyebrow">文献导入与管理</div>
+                  <h1>文献库</h1>
+                </div>
+                <div class="search">搜索标题、作者、摘要、关键词、笔记和摘录</div>
+                <div class="toolbar">
+                  <div class="button">导出</div>
+                  <div class="button primary">上传 PDF / ZIP</div>
+                </div>
+              </header>
+              <div class="content">
+                <div class="stats">
+                  <div class="stat"><div class="stat-num">128</div><div class="stat-label">全部文献</div></div>
+                  <div class="stat"><div class="stat-num">96</div><div class="stat-label">已解析</div></div>
+                  <div class="stat"><div class="stat-num">21</div><div class="stat-label">待复核</div></div>
+                  <div class="stat"><div class="stat-num">11</div><div class="stat-label">需要 OCR</div></div>
+                </div>
+                <div class="grid cols-library">
+                  <div class="grid">
+                    <div class="panel">
+                      <div class="panel-head">
+                        <span>批量上传结果</span>
+                        <span class="badge green">10 篇已导入</span>
+                      </div>
+                      <div class="upload-queue">
+                        <div class="queue-row">
+                          <div><strong>数字经济与知识溢出.pdf</strong><div class="paper-meta">识别到 DOI、年份、期刊</div></div>
+                          <span class="badge green">已解析</span>
+                          <span class="badge blue">已入库</span>
+                          <div class="button">进入阅读</div>
+                        </div>
+                        <div class="queue-row">
+                          <div><strong>农业社会化服务研究.pdf</strong><div class="paper-meta">标题和摘要已读取，作者待复核</div></div>
+                          <span class="badge amber">待复核</span>
+                          <span class="badge blue">已归档</span>
+                          <div class="button">补录信息</div>
+                        </div>
+                        <div class="queue-row">
+                          <div><strong>扫描版政策报告.pdf</strong><div class="paper-meta">文字层不可读，已阻止进入 AI 总结</div></div>
+                          <span class="badge amber">需要 OCR</span>
+                          <span class="badge">已保存</span>
+                          <div class="button">查看原因</div>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="panel">
+                      <div class="panel-head">
+                        <span>文献列表</span>
+                        <div class="toolbar"><span class="badge">年份</span><span class="badge">期刊</span><span class="badge">状态</span></div>
+                      </div>
+                      <table class="table">
+                        <thead>
+                          <tr><th>标题</th><th>作者</th><th>年份</th><th>期刊</th><th>状态</th><th>标签</th><th>下一步</th></tr>
+                        </thead>
+                        <tbody>
+                          <tr>
+                            <td><div class="paper-title">Digital Economy and Knowledge Spillovers</div><div class="paper-meta">DOI: 10.1000/example</div></td>
+                            <td>Chen; Wang</td><td>2023</td><td>Regional Studies</td><td><span class="badge green">已解析</span></td><td><span class="badge violet">理论</span></td><td><span class="button">阅读</span></td>
+                          </tr>
+                          <tr>
+                            <td><div class="paper-title">农业社会化服务与小农户生产率</div><div class="paper-meta">文本质量 0.91</div></td>
+                            <td>李明</td><td>2021</td><td>农业经济问题</td><td><span class="badge amber">待复核</span></td><td><span class="badge">方法</span></td><td><span class="button">确认</span></td>
+                          </tr>
+                          <tr>
+                            <td><div class="paper-title">Rural Labor Transfer and Productivity</div><div class="paper-meta">识别到 4 个知识节点</div></td>
+                            <td>Cai</td><td>2018</td><td>China Economic Review</td><td><span class="badge green">已解析</span></td><td><span class="badge blue">核心</span></td><td><span class="button">矩阵</span></td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                  <aside class="panel">
+                    <div class="panel-head">当前选中文献</div>
+                    <div class="right-note">
+                      <div class="task-card">
+                        <div class="task-title">下一步建议</div>
+                        <div class="task-desc">这篇文献已经解析完成，建议先进入阅读页确认摘要和关键结论。</div>
+                      </div>
+                      <div class="task-card">
+                        <div class="task-title">自动提取</div>
+                        <div class="task-desc">研究方法：固定效应模型；理论基础：知识溢出机制；核心变量：数字经济指数、创新产出。</div>
+                      </div>
+                      <div class="task-card">
+                        <div class="task-title">知识树候选</div>
+                        <div class="task-desc">系统建议点亮“知识溢出理论”“数字经济”“固定效应模型”。</div>
+                      </div>
+                    </div>
+                  </aside>
+                </div>
+              </div>
+            </main>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen-wrap">
+        <div class="caption">效果图 2：PDF 阅读 + 摘录工作流</div>
+        <div class="screen" id="mock-reader">
+          <div class="app">
+            <aside class="side">
+              <div class="brand">
+                <div class="brand-title">文献工作台</div>
+                <div class="brand-sub">PDF 阅读</div>
+              </div>
+              <div class="mini-list">
+                <div class="mini-paper active"><strong>Digital Economy and Knowledge Spillovers</strong><div class="paper-meta">已解析 · 2023</div></div>
+                <div class="mini-paper"><strong>农业社会化服务与小农户生产率</strong><div class="paper-meta">待复核 · 2021</div></div>
+                <div class="mini-paper"><strong>Rural Labor Transfer and Productivity</strong><div class="paper-meta">核心 · 2018</div></div>
+              </div>
+            </aside>
+            <main class="main">
+              <header class="topbar">
+                <div class="title-block">
+                  <div class="eyebrow">阅读、摘录与本地检索</div>
+                  <h1>Digital Economy and Knowledge Spillovers</h1>
+                </div>
+                <div class="toolbar">
+                  <div class="button">PDF</div>
+                  <div class="button">可读文本</div>
+                  <div class="button primary">读取选中文本</div>
+                </div>
+              </header>
+              <div class="content">
+                <div class="grid cols-reader">
+                  <div class="panel">
+                    <div class="panel-head">章节导航</div>
+                    <div class="mini-list">
+                      <div class="mini-paper active">摘要</div>
+                      <div class="mini-paper">1 Introduction</div>
+                      <div class="mini-paper">2 Literature Review</div>
+                      <div class="mini-paper">3 Data and Method</div>
+                      <div class="mini-paper">4 Results</div>
+                      <div class="mini-paper">5 Discussion</div>
+                    </div>
+                  </div>
+                  <div class="panel reader-paper">
+                    <div class="panel-head">PDF 阅读区</div>
+                    <article class="pdf-area">
+                      <div class="pdf-title">Digital Economy and Knowledge Spillovers</div>
+                      <p>
+                        This paper examines how digital infrastructure changes the cost of knowledge diffusion across cities. The empirical strategy uses panel data and fixed effects to identify the relationship between digital economy development and regional innovation outcomes.
+                      </p>
+                      <p>
+                        <span class="selected">Digital platforms reduce the marginal cost of knowledge transmission and strengthen interregional innovation spillovers.</span>
+                        The mechanism is more pronounced in regions with stronger human capital and higher market integration.
+                      </p>
+                      <p>
+                        Results suggest that digital economy development is associated with higher patent output and more frequent cross-regional collaboration. Robustness checks include alternative measures of digital infrastructure and lagged explanatory variables.
+                      </p>
+                    </article>
+                  </div>
+                  <aside class="panel">
+                    <div class="panel-head">选中文本工作区</div>
+                    <div class="work-panel">
+                      <div class="step"><div class="step-num">1</div><div><strong>确认原文</strong><div class="textarea-like">Digital platforms reduce the marginal cost of knowledge transmission and strengthen interregional innovation spillovers.</div></div></div>
+                      <div class="step"><div class="step-num">2</div><div><strong>选择用途</strong><div class="segmented"><div class="segment">引言</div><div class="segment active">文献综述</div><div class="segment">理论机制</div></div></div></div>
+                      <div class="step"><div class="step-num">3</div><div><strong>处理动作</strong><div class="toolbar" style="margin-top:8px"><div class="button primary">保存摘录</div><div class="button">翻译</div><div class="button">改写</div><div class="button">库内搜索</div></div></div></div>
+                      <div class="task-card">
+                        <div class="task-title">高级关联（默认收起）</div>
+                        <div class="task-desc">关联到知识树节点“知识溢出理论”，或转为证据链候选。</div>
+                      </div>
+                    </div>
+                  </aside>
+                </div>
+              </div>
+            </main>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen-wrap">
+        <div class="caption">效果图 3：知识树看板 + 自动点亮</div>
+        <div class="screen" id="mock-knowledge">
+          <div class="app">
+            <aside class="side">
+              <div class="brand">
+                <div class="brand-title">文献工作台</div>
+                <div class="brand-sub">永久知识树</div>
+              </div>
+              <div class="task-card">
+                <div class="task-title">系统已搭好骨架</div>
+                <div class="task-desc">上传文献后先生成待确认节点，确认后点亮，证据越多节点越强。</div>
+              </div>
+              <div class="stats" style="grid-template-columns:repeat(2,1fr); margin-top:14px">
+                <div class="stat"><div class="stat-num">18</div><div class="stat-label">待确认</div></div>
+                <div class="stat"><div class="stat-num">42</div><div class="stat-label">已点亮</div></div>
+                <div class="stat"><div class="stat-num">9</div><div class="stat-label">高频</div></div>
+                <div class="stat"><div class="stat-num">6</div><div class="stat-label">完成</div></div>
+              </div>
+              <div class="panel" style="margin-top:16px">
+                <div class="panel-head">筛选</div>
+                <div class="mini-list">
+                  <div class="mini-paper active">全部节点</div>
+                  <div class="mini-paper">研究主题</div>
+                  <div class="mini-paper">理论</div>
+                  <div class="mini-paper">研究方法</div>
+                  <div class="mini-paper">核心变量</div>
+                </div>
+              </div>
+            </aside>
+            <main class="main">
+              <header class="topbar">
+                <div class="title-block">
+                  <div class="eyebrow">主题-理论-方法-证据</div>
+                  <h1>知识树</h1>
+                </div>
+                <div class="toolbar">
+                  <div class="button">看板视图</div>
+                  <div class="button">图谱视图</div>
+                  <div class="button primary">确认全部高置信节点</div>
+                </div>
+              </header>
+              <div class="content">
+                <div class="node-board">
+                  <div class="node-col">
+                    <div class="panel-head" style="border:0;padding:0">研究主题</div>
+                    <div class="node-card">
+                      <span class="badge amber">AI 建议</span><span class="badge blue" style="margin-left:6px">3 篇支持</span>
+                      <div class="node-title">数字经济与知识溢出</div>
+                      <div class="node-desc">来自 6 篇文献标题、摘要和结论。建议点亮为主主题。</div>
+                      <div class="meter"><span style="width:82%"></span></div>
+                    </div>
+                    <div class="node-card">
+                      <span class="badge green">已点亮</span>
+                      <div class="node-title">农业社会化服务</div>
+                      <div class="node-desc">关联 11 篇文献、8 条摘录、2 个证据链。</div>
+                      <div class="meter"><span style="width:96%"></span></div>
+                    </div>
+                  </div>
+                  <div class="node-col">
+                    <div class="panel-head" style="border:0;padding:0">理论与机制</div>
+                    <div class="node-card">
+                      <span class="badge green">高频节点</span>
+                      <div class="node-title">知识溢出理论</div>
+                      <div class="node-desc">支持文献：A、B、C。适合写在理论机制部分。</div>
+                      <div class="meter"><span style="width:100%"></span></div>
+                    </div>
+                    <div class="node-card">
+                      <span class="badge amber">待确认</span>
+                      <div class="node-title">交易成本理论</div>
+                      <div class="node-desc">系统发现多篇文献提到成本、协调和信息摩擦。</div>
+                      <div class="meter"><span style="width:64%"></span></div>
+                    </div>
+                    <div class="node-card">
+                      <span class="badge violet">整理完成</span>
+                      <div class="node-title">创新扩散机制</div>
+                      <div class="node-desc">已有文献、摘录、笔记和写作用途。</div>
+                      <div class="meter"><span style="width:100%"></span></div>
+                    </div>
+                  </div>
+                  <div class="node-col">
+                    <div class="panel-head" style="border:0;padding:0">方法与变量</div>
+                    <div class="node-card">
+                      <span class="badge green">已出现</span>
+                      <div class="node-title">固定效应模型</div>
+                      <div class="node-desc">来自 5 篇实证文献的方法章节。</div>
+                      <div class="meter"><span style="width:76%"></span></div>
+                    </div>
+                    <div class="node-card">
+                      <span class="badge amber">AI 建议</span>
+                      <div class="node-title">数字经济指数</div>
+                      <div class="node-desc">变量候选。需要确认指标来源和构造方式。</div>
+                      <div class="meter"><span style="width:48%"></span></div>
+                    </div>
+                    <div class="node-card">
+                      <span class="badge green">已点亮</span>
+                      <div class="node-title">创新产出</div>
+                      <div class="node-desc">常见代理变量：专利数量、合作论文、技术转化。</div>
+                      <div class="meter"><span style="width:72%"></span></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </main>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen-wrap">
+        <div class="caption">效果图 4：证据链 + 文献矩阵输出</div>
+        <div class="screen" id="mock-evidence-matrix">
+          <div class="app">
+            <aside class="side">
+              <div class="brand">
+                <div class="brand-title">文献工作台</div>
+                <div class="brand-sub">证据与综述素材</div>
+              </div>
+              <nav class="nav">
+                <div class="nav-item active">证据链<span class="nav-help">观点、原文、来源、用途</span></div>
+                <div class="nav-item">文献矩阵<span class="nav-help">主题、方法、理论、结论</span></div>
+                <div class="nav-item">导出中心<span class="nav-help">Markdown、CSV、BibTeX</span></div>
+              </nav>
+            </aside>
+            <main class="main">
+              <header class="topbar">
+                <div class="title-block">
+                  <div class="eyebrow">从证据到综述素材</div>
+                  <h1>证据链与文献矩阵</h1>
+                </div>
+                <div class="toolbar">
+                  <div class="button">导出 Markdown</div>
+                  <div class="button">导出 CSV</div>
+                  <div class="button primary">生成综述素材</div>
+                </div>
+              </header>
+              <div class="content">
+                <div class="evidence-layout">
+                  <div class="grid">
+                    <div class="panel">
+                      <div class="panel-head">
+                        <span>系统推荐的可用证据</span>
+                        <span class="badge amber">待确认 7 条</span>
+                      </div>
+                      <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;padding:14px">
+                        <div class="evidence-card">
+                          <span class="badge amber">AI 建议</span>
+                          <h3>数字平台降低知识传播边际成本</h3>
+                          <blockquote>Digital platforms reduce the marginal cost of knowledge transmission and strengthen interregional innovation spillovers.</blockquote>
+                          <div class="paper-meta">来源：Chen & Wang, 2023 · 可用于：理论机制</div>
+                          <div class="toolbar" style="margin-top:12px"><div class="button primary">确认为证据</div><div class="button">合并相似观点</div></div>
+                        </div>
+                        <div class="evidence-card">
+                          <span class="badge green">已确认</span>
+                          <h3>数字经济强化跨区域创新协作</h3>
+                          <blockquote>Digital economy development is associated with more frequent cross-regional collaboration.</blockquote>
+                          <div class="paper-meta">来源：Regional Studies · 可用于：文献综述</div>
+                          <div class="toolbar" style="margin-top:12px"><div class="button">查看原文</div><div class="button">加入矩阵</div></div>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="panel">
+                      <div class="panel-head">文献矩阵预览</div>
+                      <div class="matrix-grid" style="padding:14px">
+                        <div class="matrix-card">
+                          <span class="badge green">可用</span>
+                          <h3>Digital Economy and Knowledge Spillovers</h3>
+                          <div class="field-grid">
+                            <div class="field"><div class="field-label">方法</div><div class="field-value">面板固定效应</div></div>
+                            <div class="field"><div class="field-label">理论</div><div class="field-value">知识溢出理论</div></div>
+                            <div class="field"><div class="field-label">结论</div><div class="field-value">降低传播成本，强化创新溢出</div></div>
+                            <div class="field"><div class="field-label">用途</div><div class="field-value">理论机制、文献综述</div></div>
+                          </div>
+                        </div>
+                        <div class="matrix-card">
+                          <span class="badge amber">待 OCR</span>
+                          <h3>扫描版政策报告</h3>
+                          <div class="field-grid">
+                            <div class="field"><div class="field-label">方法</div><div class="field-value">待识别</div></div>
+                            <div class="field"><div class="field-label">理论</div><div class="field-value">待识别</div></div>
+                            <div class="field"><div class="field-label">结论</div><div class="field-value">文本质量不足，不生成结论</div></div>
+                            <div class="field"><div class="field-label">下一步</div><div class="field-value">OCR 或补录摘要</div></div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <aside class="panel">
+                    <div class="panel-head">综述输出配置</div>
+                    <div class="right-note">
+                      <div class="task-card">
+                        <div class="task-title">输出内容</div>
+                        <div class="task-desc">文献矩阵、理论脉络、方法对比、研究不足与未来方向。</div>
+                      </div>
+                      <div class="task-card">
+                        <div class="task-title">格式</div>
+                        <div class="toolbar" style="margin-top:8px"><div class="button">Markdown</div><div class="button">CSV</div><div class="button">Word 兼容</div></div>
+                      </div>
+                      <div class="task-card">
+                        <div class="task-title">安全提示</div>
+                        <div class="task-desc">只输出素材，不直接生成完整论文。AI 生成内容保留来源并要求复核。</div>
+                      </div>
+                    </div>
+                  </aside>
+                </div>
+              </div>
+            </main>
+          </div>
+        </div>
+      </section>
+    </div>
+  </body>
+</html>

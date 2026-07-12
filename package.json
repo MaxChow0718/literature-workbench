@@ -1,0 +1,73 @@
+{
+  "name": "literature-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "dev:local": "next dev --hostname 127.0.0.1 --port 3000",
+    "build": "next build",
+    "start": "next start",
+    "start:local": "next start --hostname 127.0.0.1 --port 3000",
+    "preview:local": "next build && next start --hostname 127.0.0.1 --port 3000",
+    "lint": "eslint",
+    "health": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check-workbench.ps1",
+    "db:generate": "prisma generate",
+    "db:init": "prisma db push",
+    "quality:audit": "node scripts/audit-key-info-quality.mjs",
+    "quality:audit-readable": "node scripts/audit-readable-text.mjs",
+    "quality:audit-experience": "node scripts/audit-workbench-experience.mjs",
+    "quality:audit-integrity": "node scripts/audit-key-info-integrity.mjs",
+    "quality:fix": "node scripts/audit-key-info-quality.mjs --fix",
+    "quality:refine-key-info": "node scripts/refine-key-info-judgments.mjs",
+    "quality:normalize-key-info-sources": "node scripts/normalize-key-info-source-status.mjs",
+    "quality:repair-key-info-integrity": "node scripts/repair-key-info-integrity.mjs",
+    "quality:repair-domain-mismatches": "node scripts/repair-known-domain-mismatches.mjs",
+    "quality:repair-metadata": "node scripts/repair-corrupted-metadata-from-readable-text.mjs --fix",
+    "quality:repair-source-paste": "node scripts/repair-key-info-source-paste.mjs --fix",
+    "quality:repair-mentor-cards": "node scripts/repair-key-info-mentor-card-quality.mjs --fix",
+    "quality:repair-template-pollution": "node scripts/repair-domain-template-pollution.mjs --fix",
+    "quality:repair-review-contamination": "node scripts/repair-review-domain-contamination.mjs --fix",
+    "quality:repair-current-audit-gaps": "node scripts/repair-current-audit-gaps.mjs --fix",
+    "quality:repair-judgment-quality": "node scripts/repair-backfill-judgment-quality.mjs --fix",
+    "quality:backfill-targeted-contributions": "node scripts/backfill-targeted-academic-contributions.mjs --fix",
+    "quality:backfill-core-judgments": "node scripts/backfill-core-judgments-from-abstract.mjs",
+    "quality:backfill-evidence-excerpts": "node scripts/backfill-candidate-evidence-excerpts-v2.mjs",
+    "quality:apply-key-info": "node scripts/apply-reliable-key-info-suggestions.mjs --fix",
+    "quality:rebuild-key-info": "node scripts/rebuild-key-info-local.mjs --missing-active",
+    "quality:rebuild-key-info:direct": "node scripts/rebuild-key-info-direct.mjs",
+    "quality:repair-literature": "node scripts/repair-literature-quality.mjs",
+    "quality:repair-literature:check": "node scripts/repair-literature-quality.mjs --dry-run",
+    "data:reset": "node scripts/reset-workbench-data.mjs",
+    "data:import-core": "node scripts/import-core-pdfs.mjs",
+    "share:package": "node scripts/create-share-package.mjs"
+  },
+  "dependencies": {
+    "@prisma/client": "^6.19.3",
+    "adm-zip": "^0.5.17",
+    "lucide-react": "^1.16.0",
+    "next": "16.2.7",
+    "pdf-parse": "^1.1.1",
+    "pdfjs-dist": "^6.0.227",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "tesseract.js": "^7.0.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4",
+    "@types/adm-zip": "^0.5.8",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^9",
+    "eslint-config-next": "16.2.7",
+    "prisma": "^6.19.3",
+    "tailwindcss": "^4",
+    "typescript": "^5"
+  },
+  "overrides": {
+    "next": {
+      "postcss": "8.5.15"
+    }
+  }
+}

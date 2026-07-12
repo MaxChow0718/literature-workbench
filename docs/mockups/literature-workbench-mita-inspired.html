@@ -1,0 +1,877 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>文献工作台效果图</title>
+    <style>
+      :root {
+        --bg: #f6f7f4;
+        --panel: #ffffff;
+        --ink: #172033;
+        --muted: #627087;
+        --line: #dce3df;
+        --teal: #0f766e;
+        --teal-soft: #d9f1eb;
+        --amber: #b7791f;
+        --amber-soft: #fff3d7;
+        --blue: #315f9f;
+        --blue-soft: #e4eefb;
+        --rose: #a13d58;
+        --rose-soft: #f8e5eb;
+        --shadow: 0 20px 60px rgba(28, 37, 50, 0.08);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--ink);
+        font-family:
+          "Inter", "SF Pro Display", "Segoe UI", "Microsoft YaHei", Arial, sans-serif;
+      }
+
+      .app {
+        width: 1440px;
+        height: 980px;
+        margin: 0 auto;
+        display: grid;
+        grid-template-columns: 252px 1fr 320px;
+        background: var(--bg);
+        overflow: hidden;
+      }
+
+      .sidebar {
+        border-right: 1px solid var(--line);
+        background: #fbfcfa;
+        padding: 24px 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 22px;
+      }
+
+      .brand {
+        padding: 0 8px 18px;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .brand strong {
+        display: block;
+        font-size: 18px;
+        letter-spacing: 0;
+        color: var(--teal);
+      }
+
+      .brand span {
+        display: block;
+        margin-top: 6px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      .nav {
+        display: grid;
+        gap: 8px;
+      }
+
+      .nav-item {
+        display: grid;
+        grid-template-columns: 30px 1fr;
+        gap: 10px;
+        align-items: start;
+        padding: 12px 10px;
+        border-radius: 8px;
+        color: #2a3548;
+      }
+
+      .nav-item.active {
+        background: var(--teal-soft);
+        color: var(--teal);
+      }
+
+      .nav-item .icon {
+        width: 30px;
+        height: 30px;
+        display: grid;
+        place-items: center;
+        border-radius: 8px;
+        background: #eef2ef;
+        font-size: 16px;
+      }
+
+      .nav-item.active .icon {
+        background: #c6e7de;
+      }
+
+      .nav-item strong {
+        display: block;
+        font-size: 14px;
+        margin-bottom: 4px;
+      }
+
+      .nav-item span {
+        display: block;
+        font-size: 12px;
+        line-height: 1.45;
+        color: var(--muted);
+      }
+
+      .side-footer {
+        margin-top: auto;
+        border-top: 1px solid var(--line);
+        padding: 16px 8px 0;
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.7;
+      }
+
+      .main {
+        padding: 28px 28px 36px;
+        overflow: hidden;
+      }
+
+      .topbar {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 18px;
+        align-items: center;
+        margin-bottom: 20px;
+      }
+
+      .searchbox {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        height: 58px;
+        display: grid;
+        grid-template-columns: 42px 1fr auto;
+        align-items: center;
+        padding: 0 12px 0 16px;
+        box-shadow: var(--shadow);
+      }
+
+      .searchbox .magnify {
+        color: var(--teal);
+        font-size: 20px;
+      }
+
+      .searchbox .placeholder {
+        color: #2c3a4f;
+        font-size: 17px;
+      }
+
+      .searchbox button,
+      .primary {
+        border: 0;
+        border-radius: 8px;
+        background: var(--teal);
+        color: white;
+        height: 40px;
+        padding: 0 18px;
+        font-weight: 700;
+        font-size: 14px;
+      }
+
+      .mode-switch {
+        display: flex;
+        align-items: center;
+        background: #edf2ef;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 4px;
+        gap: 4px;
+      }
+
+      .mode-switch button {
+        border: 0;
+        background: transparent;
+        height: 34px;
+        padding: 0 14px;
+        border-radius: 6px;
+        color: var(--muted);
+        font-weight: 700;
+      }
+
+      .mode-switch button.active {
+        background: var(--panel);
+        color: var(--teal);
+        box-shadow: 0 4px 16px rgba(15, 118, 110, 0.12);
+      }
+
+      .hero {
+        display: grid;
+        grid-template-columns: 1.08fr 0.92fr;
+        gap: 18px;
+        margin-bottom: 18px;
+      }
+
+      .upload-panel,
+      .result-panel,
+      .section,
+      .right-panel {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+      }
+
+      .upload-panel {
+        padding: 22px;
+      }
+
+      .panel-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 14px;
+      }
+
+      .panel-title h1,
+      .panel-title h2,
+      .panel-title h3 {
+        margin: 0;
+        font-size: 22px;
+        letter-spacing: 0;
+      }
+
+      .panel-title p {
+        margin: 6px 0 0;
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      .dropzone {
+        border: 1.5px dashed #9accc2;
+        background: #f1faf7;
+        border-radius: 8px;
+        height: 156px;
+        display: grid;
+        place-items: center;
+        text-align: center;
+        padding: 22px;
+      }
+
+      .dropzone strong {
+        display: block;
+        font-size: 18px;
+        margin-bottom: 8px;
+      }
+
+      .dropzone span {
+        color: var(--muted);
+        line-height: 1.55;
+      }
+
+      .quick-actions {
+        margin-top: 14px;
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 10px;
+      }
+
+      .action {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 12px;
+        min-height: 74px;
+      }
+
+      .action strong {
+        font-size: 14px;
+      }
+
+      .action span {
+        display: block;
+        margin-top: 6px;
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.45;
+      }
+
+      .result-panel {
+        padding: 18px;
+      }
+
+      .status-row {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin: 12px 0 14px;
+      }
+
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 28px;
+        padding: 0 10px;
+        border-radius: 7px;
+        font-size: 13px;
+        font-weight: 700;
+      }
+
+      .pill.teal {
+        color: var(--teal);
+        background: var(--teal-soft);
+      }
+
+      .pill.amber {
+        color: var(--amber);
+        background: var(--amber-soft);
+      }
+
+      .pill.blue {
+        color: var(--blue);
+        background: var(--blue-soft);
+      }
+
+      .pill.rose {
+        color: var(--rose);
+        background: var(--rose-soft);
+      }
+
+      .paper-title {
+        margin: 0;
+        font-size: 18px;
+        line-height: 1.35;
+      }
+
+      .trace {
+        display: grid;
+        gap: 8px;
+        margin-top: 12px;
+      }
+
+      .trace-row {
+        display: grid;
+        grid-template-columns: 82px 1fr auto;
+        align-items: center;
+        gap: 10px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .trace-row strong {
+        color: var(--ink);
+      }
+
+      .confidence {
+        color: var(--teal);
+        font-weight: 800;
+      }
+
+      .confirm-bar {
+        margin-top: 14px;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+      }
+
+      .secondary {
+        height: 38px;
+        border: 1px solid var(--line);
+        background: #fff;
+        border-radius: 8px;
+        color: #283449;
+        font-weight: 700;
+      }
+
+      .content-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 18px;
+      }
+
+      .section {
+        min-height: 252px;
+        padding: 18px;
+      }
+
+      .section h2 {
+        margin: 0 0 4px;
+        font-size: 18px;
+      }
+
+      .section .hint {
+        margin: 0 0 14px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      .summary {
+        display: grid;
+        gap: 10px;
+      }
+
+      .summary-line {
+        display: grid;
+        grid-template-columns: 84px 1fr;
+        gap: 12px;
+        padding: 10px 0;
+        border-bottom: 1px solid #edf1ee;
+        line-height: 1.5;
+      }
+
+      .summary-line:last-child {
+        border-bottom: 0;
+      }
+
+      .summary-line strong {
+        color: #374151;
+      }
+
+      .summary-line span {
+        color: var(--muted);
+      }
+
+      .node-list {
+        display: grid;
+        gap: 10px;
+      }
+
+      .node {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 11px 12px;
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 8px;
+        align-items: center;
+      }
+
+      .node strong {
+        font-size: 14px;
+      }
+
+      .node span {
+        display: block;
+        margin-top: 4px;
+        color: var(--muted);
+        font-size: 12px;
+      }
+
+      .mini-button {
+        height: 30px;
+        padding: 0 10px;
+        border-radius: 7px;
+        border: 1px solid #b9c8c2;
+        background: #fff;
+        color: #334155;
+        font-weight: 700;
+      }
+
+      .library {
+        margin-top: 18px;
+      }
+
+      .library-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 12px;
+      }
+
+      .library-header h2 {
+        margin: 0;
+        font-size: 18px;
+      }
+
+      .filters {
+        display: flex;
+        gap: 8px;
+      }
+
+      .filter {
+        height: 30px;
+        border: 1px solid var(--line);
+        background: #fff;
+        border-radius: 7px;
+        padding: 0 10px;
+        color: var(--muted);
+        font-weight: 700;
+      }
+
+      .rows {
+        display: grid;
+        gap: 8px;
+      }
+
+      .row {
+        display: grid;
+        grid-template-columns: 34px 1fr auto;
+        gap: 12px;
+        align-items: center;
+        border: 1px solid var(--line);
+        background: var(--panel);
+        border-radius: 8px;
+        padding: 12px;
+      }
+
+      .check {
+        width: 22px;
+        height: 22px;
+        border: 1px solid #afbbb6;
+        border-radius: 5px;
+      }
+
+      .row-title {
+        font-weight: 800;
+        margin-bottom: 6px;
+      }
+
+      .row-meta {
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      .row-actions {
+        display: flex;
+        gap: 8px;
+      }
+
+      .right {
+        border-left: 1px solid var(--line);
+        background: #fbfcfa;
+        padding: 28px 18px;
+        overflow: hidden;
+      }
+
+      .right-panel {
+        padding: 16px;
+        margin-bottom: 14px;
+      }
+
+      .right-panel h3 {
+        margin: 0 0 10px;
+        font-size: 16px;
+      }
+
+      .right-panel p {
+        margin: 0;
+        color: var(--muted);
+        line-height: 1.6;
+        font-size: 13px;
+      }
+
+      .suggestions {
+        display: grid;
+        gap: 10px;
+      }
+
+      .suggestion {
+        background: #fffaf0;
+        border: 1px solid #f1d59c;
+        border-radius: 8px;
+        padding: 12px;
+      }
+
+      .suggestion strong {
+        display: block;
+        font-size: 14px;
+        margin-bottom: 6px;
+      }
+
+      .suggestion span {
+        color: var(--muted);
+        line-height: 1.5;
+        font-size: 12px;
+      }
+
+      .source-card {
+        display: grid;
+        gap: 8px;
+      }
+
+      .source-card div {
+        padding: 10px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--panel);
+      }
+
+      .source-card strong {
+        display: block;
+        font-size: 13px;
+        margin-bottom: 4px;
+      }
+
+      .source-card span {
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.5;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app">
+      <aside class="sidebar">
+        <div class="brand">
+          <strong>Literature Workbench</strong>
+          <span>文献工作台 · 本地科研库</span>
+        </div>
+
+        <nav class="nav">
+          <div class="nav-item active">
+            <div class="icon">⌂</div>
+            <div>
+              <strong>文献库</strong>
+              <span>上传、识别、搜索和批量管理文献</span>
+            </div>
+          </div>
+          <div class="nav-item">
+            <div class="icon">▤</div>
+            <div>
+              <strong>PDF 阅读</strong>
+              <span>阅读原文，保存摘录、翻译和解释</span>
+            </div>
+          </div>
+          <div class="nav-item">
+            <div class="icon">✳</div>
+            <div>
+              <strong>知识树</strong>
+              <span>把主题、理论、方法、变量逐步点亮</span>
+            </div>
+          </div>
+          <div class="nav-item">
+            <div class="icon">↳</div>
+            <div>
+              <strong>证据链</strong>
+              <span>连接观点、原文语句和文献来源</span>
+            </div>
+          </div>
+          <div class="nav-item">
+            <div class="icon">▦</div>
+            <div>
+              <strong>文献矩阵</strong>
+              <span>按方法、理论、结论形成综述素材</span>
+            </div>
+          </div>
+        </nav>
+
+        <div class="side-footer">
+          <strong>MVP 本地版</strong><br />
+          所有 AI 结果均为建议，确认后才进入知识库。
+        </div>
+      </aside>
+
+      <main class="main">
+        <div class="topbar">
+          <div class="searchbox">
+            <div class="magnify">⌕</div>
+            <div class="placeholder">问我的文献库：数字乡村如何影响农民收入？</div>
+            <button>开始分析</button>
+          </div>
+          <div class="mode-switch">
+            <button class="active">快速识别</button>
+            <button>深度阅读</button>
+            <button>综述模式</button>
+          </div>
+        </div>
+
+        <section class="hero">
+          <div class="upload-panel">
+            <div class="panel-title">
+              <div>
+                <h1>上传后自动处理</h1>
+                <p>文件名可信就保留；文件名像校样或乱码时，自动读取首页题名。</p>
+              </div>
+              <button class="primary">上传 PDF / ZIP</button>
+            </div>
+
+            <div class="dropzone">
+              <div>
+                <strong>拖入多个 PDF，或拖入包含 PDF 的 ZIP</strong>
+                <span>后台立即执行：保存文件 → 提取文本 → 首页 OCR → 标题识别 → 摘要与归档建议</span>
+              </div>
+            </div>
+
+            <div class="quick-actions">
+              <div class="action">
+                <strong>本地搜索</strong>
+                <span>搜索标题、正文、摘录、笔记、证据链</span>
+              </div>
+              <div class="action">
+                <strong>批量整理</strong>
+                <span>批量打标签、归档、导出和删除</span>
+              </div>
+              <div class="action">
+                <strong>复核队列</strong>
+                <span>只把需要你确认的地方列出来</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="result-panel">
+            <div class="panel-title">
+              <div>
+                <h2>最新识别结果</h2>
+                <p>系统先给结论，再展示来源依据。</p>
+              </div>
+              <span class="pill amber">待确认</span>
+            </div>
+            <h3 class="paper-title">
+              Anti interference and fault tolerant control of UAVs integrating residual based diagnosis disturbance estimation with counter drone strategies
+            </h3>
+            <div class="status-row">
+              <span class="pill teal">标题已识别</span>
+              <span class="pill amber">全文需 OCR</span>
+              <span class="pill blue">首页 OCR</span>
+              <span class="pill rose">元数据待补全</span>
+            </div>
+            <div class="trace">
+              <div class="trace-row">
+                <span>原文件名</span>
+                <strong>sr proof read 1.pdf</strong>
+                <span>不作为题名</span>
+              </div>
+              <div class="trace-row">
+                <span>识别来源</span>
+                <strong>首页 OCR：Article 后的标题行</strong>
+                <span class="confidence">92%</span>
+              </div>
+              <div class="trace-row">
+                <span>下一步</span>
+                <strong>建议补全文作者、期刊、摘要</strong>
+                <span>需要复核</span>
+              </div>
+            </div>
+            <div class="confirm-bar">
+              <button class="primary">确认题名并归档</button>
+              <button class="secondary">打开复核面板</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="content-grid">
+          <div class="section">
+            <h2>文献快读卡</h2>
+            <p class="hint">不是直接生成论文，而是给你可复核的阅读结论。</p>
+            <div class="summary">
+              <div class="summary-line">
+                <strong>研究问题</strong>
+                <span>无人机在干扰、故障和对抗场景下如何保持稳定控制。</span>
+              </div>
+              <div class="summary-line">
+                <strong>方法路径</strong>
+                <span>残差诊断、扰动估计、自适应控制和规避策略组合。</span>
+              </div>
+              <div class="summary-line">
+                <strong>可用位置</strong>
+                <span>方法综述、鲁棒控制背景、智能装备应用。</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="section">
+            <h2>知识树建议</h2>
+            <p class="hint">所有节点默认是 AI 建议，点亮后才写入正式知识树。</p>
+            <div class="node-list">
+              <div class="node">
+                <div>
+                  <strong>抗干扰与容错控制</strong>
+                  <span>研究主题 · 1 篇文献支持</span>
+                </div>
+                <button class="mini-button">点亮</button>
+              </div>
+              <div class="node">
+                <div>
+                  <strong>残差故障检测与隔离</strong>
+                  <span>研究方法 · 可关联摘要证据</span>
+                </div>
+                <button class="mini-button">点亮</button>
+              </div>
+              <div class="node">
+                <div>
+                  <strong>扰动估计与补偿</strong>
+                  <span>机制节点 · 待补充摘录</span>
+                </div>
+                <button class="mini-button">点亮</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="library">
+          <div class="library-header">
+            <h2>文献列表</h2>
+            <div class="filters">
+              <button class="filter">全部</button>
+              <button class="filter">待复核</button>
+              <button class="filter">需 OCR</button>
+              <button class="filter">核心文献</button>
+            </div>
+          </div>
+          <div class="rows">
+            <div class="row">
+              <div class="check"></div>
+              <div>
+                <div class="row-title">Anti interference and fault tolerant control of UAVs integrating residual based diagnosis...</div>
+                <div class="row-meta">文件名：sr proof read 1.pdf · 标题来自首页 OCR · 期刊待识别</div>
+              </div>
+              <div class="row-actions">
+                <button class="mini-button">阅读</button>
+                <button class="mini-button">修复</button>
+                <button class="mini-button">删除</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="check"></div>
+              <div>
+                <div class="row-title">农民数字素养赋能乡村振兴的理论机制与路径研究</div>
+                <div class="row-meta">已解析 · 理论：数字经济 · 方法待识别 · 已进入综述素材</div>
+              </div>
+              <div class="row-actions">
+                <button class="mini-button">阅读</button>
+                <button class="mini-button">矩阵</button>
+                <button class="mini-button">删除</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <aside class="right">
+        <div class="right-panel">
+          <h3>这页能做什么</h3>
+          <p>
+            这里不是复杂后台。你只需要上传文献、查看自动识别结果、确认或修改，然后进入阅读、知识树或矩阵。
+          </p>
+        </div>
+
+        <div class="right-panel">
+          <h3>AI 建议</h3>
+          <div class="suggestions">
+            <div class="suggestion">
+              <strong>建议先复核 3 篇题名</strong>
+              <span>其中 1 篇来自首页 OCR，2 篇来自文件名，需要你确认是否正确。</span>
+            </div>
+            <div class="suggestion">
+              <strong>建议建立“鲁棒控制”节点</strong>
+              <span>已有多篇文献出现相关机制，适合作为知识树主题。</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="right-panel">
+          <h3>来源依据</h3>
+          <div class="source-card">
+            <div>
+              <strong>标题依据</strong>
+              <span>首页 OCR 在 Article 后连续识别到标题行，置信度 92%。</span>
+            </div>
+            <div>
+              <strong>为什么仍需 OCR</strong>
+              <span>全文文本层为空，普通 PDF 提取无法获得正文段落。</span>
+            </div>
+          </div>
+        </div>
+
+        <button class="primary" style="width: 100%; height: 44px">查看待复核队列</button>
+      </aside>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,641 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id                 String            @id @default(cuid())
+  name               String
+  email              String?           @unique
+  passwordHash       String?
+  defaultWorkspaceId String?
+  lastLoginAt        DateTime?
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+  ownedWorkspaces    Workspace[]       @relation("OwnedWorkspaces")
+  workspaceMembers   WorkspaceMember[]
+  papers             Paper[]
+  tags               Tag[]
+  folders            Folder[]
+  notes              Note[]
+  excerpts           Excerpt[]
+  translations       Translation[]
+  rewrites           Rewrite[]
+  theories           Theory[]
+  claims             Claim[]
+  evidences          Evidence[]
+  knowledgeNodes     KnowledgeNode[]
+  aiSuggestions      AiSuggestion[]
+  importRecords      ImportRecord[]
+  exportRecords      ExportRecord[]
+  citationStyles     CitationStyle[]
+  glossaryTerms      GlossaryTerm[]
+}
+
+model Workspace {
+  id          String   @id @default(cuid())
+  ownerId     String
+  name        String
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  owner          User              @relation("OwnedWorkspaces", fields: [ownerId], references: [id], onDelete: Cascade)
+  members        WorkspaceMember[]
+  papers         Paper[]
+  folders        Folder[]
+  tags           Tag[]
+  notes          Note[]
+  excerpts       Excerpt[]
+  claims         Claim[]
+  evidences      Evidence[]
+  knowledgeNodes KnowledgeNode[]
+  aiSuggestions  AiSuggestion[]
+  importRecords  ImportRecord[]
+  exportRecords  ExportRecord[]
+
+  @@index([ownerId])
+}
+
+model WorkspaceMember {
+  id          String   @id @default(cuid())
+  workspaceId String
+  userId      String
+  role        String   @default("owner")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, userId])
+  @@index([userId])
+}
+
+model Paper {
+  id                  String    @id @default(cuid())
+  userId              String
+  workspaceId         String?
+  folderId            String?
+  title               String
+  subtitle            String?
+  abstract            String?
+  journal             String?
+  year                Int?
+  doi                 String?
+  volume              String?
+  issue               String?
+  pages               String?
+  publisher           String?
+  url                 String?
+  keywords            String?
+  sourceType          String    @default("user_upload")
+  sourceUrl           String?
+  openAccessUrl       String?
+  externalDatabaseUrl String?
+  databaseUrl         String?
+  language            String    @default("en")
+  status              String    @default("to_read")
+  readingStatus       String    @default("to_read")
+  isFavorite          Boolean   @default(false)
+  isCore              Boolean   @default(false)
+  researchArea        String?
+  researchMethod      String?
+  researchRegion      String?
+  fileName            String?
+  storageKey          String?
+  pdfPath             String?
+  mimeType            String?
+  fileSize            Int?
+  pdfText             String?
+  extractedText       String?
+  textExtractedAt     DateTime?
+  ocrStatus           String    @default("not_needed")
+
+  researchTopic      String?
+  researchObject     String?
+  dataSources        String?
+  theoreticalBases   String?
+  coreVariables      String?
+  researchHypotheses String?
+  mainArguments      String?
+  secondaryArguments String?
+  mainFindings       String?
+  academicContribution String?
+  researchGaps       String?
+  futureDirections   String?
+  innovations        String?
+  limitations        String?
+  quotableStatements String?
+  relevanceToUser    String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user               User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace          Workspace?           @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  folder             Folder?              @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  authors            PaperAuthor[]
+  tags               PaperTag[]
+  pageTexts          PaperPageText[]
+  notes              Note[]
+  excerpts           Excerpt[]
+  translations       Translation[]
+  rewrites           Rewrite[]
+  theories           PaperTheory[]
+  evidenceLinks      EvidenceLink[]
+  evidences          Evidence[]
+  keyInfoExtractions KeyInfoExtraction[]
+  knowledgeNodes     PaperKnowledgeNode[]
+  aiSuggestions      AiSuggestion[]
+  importRecords      ImportRecord[]
+
+  @@index([userId])
+  @@index([workspaceId])
+  @@index([folderId])
+  @@index([title])
+  @@index([doi])
+  @@index([year])
+}
+
+model PaperPageText {
+  id         String   @id @default(cuid())
+  paperId    String
+  pageNumber Int
+  content    String
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  paper Paper @relation(fields: [paperId], references: [id], onDelete: Cascade)
+
+  @@unique([paperId, pageNumber])
+  @@index([paperId])
+}
+
+model Author {
+  id          String        @id @default(cuid())
+  name        String
+  affiliation String?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+  papers      PaperAuthor[]
+
+  @@unique([name])
+}
+
+model PaperAuthor {
+  paperId  String
+  authorId String
+  order    Int    @default(0)
+  role     String @default("author")
+
+  paper  Paper  @relation(fields: [paperId], references: [id], onDelete: Cascade)
+  author Author @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@id([paperId, authorId])
+  @@index([authorId])
+}
+
+model Tag {
+  id          String     @id @default(cuid())
+  userId      String
+  workspaceId String?
+  name        String
+  color       String     @default("#2563eb")
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+  user        User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace   Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  papers      PaperTag[]
+
+  @@unique([userId, name])
+}
+
+model PaperTag {
+  paperId String
+  tagId   String
+  paper   Paper  @relation(fields: [paperId], references: [id], onDelete: Cascade)
+  tag     Tag    @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([paperId, tagId])
+  @@index([tagId])
+}
+
+model Folder {
+  id          String   @id @default(cuid())
+  userId      String
+  workspaceId String?
+  parentId    String?
+  name        String
+  color       String   @default("#0f766e")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  parent    Folder?    @relation("FolderTree", fields: [parentId], references: [id], onDelete: SetNull)
+  children  Folder[]   @relation("FolderTree")
+  papers    Paper[]
+
+  @@unique([userId, parentId, name])
+  @@index([userId])
+}
+
+model Note {
+  id          String   @id @default(cuid())
+  userId      String
+  workspaceId String?
+  paperId     String
+  title       String?
+  content     String
+  noteType    String   @default("reading")
+  pageNumber  Int?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  paper     Paper      @relation(fields: [paperId], references: [id], onDelete: Cascade)
+
+  @@index([paperId])
+  @@index([userId])
+}
+
+model Excerpt {
+  id            String   @id @default(cuid())
+  userId        String
+  workspaceId   String?
+  paperId       String
+  content       String
+  pageNumber    Int?
+  contextBefore String?
+  contextAfter  String?
+  sourceSection String?
+  comment       String?
+  note          String?
+  tagText       String?
+  tags          String?
+  writingUse    String?
+  isKeySentence Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  user           User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace      Workspace?             @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  paper          Paper                  @relation(fields: [paperId], references: [id], onDelete: Cascade)
+  translations   Translation[]
+  rewrites       Rewrite[]
+  evidenceLinks  EvidenceLink[]
+  evidences      Evidence[]
+  knowledgeNodes ExcerptKnowledgeNode[]
+
+  @@index([paperId])
+  @@index([userId])
+}
+
+model Translation {
+  id              String   @id @default(cuid())
+  userId          String
+  paperId         String
+  excerptId       String?
+  sourceText      String
+  translatedText  String
+  sourceLang      String   @default("en")
+  targetLang      String   @default("zh")
+  glossaryApplied String?
+  humanReviewed   Boolean  @default(false)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  user    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  paper   Paper    @relation(fields: [paperId], references: [id], onDelete: Cascade)
+  excerpt Excerpt? @relation(fields: [excerptId], references: [id], onDelete: SetNull)
+
+  @@index([paperId])
+  @@index([excerptId])
+}
+
+model Rewrite {
+  id             String   @id @default(cuid())
+  userId         String
+  paperId        String
+  excerptId      String?
+  sourceText     String
+  rewrittenText  String
+  mode           String
+  language       String   @default("zh")
+  reason         String?
+  sourceCitation String?
+  isAiGenerated  Boolean  @default(true)
+  reviewStatus   String   @default("needs_review")
+  reviewRequired Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  user    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  paper   Paper    @relation(fields: [paperId], references: [id], onDelete: Cascade)
+  excerpt Excerpt? @relation(fields: [excerptId], references: [id], onDelete: SetNull)
+
+  @@index([paperId])
+  @@index([excerptId])
+}
+
+model KeyInfoExtraction {
+  id          String    @id @default(cuid())
+  userId      String
+  workspaceId String?
+  paperId     String
+  resultJson  String
+  status      String    @default("pending")
+  aiGenerated Boolean   @default(true)
+  confirmedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  paper Paper @relation(fields: [paperId], references: [id], onDelete: Cascade)
+
+  @@index([paperId])
+  @@index([userId])
+  @@index([workspaceId])
+}
+
+model Theory {
+  id          String   @id @default(cuid())
+  userId      String
+  name        String
+  aliases     String?
+  explanation String?
+  mechanism   String?
+  researchUse String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user   User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  papers PaperTheory[]
+
+  @@unique([userId, name])
+}
+
+model PaperTheory {
+  paperId      String
+  theoryId     String
+  evidenceText String?
+  supportNote  String?
+
+  paper  Paper  @relation(fields: [paperId], references: [id], onDelete: Cascade)
+  theory Theory @relation(fields: [theoryId], references: [id], onDelete: Cascade)
+
+  @@id([paperId, theoryId])
+  @@index([theoryId])
+}
+
+model Claim {
+  id                String   @id @default(cuid())
+  userId            String
+  workspaceId       String?
+  title             String   @default("")
+  topic             String
+  statement         String
+  explanation       String?
+  tags              String?
+  applicableSection String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace     Workspace?     @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  evidenceLinks EvidenceLink[]
+  evidences     Evidence[]
+
+  @@index([userId])
+  @@index([workspaceId])
+  @@index([topic])
+}
+
+model Evidence {
+  id              String   @id @default(cuid())
+  claimId         String
+  paperId         String
+  excerptId       String?
+  userId          String
+  workspaceId     String?
+  originalText    String
+  explanationZh   String?
+  explanationEn   String?
+  pageNumber      Int?
+  writingUse      String?
+  credibilityNote String?
+  tags            String?
+  relationToTopic String?
+  userNote        String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  claim     Claim      @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  paper     Paper      @relation(fields: [paperId], references: [id], onDelete: Cascade)
+  excerpt   Excerpt?   @relation(fields: [excerptId], references: [id], onDelete: SetNull)
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+
+  @@index([claimId])
+  @@index([paperId])
+  @@index([excerptId])
+  @@index([userId])
+  @@index([workspaceId])
+}
+
+model EvidenceLink {
+  id                 String   @id @default(cuid())
+  claimId            String
+  paperId            String
+  excerptId          String?
+  originalText       String
+  chineseExplanation String?
+  paperPosition      String?
+  relevanceNote      String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  claim   Claim    @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  paper   Paper    @relation(fields: [paperId], references: [id], onDelete: Cascade)
+  excerpt Excerpt? @relation(fields: [excerptId], references: [id], onDelete: SetNull)
+
+  @@index([claimId])
+  @@index([paperId])
+}
+
+model KnowledgeNode {
+  id               String    @id @default(cuid())
+  userId           String
+  workspaceId      String?
+  title            String
+  type             String
+  description      String?
+  status           String    @default("draft")
+  evidenceCount    Int       @default(0)
+  paperCount       Int       @default(0)
+  userNote         String?
+  writingUse       String?
+  researchQuestion String?
+  aiSuggested      Boolean   @default(false)
+  confirmedByUser  Boolean   @default(false)
+  lastLitAt        DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  user          User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace     Workspace?             @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  outgoingEdges KnowledgeEdge[]        @relation("KnowledgeEdgeSource")
+  incomingEdges KnowledgeEdge[]        @relation("KnowledgeEdgeTarget")
+  papers        PaperKnowledgeNode[]
+  excerpts      ExcerptKnowledgeNode[]
+
+  @@index([userId])
+  @@index([workspaceId])
+  @@index([type])
+  @@index([status])
+}
+
+model KnowledgeEdge {
+  id           String   @id @default(cuid())
+  sourceNodeId String
+  targetNodeId String
+  relationType String
+  description  String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  sourceNode KnowledgeNode @relation("KnowledgeEdgeSource", fields: [sourceNodeId], references: [id], onDelete: Cascade)
+  targetNode KnowledgeNode @relation("KnowledgeEdgeTarget", fields: [targetNodeId], references: [id], onDelete: Cascade)
+
+  @@index([sourceNodeId])
+  @@index([targetNodeId])
+}
+
+model PaperKnowledgeNode {
+  id           String   @id @default(cuid())
+  paperId      String
+  nodeId       String
+  relationType String   @default("supports")
+  note         String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  paper Paper         @relation(fields: [paperId], references: [id], onDelete: Cascade)
+  node  KnowledgeNode @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+
+  @@unique([paperId, nodeId])
+  @@index([nodeId])
+}
+
+model ExcerptKnowledgeNode {
+  id         String   @id @default(cuid())
+  excerptId  String
+  nodeId     String
+  writingUse String?
+  note       String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  excerpt Excerpt       @relation(fields: [excerptId], references: [id], onDelete: Cascade)
+  node    KnowledgeNode @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+
+  @@unique([excerptId, nodeId])
+  @@index([nodeId])
+}
+
+model AiSuggestion {
+  id          String   @id @default(cuid())
+  userId      String
+  workspaceId String?
+  paperId     String?
+  type        String
+  content     String
+  reason      String?
+  sourceText  String?
+  status      String   @default("pending")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  paper     Paper?     @relation(fields: [paperId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([workspaceId])
+  @@index([paperId])
+  @@index([type])
+  @@index([status])
+}
+
+model ImportRecord {
+  id          String   @id @default(cuid())
+  userId      String
+  workspaceId String?
+  paperId     String?
+  sourceType  String
+  fileName    String?
+  recordCount Int      @default(0)
+  status      String   @default("success")
+  message     String?
+  createdAt   DateTime @default(now())
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  paper     Paper?     @relation(fields: [paperId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([workspaceId])
+}
+
+model ExportRecord {
+  id          String   @id @default(cuid())
+  userId      String
+  workspaceId String?
+  exportType  String
+  format      String
+  itemCount   Int      @default(0)
+  status      String   @default("success")
+  createdAt   DateTime @default(now())
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([workspaceId])
+}
+
+model CitationStyle {
+  id        String   @id @default(cuid())
+  userId    String
+  name      String
+  styleType String   @default("custom")
+  template  String
+  isDefault Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, name])
+}
+
+model GlossaryTerm {
+  id         String   @id @default(cuid())
+  userId     String
+  sourceTerm String
+  targetTerm String
+  sourceLang String   @default("en")
+  targetLang String   @default("zh")
+  note       String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, sourceTerm, targetLang])
+}

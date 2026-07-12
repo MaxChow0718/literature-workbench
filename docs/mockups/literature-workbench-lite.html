@@ -1,0 +1,541 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>文献工作台极简效果图</title>
+    <style>
+      :root {
+        --bg: #f7f8f5;
+        --panel: #ffffff;
+        --ink: #182132;
+        --muted: #6b7587;
+        --line: #dde4df;
+        --teal: #0f766e;
+        --teal-soft: #dff2ed;
+        --amber: #a76a15;
+        --amber-soft: #fff2d2;
+        --shadow: 0 18px 54px rgba(28, 37, 50, 0.08);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--ink);
+        font-family:
+          "Inter", "Segoe UI", "Microsoft YaHei", Arial, sans-serif;
+      }
+
+      .frame {
+        width: 1440px;
+        height: 920px;
+        margin: 0 auto;
+        display: grid;
+        grid-template-columns: 220px 1fr;
+        overflow: hidden;
+      }
+
+      .sidebar {
+        background: #fbfcfa;
+        border-right: 1px solid var(--line);
+        padding: 24px 18px;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .brand {
+        padding-bottom: 24px;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .brand strong {
+        display: block;
+        color: var(--teal);
+        font-size: 18px;
+      }
+
+      .brand span {
+        display: block;
+        margin-top: 6px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      .nav {
+        display: grid;
+        gap: 8px;
+        margin-top: 24px;
+      }
+
+      .nav a {
+        text-decoration: none;
+        color: var(--ink);
+        border-radius: 8px;
+        padding: 12px 14px;
+        display: block;
+      }
+
+      .nav a.active {
+        background: var(--teal-soft);
+        color: var(--teal);
+        font-weight: 800;
+      }
+
+      .nav small {
+        display: block;
+        margin-top: 5px;
+        color: var(--muted);
+        font-weight: 400;
+        line-height: 1.45;
+      }
+
+      .side-note {
+        margin-top: auto;
+        padding-top: 18px;
+        border-top: 1px solid var(--line);
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.7;
+      }
+
+      .main {
+        padding: 44px 64px;
+        overflow: hidden;
+      }
+
+      .head {
+        max-width: 920px;
+        margin-bottom: 26px;
+      }
+
+      .head h1 {
+        margin: 0;
+        font-size: 34px;
+        letter-spacing: 0;
+      }
+
+      .head p {
+        margin: 10px 0 0;
+        color: var(--muted);
+        font-size: 16px;
+      }
+
+      .command {
+        width: 100%;
+        max-width: 960px;
+        height: 66px;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        box-shadow: var(--shadow);
+        display: grid;
+        grid-template-columns: 46px 1fr auto;
+        align-items: center;
+        padding: 0 12px 0 18px;
+        margin-bottom: 16px;
+      }
+
+      .command .icon {
+        color: var(--teal);
+        font-size: 23px;
+      }
+
+      .command .text {
+        font-size: 18px;
+        color: #2a3548;
+      }
+
+      button {
+        border: 0;
+        border-radius: 8px;
+        height: 42px;
+        padding: 0 18px;
+        font-weight: 800;
+        font-size: 14px;
+        background: var(--teal);
+        color: white;
+      }
+
+      .tabs {
+        display: flex;
+        gap: 8px;
+        margin-bottom: 24px;
+      }
+
+      .tab {
+        height: 34px;
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        background: #fff;
+        color: var(--muted);
+        display: inline-flex;
+        align-items: center;
+        padding: 0 12px;
+        font-weight: 800;
+        font-size: 13px;
+      }
+
+      .tab.active {
+        border-color: #b9dcd4;
+        background: var(--teal-soft);
+        color: var(--teal);
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: 1.1fr 0.9fr;
+        gap: 20px;
+        max-width: 1080px;
+      }
+
+      .panel {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+      }
+
+      .upload {
+        min-height: 326px;
+        padding: 28px;
+      }
+
+      .upload h2,
+      .card h2 {
+        margin: 0;
+        font-size: 23px;
+      }
+
+      .upload p,
+      .card p {
+        margin: 8px 0 0;
+        color: var(--muted);
+        line-height: 1.65;
+      }
+
+      .drop {
+        margin-top: 24px;
+        height: 166px;
+        border: 1.5px dashed #95cfc4;
+        border-radius: 8px;
+        background: #f0faf7;
+        display: grid;
+        place-items: center;
+        text-align: center;
+        padding: 24px;
+      }
+
+      .drop strong {
+        display: block;
+        font-size: 20px;
+        margin-bottom: 8px;
+      }
+
+      .drop span {
+        color: var(--muted);
+        font-size: 15px;
+      }
+
+      .processing {
+        margin-top: 16px;
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .pill {
+        height: 30px;
+        display: inline-flex;
+        align-items: center;
+        border-radius: 8px;
+        padding: 0 11px;
+        font-weight: 800;
+        font-size: 13px;
+        background: #eef3f0;
+        color: var(--muted);
+      }
+
+      .pill.ok {
+        background: var(--teal-soft);
+        color: var(--teal);
+      }
+
+      .pill.warn {
+        background: var(--amber-soft);
+        color: var(--amber);
+      }
+
+      .card {
+        padding: 24px;
+      }
+
+      .review-card {
+        margin-top: 18px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 18px;
+        background: #fff;
+      }
+
+      .review-card .label {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        color: var(--muted);
+        font-size: 13px;
+        margin-bottom: 10px;
+      }
+
+      .review-card h3 {
+        margin: 0;
+        font-size: 18px;
+        line-height: 1.38;
+      }
+
+      .meta {
+        margin-top: 12px;
+        display: grid;
+        gap: 8px;
+        color: var(--muted);
+        font-size: 14px;
+      }
+
+      .meta strong {
+        color: var(--ink);
+      }
+
+      .actions {
+        margin-top: 18px;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+      }
+
+      .secondary {
+        background: #fff;
+        color: #2c3547;
+        border: 1px solid var(--line);
+      }
+
+      .below {
+        max-width: 1080px;
+        margin-top: 20px;
+        display: grid;
+        grid-template-columns: 1fr 1fr 1fr;
+        gap: 14px;
+      }
+
+      .task {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 18px;
+        min-height: 128px;
+      }
+
+      .task strong {
+        display: block;
+        font-size: 17px;
+      }
+
+      .task span {
+        display: block;
+        margin-top: 8px;
+        color: var(--muted);
+        line-height: 1.55;
+        font-size: 14px;
+      }
+
+      .task em {
+        display: inline-block;
+        margin-top: 14px;
+        font-style: normal;
+        color: var(--teal);
+        font-weight: 800;
+        font-size: 13px;
+      }
+
+      .library {
+        max-width: 1080px;
+        margin-top: 28px;
+      }
+
+      .library-title {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 12px;
+      }
+
+      .library-title h2 {
+        margin: 0;
+        font-size: 21px;
+      }
+
+      .library-title span {
+        color: var(--muted);
+        font-size: 14px;
+      }
+
+      .paper {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 16px 18px;
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 18px;
+        align-items: center;
+      }
+
+      .paper strong {
+        display: block;
+        font-size: 17px;
+      }
+
+      .paper small {
+        display: block;
+        color: var(--muted);
+        margin-top: 7px;
+        font-size: 13px;
+      }
+
+      .paper .paper-actions {
+        display: flex;
+        gap: 8px;
+      }
+
+      .mini {
+        height: 34px;
+        padding: 0 12px;
+        background: #fff;
+        border: 1px solid var(--line);
+        color: #2b3548;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="frame">
+      <aside class="sidebar">
+        <div class="brand">
+          <strong>文献工作台</strong>
+          <span>Literature Workbench</span>
+        </div>
+
+        <nav class="nav">
+          <a class="active" href="#">文献库<small>上传、搜索、复核</small></a>
+          <a href="#">阅读<small>看 PDF，做摘录</small></a>
+          <a href="#">知识<small>节点、证据、矩阵</small></a>
+          <a href="#">设置<small>术语表、导出、AI</small></a>
+        </nav>
+
+        <div class="side-note">
+          默认只显示当前要做的事。<br />
+          复杂功能在需要时再展开。
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="head">
+          <h1>今天先处理哪篇文献？</h1>
+          <p>上传、搜索、复核都从这里开始。系统会先读文献，再让你确认。</p>
+        </header>
+
+        <div class="command">
+          <div class="icon">⌕</div>
+          <div class="text">搜索我的文献，或直接拖入 PDF</div>
+          <button>上传文献</button>
+        </div>
+
+        <div class="tabs">
+          <span class="tab active">上传与识别</span>
+          <span class="tab">待我复核 3</span>
+          <span class="tab">最近阅读</span>
+          <span class="tab">高级功能</span>
+        </div>
+
+        <section class="grid">
+          <div class="panel upload">
+            <h2>上传后自动识别</h2>
+            <p>支持多个 PDF 或 ZIP。识别失败时会提示原因，不再用乱码生成知识树。</p>
+
+            <div class="drop">
+              <div>
+                <strong>把 PDF 拖到这里</strong>
+                <span>后台自动完成：保存文件 → 识别题名 → 摘要快读 → 推荐归档</span>
+              </div>
+            </div>
+
+            <div class="processing">
+              <span class="pill ok">文件名校验</span>
+              <span class="pill ok">首页 OCR</span>
+              <span class="pill">摘要快读</span>
+              <span class="pill warn">等待人工确认</span>
+            </div>
+          </div>
+
+          <div class="panel card">
+            <h2>刚识别到 1 篇</h2>
+            <p>先看系统读到了什么，再决定是否确认。</p>
+
+            <div class="review-card">
+              <div class="label">
+                <span>标题来自首页 OCR</span>
+                <span>置信度 92%</span>
+              </div>
+              <h3>Anti interference and fault tolerant control of UAVs integrating residual based diagnosis...</h3>
+              <div class="meta">
+                <div>原文件名：<strong>sr proof read 1.pdf</strong></div>
+                <div>状态：<strong>题名可用，全文仍需 OCR</strong></div>
+              </div>
+              <div class="actions">
+                <button>确认</button>
+                <button class="secondary">修改</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="below">
+          <div class="task">
+            <strong>待复核</strong>
+            <span>只列出需要你判断的标题、作者、期刊和 AI 建议。</span>
+            <em>去处理 3 项</em>
+          </div>
+          <div class="task">
+            <strong>开始阅读</strong>
+            <span>进入干净阅读页，默认只有 PDF、摘录和翻译。</span>
+            <em>打开最近文献</em>
+          </div>
+          <div class="task">
+            <strong>生成综述素材</strong>
+            <span>确认几篇文献后，再生成矩阵、证据链和知识树。</span>
+            <em>稍后使用</em>
+          </div>
+        </section>
+
+        <section class="library">
+          <div class="library-title">
+            <h2>最近文献</h2>
+            <span>只显示最近 5 篇，完整筛选进文献库</span>
+          </div>
+          <div class="paper">
+            <div>
+              <strong>Anti interference and fault tolerant control of UAVs integrating residual based diagnosis...</strong>
+              <small>文件名：sr proof read 1.pdf · 标题已修复 · 需要 OCR</small>
+            </div>
+            <div class="paper-actions">
+              <button class="mini">阅读</button>
+              <button class="mini">复核</button>
+              <button class="mini">删除</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>
