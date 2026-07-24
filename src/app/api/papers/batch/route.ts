@@ -6,9 +6,8 @@ import { removeStoredPdf } from "@/lib/storage";
 import { assessTextQuality, choosePaperTitle, cleanExtractedText, extractMetadataFromText, filenameTitle, isLikelyMojibake, isUsefulMetadataTitle } from "@/lib/text-quality";
 import { extractFirstPageTitleWithOcr } from "@/lib/ocr-service";
 import { extractPdfText } from "@/lib/pdf-service";
-import { aiService } from "@/lib/ai-service";
 import { isSuspiciousJournalForPaper, sanitizeJournalForPaper } from "@/lib/metadata-quality";
-import { replaceOpenKeyInfoDraft } from "@/lib/key-info-lifecycle.mjs";
+import { regenerateGroundedKeyInfo } from "@/lib/grounded-key-info-client";
 
 export async function POST(request: Request) {
   const userId = await getDefaultUserId();
@@ -52,7 +51,26 @@ export async function POST(request: Request) {
 
   if (body.repairText) {
     for (const paper of papers) {
-      await repairTextAndMetadataForPaper(paper, userId, workspaceId);
+      const textUsable = await repairTextAndMetadataForPaper(paper);
+      if (textUsable) {
+        try {
+          await regenerateGroundedKeyInfo(request, paper.id);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : "有证据来源的 AI 精读失败";
+          await prisma.aiSuggestion.create({
+            data: {
+              userId,
+              workspaceId,
+              paperId: paper.id,
+              type: "ai_processing_failed",
+              content: JSON.stringify({ title: "文本修复完成，AI 精读未完成", reason }),
+              reason,
+              sourceText: cleanExtractedText(paper.extractedText || paper.pdfText || "").slice(0, 800),
+              status: "pending",
+            },
+          });
+        }
+      }
     }
   }
 
@@ -174,7 +192,7 @@ async function repairTextAndMetadataForPaper(paper: {
   year?: number | null;
   doi?: string | null;
   keywords?: string | null;
-}, userId: string, workspaceId: string | null) {
+}) {
   let text = cleanExtractedText(paper.pdfText || paper.extractedText || "");
   let metadataText = paper.pdfText || paper.extractedText || "";
   let pages: { pageNumber: number; content: string }[] = [];
@@ -209,14 +227,6 @@ async function repairTextAndMetadataForPaper(paper: {
     (!isUsefulMetadataTitle(currentTitle) || isWeakPaperTitle(currentTitle, paper.fileName) || repairedTitle.length > currentTitle.length + 4 || isProbablyFilenameTitle(currentTitle, paper.fileName));
   const finalTitle = shouldRepairTitle ? repairedTitle : paper.title || repairedTitle || filenameTitle(paper.fileName) || "待识别文献";
   const finalKeywords = shouldReplaceMetadataValue(paper.keywords, 360, paper) ? metadata.keywords || paper.keywords || null : paper.keywords;
-  const keyInfo = quality.usable
-    ? await aiService.extractKeyInfoFromPaper({
-        text,
-        title: finalTitle,
-        keywords: finalKeywords || undefined,
-      })
-    : null;
-
   await prisma.paper.update({
     where: { id: paper.id },
     data: {
@@ -233,15 +243,6 @@ async function repairTextAndMetadataForPaper(paper: {
     },
   });
 
-  if (keyInfo) {
-    await replaceOpenKeyInfoDraft(prisma, {
-      userId,
-      workspaceId,
-      paperId: paper.id,
-      resultJson: JSON.stringify(keyInfo),
-    });
-  }
-
   if (quality.usable && metadata.authors) {
     await syncPaperAuthors(paper.id, splitAuthors(metadata.authors));
   }
@@ -257,6 +258,8 @@ async function repairTextAndMetadataForPaper(paper: {
       ),
     );
   }
+
+  return quality.usable;
 }
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string) {

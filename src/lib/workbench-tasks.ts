@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { inferPublicationKind } from "@/lib/text-quality";
 
 export type WorkbenchTaskType =
   | "metadata"
@@ -39,6 +40,7 @@ export async function buildWorkbenchTasks(userId: string, options: BuildTaskOpti
         title: true,
         abstract: true,
         journal: true,
+        publisher: true,
         year: true,
         fileName: true,
         ocrStatus: true,
@@ -94,6 +96,7 @@ export async function buildWorkbenchTasks(userId: string, options: BuildTaskOpti
       fileName: paper.fileName,
       authorCount,
       journal: paper.journal,
+      publisher: paper.publisher,
       year: paper.year,
       abstract: paper.abstract,
     });
@@ -238,13 +241,15 @@ function getMissingMetadataFields(input: {
   fileName?: string | null;
   authorCount: number;
   journal?: string | null;
+  publisher?: string | null;
   year?: number | null;
   abstract?: string | null;
 }) {
   const missing: string[] = [];
   if (isWeakTitle(input.title, input.fileName)) missing.push("题名");
   if (input.authorCount === 0) missing.push("作者");
-  if (!input.journal?.trim()) missing.push("期刊");
+  const publicationKind = inferPublicationKind({ fileName: input.fileName, title: input.title, source: input.publisher });
+  if (!input.journal?.trim() && publicationKind === "journal-article") missing.push("期刊");
   if (!input.year) missing.push("年份");
   if (!input.abstract?.trim()) missing.push("摘要");
   return missing;

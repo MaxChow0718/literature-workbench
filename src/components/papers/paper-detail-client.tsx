@@ -2,13 +2,20 @@
 
 import Link from "next/link";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Bot, Check, Download, FileText, Languages, RefreshCw, Save, Sparkles, Trash2 } from "lucide-react";
-import { Badge, Button, Field, Input, PageHeader, Panel, PanelHeader, Select, Textarea } from "@/components/ui";
+import { AlertTriangle, Bot, BookOpen, Check, Copy, Download, ExternalLink, FileText, Languages, Network, RefreshCw, Save, Sparkles, Trash2 } from "lucide-react";
+import { Badge, Button, Field, Input, PageHeader, Panel, PanelHeader, ProgressMeter, Select, Textarea } from "@/components/ui";
 import type { Excerpt, Note, Paper } from "@/components/papers/types";
 import { analyzePaperHealth, type PaperHealthReport } from "@/lib/research-intelligence";
+import { refreshBackgroundTasks, startBackgroundTask } from "@/lib/background-task-client";
+import { isKeyInfoSuggestionImprovement } from "@/lib/key-info-suggestion-quality.mjs";
+import { resolveIgnoredKeyInfoField } from "@/lib/key-info-review-state.mjs";
+import { academicJudgmentSpecificityIssue } from "@/lib/key-info-grounding.mjs";
+import { isEvidenceRoleCompatible } from "@/lib/key-info-evidence-role.mjs";
+import { citationCompleteness, formatCitation, paperToBibTex } from "@/lib/citations";
 
 type PendingKeyInfo = {
   extractionId: string;
+  extractionStatus: string;
   keyInfo: Record<string, string>;
   sources?: Record<string, KeyInfoSource>;
   sourcePolicy?: string;
@@ -34,6 +41,8 @@ type KeyInfoSource = {
   suggestionType?: string;
   reviewStatus?: "ready_for_review" | "needs_human_review" | "blocked" | string;
   nextAction?: string;
+  pageNumber?: number | null;
+  pageLocationConfidence?: number;
 };
 
 type MetadataDraft = {
@@ -44,6 +53,9 @@ type MetadataDraft = {
   abstract: string;
   doi: string;
   keywords: string;
+  volume: string;
+  issue: string;
+  pages: string;
 };
 
 type MetadataSuggestionSource = {
@@ -60,7 +72,22 @@ type MetadataSuggestionResponse = {
   warnings?: string[];
   reviewReminder?: string;
   textQuality?: { usable: boolean; score: number; reason: string };
-  openMetadata?: { provider?: string; confidence?: number; url?: string };
+  openMetadata?: {
+    provider?: string;
+    confidence?: number;
+    url?: string;
+    verification?: {
+      score: number;
+      status: "verified" | "partial" | "weak" | "conflict";
+      citationReady: boolean;
+      summary: string;
+      nextAction: string;
+      conflicts: string[];
+      missing: string[];
+      doi: { value: string; status: "registered" | "matched" | "conflict" | "unverified" | "missing"; registry: string; message: string };
+      fields: Record<string, { label: string; status: string; message: string; providerCount: number }>;
+    };
+  };
   openAccessCandidate?: { url: string; provider?: string; confidence?: number; reminder?: string } | null;
   qualityGate?: {
     score: number;
@@ -112,6 +139,13 @@ type KeyInfoFieldState = "draft" | "accepted" | "edited" | "ignored" | "needs_ev
 
 type KeyInfoFieldStatus = Record<string, KeyInfoFieldState>;
 
+type CoreWorkflowCheck = {
+  id: "metadata" | "text" | "analysis" | "evidence" | "review";
+  label: string;
+  done: boolean;
+  detail: string;
+};
+
 const keyInfoFields = [
   ["researchTopic", "研究主题"],
   ["researchObject", "研究对象"],
@@ -133,7 +167,20 @@ const keyInfoFields = [
   ["relevanceToUser", "相关性"],
 ] as const;
 
-export function PaperDetailClient({ paperId }: { paperId: string }) {
+export function PaperDetailClient({
+  paperId,
+  workflowSource,
+  workflowTask,
+  returnTo = "/review#core-verification",
+}: {
+  paperId: string;
+  workflowSource?: string;
+  workflowTask?: string;
+  returnTo?: string;
+}) {
+  const isCoreVerificationWorkflow = workflowSource === "review-core";
+  const safeReturnTo = returnTo.startsWith("/review") ? returnTo : "/review#core-verification";
+  const coreDetailReturnTo = `/papers/${encodeURIComponent(paperId)}?source=review-core&returnTo=${encodeURIComponent(safeReturnTo)}#core-verification-task`;
   const [paper, setPaper] = useState<Paper | null>(null);
   const [busy, setBusy] = useState(false);
   const [sourceText, setSourceText] = useState("");
@@ -150,20 +197,63 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
   const [keyInfoCheck, setKeyInfoCheck] = useState<CheckMessage[]>([]);
   const [keyInfoFlow, setKeyInfoFlow] = useState<KeyInfoFlowResult | null>(null);
   const [keyInfoActionMessage, setKeyInfoActionMessage] = useState("");
-  const metadataReviewRef = useRef<HTMLDivElement | null>(null);
+  const [keyInfoViewMode, setKeyInfoViewMode] = useState<"focus" | "all">("focus");
+  const [keyInfoFocusIndex, setKeyInfoFocusIndex] = useState(0);
+  const metadataReviewRef = useRef<HTMLDetailsElement | null>(null);
   const ocrActionRef = useRef<HTMLDivElement | null>(null);
   const keyInfoReviewRef = useRef<HTMLDetailsElement | null>(null);
+  const [metadataReviewOpen, setMetadataReviewOpen] = useState(false);
+  const [coreFocusOverride, setCoreFocusOverride] = useState<CoreWorkflowCheck["id"] | null>(() =>
+    workflowTask && ["metadata", "text", "analysis", "evidence", "review"].includes(workflowTask)
+      ? (workflowTask as CoreWorkflowCheck["id"])
+      : null,
+  );
+  const [coreWorkflowNotice, setCoreWorkflowNotice] = useState("");
 
   const textBlocks = useMemo(() => formatPaperDetailTextBlocks(paper), [paper]);
   const rawReadableText = useMemo(() => normalizePaperDetailReadableRaw(paper), [paper]);
   const storedPendingKeyInfo = useMemo(() => parsePendingKeyInfo(paper), [paper]);
   const activeKeyInfo = pendingKeyInfo ?? storedPendingKeyInfo;
+  const hasOpenKeyInfoReview = isOpenKeyInfoReview(activeKeyInfo);
   const isTheoryOnlyPaper = useMemo(() => (paper ? isLikelyNonVariablePaper(paper) : false), [paper]);
   const visibleKeyInfoFields = useMemo(
     () => (isTheoryOnlyPaper ? keyInfoFields.filter(([field]) => field !== "coreVariables") : keyInfoFields),
     [isTheoryOnlyPaper],
   );
+  const savedKeyInfoFields = useMemo(
+    () => (paper ? visibleKeyInfoFields.filter(([field]) => Boolean(trustedKeyInfoValue(field, readPaperField(paper, field)))) : []),
+    [paper, visibleKeyInfoFields],
+  );
+  const missingKeyInfoFields = useMemo(
+    () => (paper ? visibleKeyInfoFields.filter(([field]) => !trustedKeyInfoValue(field, readPaperField(paper, field))) : []),
+    [paper, visibleKeyInfoFields],
+  );
+  const keyInfoFocusFields = useMemo(() => {
+    if (!paper || !activeKeyInfo || !hasOpenKeyInfoReview) return [];
+    return visibleKeyInfoFields.filter(([field]) => {
+      const rawSuggestion = fieldSuggestion(field, paper, keyInfoSuggestionValue(activeKeyInfo, field), activeKeyInfo.sources?.[field]);
+      const suggestion = isAdoptableKeyInfoSuggestion(field, rawSuggestion, activeKeyInfo.sources?.[field]) ? cleanDisplayValue(rawSuggestion) : "";
+      const officialValue = trustedKeyInfoValue(field, readPaperField(paper, field));
+      return Boolean(suggestion && shouldPreferPendingKeyInfo(field, officialValue, suggestion, activeKeyInfo));
+    });
+  }, [activeKeyInfo, hasOpenKeyInfoReview, paper, visibleKeyInfoFields]);
+  const hasPendingKeyInfoReview = hasOpenKeyInfoReview && keyInfoFocusFields.length > 0;
+  const keyInfoBlockedFieldCount = useMemo(() => {
+    if (!paper || !activeKeyInfo || !hasOpenKeyInfoReview) return 0;
+    return visibleKeyInfoFields.filter(([field]) => {
+      const officialValue = trustedKeyInfoValue(field, readPaperField(paper, field));
+      const rawSuggestion = fieldSuggestion(field, paper, keyInfoSuggestionValue(activeKeyInfo, field), activeKeyInfo.sources?.[field]);
+      return !officialValue && !isAdoptableKeyInfoSuggestion(field, rawSuggestion, activeKeyInfo.sources?.[field]);
+    }).length;
+  }, [activeKeyInfo, hasOpenKeyInfoReview, paper, visibleKeyInfoFields]);
+  const keyInfoUnreviewedCount = keyInfoFocusFields.filter(([field]) => (keyInfoFieldStatus[field] ?? "draft") === "draft").length;
+  const focusedKeyInfoField = keyInfoFocusFields[keyInfoFocusIndex] ?? null;
   const liveMetadataCheck = useMemo(() => checkMetadataDraft(metadataDraft), [metadataDraft]);
+  const metadataHasUnsavedChanges = useMemo(() => {
+    if (!paper) return false;
+    const saved = paperToMetadataDraft(paper);
+    return allMetadataDraftFields.some((field) => cleanDisplayValue(metadataDraft[field]) !== cleanDisplayValue(saved[field]));
+  }, [metadataDraft, paper]);
 
   function syncPaperState(nextPaper: Paper) {
     setPaper(nextPaper);
@@ -171,11 +261,14 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
     setMetadataDraft(metadata);
     setMetadataCheck(checkMetadataDraft(metadata));
     const pending = parsePendingKeyInfo(nextPaper);
-    const keyInfo = buildKeyInfoDraft(nextPaper, pending);
-    const fieldStatus = buildKeyInfoFieldStatus(keyInfo, pending, nextPaper);
+    const reviewPending = isOpenKeyInfoReview(pending) ? pending : null;
+    const keyInfo = buildKeyInfoDraft(nextPaper, reviewPending);
+    const fieldStatus = buildKeyInfoFieldStatus(keyInfo, reviewPending, nextPaper);
     setKeyInfoDraft(keyInfo);
     setKeyInfoFieldStatus(fieldStatus);
     setKeyInfoCheck(checkKeyInfoDraft(keyInfo, fieldStatus));
+    setKeyInfoViewMode(isOpenKeyInfoReview(pending) ? "focus" : "all");
+    setKeyInfoFocusIndex(0);
   }
 
   async function load() {
@@ -188,6 +281,38 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
       .then((response) => response.json())
       .then((data) => syncPaperState(data.paper));
   }, [paperId]);
+
+  const loadedPaperId = paper?.id;
+
+  useEffect(() => {
+    if (!loadedPaperId) return;
+
+    const revealHashTarget = () => {
+      const targetId = decodeURIComponent(window.location.hash.replace(/^#/, ""));
+      if (!targetId) return;
+      const target = document.getElementById(targetId);
+      if (!target) return;
+      if (target instanceof HTMLDetailsElement) target.open = true;
+      target.scrollIntoView({ behavior: "auto", block: "start" });
+    };
+
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(revealHashTarget);
+    });
+    const timeoutId = window.setTimeout(revealHashTarget, 180);
+    window.addEventListener("hashchange", revealHashTarget);
+    return () => {
+      window.clearTimeout(timeoutId);
+      window.removeEventListener("hashchange", revealHashTarget);
+    };
+  }, [loadedPaperId]);
+
+  function advanceCoreWorkflowFocus(message: string) {
+    if (!isCoreVerificationWorkflow) return;
+    setCoreFocusOverride(null);
+    setCoreWorkflowNotice(message);
+    window.setTimeout(() => document.getElementById("core-verification-task")?.scrollIntoView({ behavior: "smooth", block: "start" }), 80);
+  }
 
   function updateMetadataDraft(field: keyof MetadataDraft, value: string) {
     setMetadataDraft((prev) => ({ ...prev, [field]: value }));
@@ -211,9 +336,11 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
   }
 
   function scrollToMetadataReview() {
+    setMetadataReviewOpen(true);
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {
         const target = metadataReviewRef.current ?? document.getElementById("metadata-review");
+        if (target instanceof HTMLDetailsElement) target.open = true;
         target?.scrollIntoView({ behavior: "smooth", block: "start" });
         if (window.location.hash !== "#metadata-review") window.history.replaceState(null, "", "#metadata-review");
       });
@@ -221,9 +348,11 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
   }
 
   function scrollToMetadataField(field: keyof MetadataDraft) {
+    setMetadataReviewOpen(true);
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {
         const target = metadataReviewRef.current ?? document.getElementById("metadata-review");
+        if (target instanceof HTMLDetailsElement) target.open = true;
         const input = document.getElementById(`metadata-${field}`);
         (input ?? target)?.scrollIntoView({ behavior: "smooth", block: "center" });
         if (input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement) input.focus();
@@ -253,9 +382,12 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
 
   function applyMissingMetadataSuggestions() {
     if (!metadataSuggestions?.suggestions) return;
-    const fieldsToApply = metadataDraftFields.filter((field) => {
+    const fieldsToApply = allMetadataDraftFields.filter((field) => {
       const value = metadataSuggestions.suggestions[field];
-      return !metadataDraft[field]?.trim() && value !== undefined && value !== null && value !== "";
+      const diagnostic = metadataSuggestions.fieldDiagnostics?.[field];
+      const needsReview = diagnostic?.canApply === true;
+      const fillsBlankWithoutDiagnostic = !diagnostic && !metadataDraft[field]?.trim();
+      return (needsReview || fillsBlankWithoutDiagnostic) && value !== undefined && value !== null && value !== "";
     });
     setMetadataDraft((prev) => {
       const next = { ...prev };
@@ -268,8 +400,8 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
     setMetadataCheck([]);
     if (fieldsToApply.length) scrollToMetadataField(fieldsToApply[0]);
     else scrollToMetadataReview();
-    setMetadataActionMessage(fieldsToApply.length ? `已填入 ${fieldsToApply.length} 个空缺字段。请逐项复核后点击“保存并检查”。` : "没有新的空缺字段可填入；仍为空的字段需要人工核对、OCR 或标记为暂缺。");
-    setAiResult(fieldsToApply.length ? `已批量填入 ${fieldsToApply.length} 个基础信息草稿。下一步：从第一个字段开始核对并保存。` : "系统没有找到可直接填入的新字段；请查看每个空字段下方的原因和下一步。");
+    setMetadataActionMessage(fieldsToApply.length ? `已把 ${fieldsToApply.length} 项可用建议填入草稿。系统尚未保存，请逐项核对来源后点击“保存并检查”。` : "没有新的可用建议；仍为空或待核的字段需要人工核对、OCR 或标记为暂缺。");
+    setAiResult(fieldsToApply.length ? `已批量采用 ${fieldsToApply.length} 项待核建议到草稿。下一步：从第一个变更字段开始核对并保存。` : "系统没有找到可采用的新建议；请查看每个字段下方的原因和下一步。");
   }
 
   async function saveMetadataDraft() {
@@ -287,6 +419,9 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
         abstract: metadataDraft.abstract,
         doi: metadataDraft.doi,
         keywords: metadataDraft.keywords,
+        volume: metadataDraft.volume,
+        issue: metadataDraft.issue,
+        pages: metadataDraft.pages,
       }),
     });
     const data = await response.json().catch(() => null);
@@ -302,6 +437,7 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
         : "已保存并检查通过。基础信息可用于阅读、引用、知识网络和文献矩阵。";
       setMetadataActionMessage(message);
       setAiResult(message);
+      advanceCoreWorkflowFocus(message);
     } else {
       setMetadataActionMessage(data?.error || "保存基础信息失败。");
       setAiResult(data?.error || "保存基础信息失败。");
@@ -313,6 +449,16 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
     setKeyInfoFieldStatus((prev) => ({ ...prev, [field]: "edited" }));
     setKeyInfoCheck([]);
     setKeyInfoActionMessage(`已修改“${keyInfoFieldLabel(field)}”。保存并检查后才会进入正式知识网络和矩阵。`);
+  }
+
+  function moveKeyInfoFocus(direction: -1 | 1) {
+    setKeyInfoFocusIndex((current) => Math.max(0, Math.min(keyInfoFocusFields.length, current + direction)));
+    window.setTimeout(scrollToKeyInfoReview, 40);
+  }
+
+  function finishFocusedKeyInfoAction() {
+    setKeyInfoFocusIndex((current) => Math.min(keyInfoFocusFields.length, current + 1));
+    window.setTimeout(scrollToKeyInfoReview, 40);
   }
 
   function applyKeyInfoSuggestion(field: string, visibleSuggestion?: string) {
@@ -347,12 +493,19 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
   }
 
   function ignoreKeyInfoField(field: string) {
-    const nextDraft = { ...keyInfoDraft, [field]: "" };
-    const nextStatus: KeyInfoFieldStatus = { ...keyInfoFieldStatus, [field]: "ignored" };
+    const typedField = field as (typeof keyInfoFields)[number][0];
+    const officialValue = paper ? trustedKeyInfoValue(typedField, readPaperField(paper, typedField)) : "";
+    const resolution = resolveIgnoredKeyInfoField(officialValue);
+    const nextDraft = { ...keyInfoDraft, [field]: resolution.value };
+    const nextStatus: KeyInfoFieldStatus = { ...keyInfoFieldStatus, [field]: resolution.status as KeyInfoFieldState };
     setKeyInfoDraft(nextDraft);
     setKeyInfoFieldStatus(nextStatus);
     setKeyInfoCheck(checkKeyInfoDraft(buildKeyInfoSavePayload(nextDraft, nextStatus), nextStatus));
-    setKeyInfoActionMessage(`已忽略“${keyInfoFieldLabel(field)}”。系统不会把它写入知识网络、证据链或矩阵。`);
+    setKeyInfoActionMessage(
+      resolution.preservedOfficial
+        ? `已忽略“${keyInfoFieldLabel(field)}”的 AI 建议，并保留当前正式值。`
+        : `已忽略“${keyInfoFieldLabel(field)}”。系统不会把它写入知识网络、证据链或矩阵。`,
+    );
     scrollToKeyInfoField(field);
   }
 
@@ -380,6 +533,17 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
   }
 
   async function saveKeyInfoDraft() {
+    if (hasPendingKeyInfoReview && keyInfoUnreviewedCount > 0) {
+      const firstUnreviewedIndex = keyInfoFocusFields.findIndex(([field]) => (keyInfoFieldStatus[field] ?? "draft") === "draft");
+      setKeyInfoViewMode("focus");
+      setKeyInfoFocusIndex(Math.max(0, firstUnreviewedIndex));
+      const message = `还有 ${keyInfoUnreviewedCount} 条 AI 学术判断没有确认。请逐条选择“采用、修改、需补证据或忽略”，系统不会把未确认建议直接入库。`;
+      setKeyInfoActionMessage(message);
+      setAiResult(message);
+      advanceCoreWorkflowFocus(`${message} 系统已重新检查五道质量门。`);
+      scrollToKeyInfoReview();
+      return;
+    }
     const savePayload = buildKeyInfoSavePayload(keyInfoDraft, keyInfoFieldStatus);
     const checks = checkKeyInfoDraft(savePayload, keyInfoFieldStatus);
     setKeyInfoCheck(checks);
@@ -391,7 +555,7 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
       return;
     }
     setBusy(true);
-    const response = activeKeyInfo
+    const response = hasPendingKeyInfoReview && activeKeyInfo
       ? await fetch(`/api/papers/${paperId}/key-info/confirm`, {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -488,6 +652,7 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
     if (response.ok) {
       setAiResult(data?.quality?.usable ? "文本已重新提取，质量可用于基础解析。" : `文本仍需 OCR 或人工补录：${data?.quality?.reason ?? ""}`);
       await load();
+      advanceCoreWorkflowFocus(data?.quality?.usable ? "全文已重新提取并通过基础可读性检查。" : "全文已重新提取，但质量门仍未通过，请继续 OCR 或核对原文。");
     } else {
       setAiResult(data?.error || "文本提取失败。");
     }
@@ -496,13 +661,21 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
   async function runOcr() {
     setBusy(true);
     setAiResult("正在运行 OCR。首次识别中英文可能会下载语言数据，请稍等...");
+    const backgroundTaskId = await startBackgroundTask({
+      kind: "ocr",
+      title: `OCR 与全文修复《${paper?.title || "当前文献"}》`,
+      paperId,
+      totalItems: 1,
+      resultUrl: `/papers/${paperId}#ocr-action-panel`,
+    });
     const response = await fetch(`/api/papers/${paperId}/ocr`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...(backgroundTaskId ? { "x-background-task-id": backgroundTaskId } : {}) },
       body: JSON.stringify({ maxPages: 5 }),
     });
     const data = await response.json().catch(() => null);
     setBusy(false);
+    refreshBackgroundTasks();
     if (response.ok) {
       setAiResult(
         [
@@ -514,6 +687,7 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
           .join("\n"),
       );
       await load();
+      advanceCoreWorkflowFocus(data?.ocr?.quality?.usable ? "OCR 已完成，全文质量门已重新检查。" : "OCR 已完成，但系统仍检测到文本质量问题，请核对识别结果。");
     } else {
       setAiResult(data?.error || "OCR 失败。请确认已安装 pdftoppm，或降低页数后重试。");
       await load();
@@ -560,29 +734,37 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
 
   async function extractKeyInfo() {
     setBusy(true);
-    const response = await fetch(`/api/papers/${paperId}/key-info`, { method: "POST" });
+    const backgroundTaskId = await startBackgroundTask({
+      kind: "ai_analysis",
+      title: `AI 精读《${paper?.title || "当前文献"}》`,
+      paperId,
+      totalItems: 1,
+      resultUrl: `/papers/${paperId}#key-info-review`,
+    });
+    const response = await fetch(`/api/papers/${paperId}/key-info`, {
+      method: "POST",
+      headers: backgroundTaskId ? { "x-background-task-id": backgroundTaskId } : undefined,
+    });
     const data = await response.json();
     setBusy(false);
+    refreshBackgroundTasks();
     if (response.ok) {
       const nextPending = normalizePendingKeyInfo(data.extraction.id, data.keyInfo);
       setPendingKeyInfo(nextPending);
       if (paper) {
         const draft = buildKeyInfoDraft(paper, nextPending);
         const fieldStatus = buildKeyInfoFieldStatus(draft, nextPending, paper);
-        const organized = organizeKeyInfoSuggestions(paper, nextPending, draft, fieldStatus);
-        setKeyInfoDraft(organized.draft);
-        setKeyInfoFieldStatus(organized.statuses);
-        setKeyInfoCheck(checkKeyInfoDraft(buildKeyInfoSavePayload(organized.draft, organized.statuses), organized.statuses));
-        const firstActionableField = organized.firstActionableField;
-        if (firstActionableField) {
-          window.setTimeout(() => scrollToKeyInfoField(firstActionableField), 80);
-        }
+        setKeyInfoDraft(draft);
+        setKeyInfoFieldStatus(fieldStatus);
+        setKeyInfoCheck(checkKeyInfoDraft(buildKeyInfoSavePayload(draft, fieldStatus), fieldStatus));
+        setKeyInfoFocusIndex(0);
+        setKeyInfoViewMode("focus");
       }
       const count = countKeyInfoSuggestions(nextPending);
-      const message = `已生成 ${count} 项关键内容建议，并已自动整理成“可采用 / 需补证据 / 不适用”。下一步：核对黄色项，再点“保存并检查”。`;
+      const message = `已生成 ${count} 项可核对的学术判断。系统会一次展示一项；逐条确认后，再点“保存并检查”正式入库。`;
       setKeyInfoActionMessage(message);
       setAiResult(data.reviewReminder || message);
-      if (!paper) scrollToKeyInfoReview();
+      scrollToKeyInfoReview();
     } else {
       const message = data?.error || "生成关键内容建议失败。请先确认 PDF 文本是否可读，或到阅读页重提全文/OCR。";
       setKeyInfoActionMessage(message);
@@ -636,45 +818,157 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
   const currentMetadataCheck = metadataCheck.length ? metadataCheck : liveMetadataCheck;
   const metadataIssueCount = currentMetadataCheck.filter((item) => item.tone !== "green").length;
   const keyInfoIssueCount = keyInfoCheck.filter((item) => item.tone !== "green").length;
-  const healthReport = analyzePaperHealth(paper);
-  const readiness = buildReadinessScore(paper, metadataIssueCount, keyInfoIssueCount, Boolean(activeKeyInfo), textBlocks.length);
+  const healthReport = analyzePaperHealth({ ...paper, hasKeyInfoSuggestion: hasPendingKeyInfoReview });
+  const readiness = buildReadinessScore(paper, metadataIssueCount, keyInfoIssueCount, hasPendingKeyInfoReview, textBlocks.length);
+  const focusedKeyInfoKey = focusedKeyInfoField?.[0];
+  const focusedKeyInfoLabel = focusedKeyInfoField?.[1];
+  const focusedOfficialValue = focusedKeyInfoKey ? trustedKeyInfoValue(focusedKeyInfoKey, readPaperField(paper, focusedKeyInfoKey)) : "";
+  const focusedRawSuggestion = focusedKeyInfoKey
+    ? fieldSuggestion(focusedKeyInfoKey, paper, keyInfoSuggestionValue(activeKeyInfo, focusedKeyInfoKey), activeKeyInfo?.sources?.[focusedKeyInfoKey])
+    : "";
+  const focusedSuggestion = focusedKeyInfoKey && isAdoptableKeyInfoSuggestion(focusedKeyInfoKey, focusedRawSuggestion, activeKeyInfo?.sources?.[focusedKeyInfoKey])
+    ? focusedRawSuggestion
+    : "";
+  const coreWorkflowChecks = buildCoreWorkflowChecks(healthReport);
+  const nextCoreWorkflowCheck = coreWorkflowChecks.find((check) => !check.done) ?? null;
+  const activeCoreWorkflowCheckId = coreFocusOverride ?? nextCoreWorkflowCheck?.id ?? "review";
+
+  async function finishCoreVerification() {
+    const blockers = coreWorkflowChecks.filter((check) => check.id !== "review" && !check.done);
+    if (blockers.length) {
+      const message = `本篇还不能完成核验：请先处理${blockers.map((check) => check.label).join("、")}。系统不会只凭“已读”标记把它计入正式综述。`;
+      setKeyInfoActionMessage(message);
+      setAiResult(message);
+      handleCoreWorkflowAction(blockers[0].id);
+      return;
+    }
+    setBusy(true);
+    const response = await fetch(`/api/papers/${paperId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ status: "read", readingStatus: "reviewed", isCore: true }),
+    });
+    const data = await response.json().catch(() => null);
+    setBusy(false);
+    if (!response.ok) {
+      const message = data?.error || "完成本篇核验失败，请稍后重试。";
+      setAiResult(message);
+      return;
+    }
+    syncPaperState(data.paper);
+    setAiResult("本篇已通过人工核验。正在返回核心队列并重新计算综述准备度。所有学术判断仍保留原文来源。 ");
+    window.location.assign(safeReturnTo);
+  }
+
+  function handleCoreWorkflowAction(checkId: CoreWorkflowCheck["id"]) {
+    if (checkId === "metadata") {
+      setCoreFocusOverride("metadata");
+      scrollToMetadataReview();
+      return;
+    }
+    if (checkId === "text") {
+      setCoreFocusOverride("text");
+      scrollToOcrAction();
+      return;
+    }
+    if (checkId === "analysis") {
+      setCoreFocusOverride("analysis");
+      if (hasPendingKeyInfoReview) scrollToKeyInfoReview();
+      else void extractKeyInfo();
+      return;
+    }
+    if (checkId === "evidence") {
+      window.location.assign(`/reader?paperId=${encodeURIComponent(paperId)}&source=review-core&returnTo=${encodeURIComponent(coreDetailReturnTo)}`);
+      return;
+    }
+    if (coreWorkflowChecks.find((check) => check.id === "review")?.done) window.location.assign(safeReturnTo);
+    else void finishCoreVerification();
+  }
 
   return (
     <>
       <PageHeader
-        eyebrow="文献详情"
+        eyebrow={isCoreVerificationWorkflow ? "核心文献核验" : "文献详情 · 识别与确认"}
         title={paper.title}
-        description="这里负责把一篇文献整理到可引用、可阅读、可进入矩阵和知识网络的状态。先看体检报告，再确认基础信息和 AI 精读字段。"
+        description={isCoreVerificationWorkflow ? "一次只处理当前这一关；保存后系统会检查结果并自动衔接下一关。" : "先修复影响阅读与引用的缺口，再确认 AI 精读。完成后才进入证据、网络和综述。"}
         actions={
-          <>
-            <Button variant="secondary" onClick={rerunDeepAiReview} disabled={busy}>
-              <Sparkles className="h-4 w-4" aria-hidden />
-              真实 AI 重新精读
-            </Button>
+          isCoreVerificationWorkflow ? (
+            <>
+              <Link href={safeReturnTo}>
+                <Button variant="secondary">返回核心队列</Button>
+              </Link>
+              <Link href={`/papers/${paper.id}`}>
+                <Button variant="secondary">查看完整详情</Button>
+              </Link>
+            </>
+          ) : <>
             <Link href={`/reader?paperId=${paper.id}`}>
-              <Button variant="secondary">
+              <Button>
                 <FileText className="h-4 w-4" aria-hidden />
-                去阅读
+                阅读原文
               </Button>
             </Link>
-            <a href={`/api/export/paper/${paper.id}/markdown`}>
-              <Button variant="secondary">
-                <Download className="h-4 w-4" aria-hidden />
-                导出笔记
-              </Button>
-            </a>
-            <Button variant="danger" onClick={deletePaper}>
-              <Trash2 className="h-4 w-4" aria-hidden />
-              删除
-            </Button>
+            <details className="group relative">
+              <summary className="lw-button lw-button-secondary cursor-pointer">更多操作</summary>
+              <div className="absolute right-0 top-12 z-30 w-56 rounded-[7px] border border-[var(--line)] bg-white p-2 shadow-[var(--shadow-md)]">
+                <button type="button" onClick={rerunDeepAiReview} disabled={busy} className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm text-[var(--muted-strong)] hover:bg-[var(--panel-subtle)]"><Sparkles className="h-4 w-4" aria-hidden />重新 AI 精读</button>
+                <a href={`/api/export/paper/${paper.id}/markdown`} className="flex items-center gap-2 rounded-md px-3 py-2 text-sm text-[var(--muted-strong)] hover:bg-[var(--panel-subtle)]"><Download className="h-4 w-4" aria-hidden />导出笔记</a>
+                <button type="button" onClick={deletePaper} className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm text-[var(--danger)] hover:bg-[var(--danger-soft)]"><Trash2 className="h-4 w-4" aria-hidden />删除文献</button>
+              </div>
+            </details>
           </>
         }
       />
 
       <div className="mx-auto max-w-6xl space-y-5">
         <main className="space-y-5">
-          <div ref={ocrActionRef} id="ocr-action-panel" className="scroll-mt-4">
-          <Panel className="p-4">
+          {isCoreVerificationWorkflow ? (
+            <CoreVerificationTaskPanel
+              checks={coreWorkflowChecks}
+              nextCheck={nextCoreWorkflowCheck}
+              entryTask={workflowTask}
+              busy={busy}
+              returnTo={safeReturnTo}
+              activeCheckId={activeCoreWorkflowCheckId}
+              notice={coreWorkflowNotice}
+              onAction={handleCoreWorkflowAction}
+            />
+          ) : null}
+
+          {!isCoreVerificationWorkflow ? (
+            <>
+              <PaperCurrentStepPanel
+                paper={paper}
+                metadataIssueCount={metadataIssueCount}
+                keyInfoIssueCount={keyInfoIssueCount}
+                hasPendingKeyInfo={hasPendingKeyInfoReview}
+                hasEvidence={Boolean((paper.excerpts?.length ?? 0) > 0)}
+                onFixMetadata={() => {
+                  scrollToMetadataField("journal");
+                  if (!metadataSuggestions && !busy) void generateMetadataSuggestions();
+                }}
+                onReviewKeyInfo={scrollToKeyInfoReview}
+              />
+
+              <PaperVerificationSnapshot
+                paper={paper}
+                sources={activeKeyInfo?.sources}
+                reviewed={Boolean(healthReport.checks.find((item) => item.id === "reviewed")?.ok)}
+                onReview={scrollToKeyInfoReview}
+              />
+            </>
+          ) : null}
+
+          <details className={`lw-disclosure ${isCoreVerificationWorkflow && activeCoreWorkflowCheckId !== "text" ? "hidden" : ""}`} open={paper.ocrStatus === "needs_ocr" || (isCoreVerificationWorkflow && activeCoreWorkflowCheckId === "text")}>
+            <summary className="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 text-sm font-semibold text-[#18212f]">
+              <span>PDF、题录或识别有问题时再展开修复</span>
+              <Badge tone={paper.ocrStatus === "needs_ocr" || metadataIssueCount ? "amber" : "green"}>
+                {paper.ocrStatus === "needs_ocr" || metadataIssueCount ? "需要处理" : "当前正常"}
+              </Badge>
+            </summary>
+            <div className="space-y-4 border-t border-[#e4e7e2] p-4">
+          <div ref={ocrActionRef} id="ocr-action-panel" className="scroll-mt-28">
+          <Panel className="lw-command-deck p-5 pl-6">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="space-y-2">
                 <div className="flex flex-wrap gap-2">
@@ -707,7 +1001,8 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
           </Panel>
           </div>
 
-          <PaperHealthReportPanel
+          {!isCoreVerificationWorkflow ? <PaperHealthReportPanel
+            paperId={paper.id}
             report={healthReport}
             busy={busy}
             hasStorageKey={Boolean(paper.storageKey)}
@@ -716,22 +1011,11 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
               if (!metadataSuggestions && !busy) void generateMetadataSuggestions();
             }}
             onRunOcr={handleHealthOcrAction}
-          />
+          /> : null}
+            </div>
+          </details>
 
-          <PaperCurrentStepPanel
-            paper={paper}
-            metadataIssueCount={metadataIssueCount}
-            keyInfoIssueCount={keyInfoIssueCount}
-            hasPendingKeyInfo={Boolean(activeKeyInfo)}
-            hasEvidence={Boolean((paper.excerpts?.length ?? 0) > 0)}
-            onFixMetadata={() => {
-              scrollToMetadataField("journal");
-              if (!metadataSuggestions && !busy) void generateMetadataSuggestions();
-            }}
-            onReviewKeyInfo={scrollToKeyInfoReview}
-          />
-
-          <details className="rounded-md border border-[#d9ded7] bg-white">
+          <details className={`lw-disclosure ${isCoreVerificationWorkflow ? "hidden" : ""}`}>
             <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#18212f]">完整整理流程和修复按钮（可选展开）</summary>
             <div className="border-t border-[#e4e7e2] p-4">
               <ReadinessPanel
@@ -742,7 +1026,7 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
                   hasStorageKey: Boolean(paper.storageKey),
                   hasMetadataSuggestions: Boolean(metadataSuggestions),
                   metadataSuggestionCount: countMetadataSuggestions(metadataSuggestions),
-                  hasPendingKeyInfo: Boolean(activeKeyInfo),
+                  hasPendingKeyInfo: hasPendingKeyInfoReview,
                   keyInfoSuggestionCount: countKeyInfoSuggestions(activeKeyInfo),
                   onGenerateMetadata: generateMetadataSuggestions,
                   onApplyMissingMetadata: applyMissingMetadataSuggestions,
@@ -757,9 +1041,9 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
             </div>
           </details>
 
-          {keyInfoFlow ? <KeyInfoFlowResultPanel result={keyInfoFlow} paperId={paper.id} /> : null}
+          {!isCoreVerificationWorkflow && keyInfoFlow ? <KeyInfoFlowResultPanel result={keyInfoFlow} paperId={paper.id} /> : null}
 
-          <details className="rounded-md border border-[#d9ded7] bg-white">
+          <details className={`lw-disclosure ${isCoreVerificationWorkflow ? "hidden" : ""}`}>
             <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#18212f]">
               学术解读清单（需要系统帮你按导师思路拆文章时展开）
             </summary>
@@ -768,7 +1052,7 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
             </div>
           </details>
 
-          <details className="rounded-md border border-[#d9ded7] bg-white">
+          <details className={`rounded-md border border-[#d9ded7] bg-white ${isCoreVerificationWorkflow ? "hidden" : ""}`}>
             <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#18212f]">
               标杆论文拆解（想把这篇文章学成自己的选题时展开）
             </summary>
@@ -777,7 +1061,7 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
             </div>
           </details>
 
-          <details className="rounded-md border border-[#d9ded7] bg-white">
+          <details className={`rounded-md border border-[#d9ded7] bg-white ${isCoreVerificationWorkflow ? "hidden" : ""}`}>
             <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#18212f]">详细处理步骤：基础信息、AI 字段和整理入口</summary>
             <Panel className="rounded-none border-0 border-t p-4">
             <div className="mb-3 flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
@@ -785,8 +1069,8 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
                 <h2 className="text-lg font-semibold text-[#18212f]">下一步怎么处理</h2>
                 <p className="mt-1 text-sm leading-6 text-[#667085]">先确认基础信息，再确认 AI 提取字段，最后进入阅读、证据链和文献矩阵。</p>
               </div>
-              <Badge tone={metadataIssueCount || keyInfoIssueCount || activeKeyInfo ? "amber" : "green"}>
-                {metadataIssueCount || keyInfoIssueCount || activeKeyInfo ? "还有待确认" : "可进入综述素材"}
+              <Badge tone={metadataIssueCount || keyInfoIssueCount || hasPendingKeyInfoReview ? "amber" : "green"}>
+                {metadataIssueCount || keyInfoIssueCount || hasPendingKeyInfoReview ? "还有待确认" : "可进入综述素材"}
               </Badge>
             </div>
             <div className="grid gap-3 lg:grid-cols-3">
@@ -807,16 +1091,16 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
               <div className="rounded-md border border-[#e4e7e2] bg-[#fafbf8] p-3">
                 <div className="text-sm font-semibold text-[#18212f]">2. AI 提取字段</div>
                 <p className="mt-1 min-h-12 text-sm leading-6 text-[#667085]">
-                  {activeKeyInfo ? "已有主题、方法、理论和结论候选，确认后才进入知识网络、证据链和矩阵。" : "可以重新提取主题、方法、理论、变量、结论和局限。"}
+                  {hasPendingKeyInfoReview ? "已有主题、方法、理论和结论候选，确认后才进入知识网络、证据链和矩阵。" : "已保存的精读结果可以继续编辑，也可以重新生成一版候选。"}
                 </p>
                 <div className="mt-3 flex flex-wrap gap-2">
-                  {activeKeyInfo ? (
+                  {hasPendingKeyInfoReview ? (
                     <Button variant="secondary" onClick={applyAllKeyInfoSuggestions} disabled={busy}>
                       填入建议
                     </Button>
                   ) : null}
-                  <Button variant="secondary" onClick={activeKeyInfo ? saveKeyInfoDraft : extractKeyInfo} disabled={busy}>
-                    {activeKeyInfo ? "保存并检查" : "重新提取"}
+                  <Button variant="secondary" onClick={hasPendingKeyInfoReview ? saveKeyInfoDraft : extractKeyInfo} disabled={busy}>
+                    {hasPendingKeyInfoReview ? "保存并检查" : "重新提取"}
                   </Button>
                 </div>
               </div>
@@ -839,38 +1123,51 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
             </Panel>
           </details>
 
-          <div ref={metadataReviewRef} id="metadata-review" className="scroll-mt-4">
-            <MetadataReviewPanel
-              draft={metadataDraft}
-              suggestions={metadataSuggestions}
-              checks={currentMetadataCheck}
-              actionMessage={metadataActionMessage}
-              busy={busy}
-              onChange={updateMetadataDraft}
-              onGenerateSuggestions={generateMetadataSuggestions}
-              onApplySuggestion={applyMetadataSuggestion}
-              onApplyMissingSuggestions={applyMissingMetadataSuggestions}
-              onSave={saveMetadataDraft}
-            />
-          </div>
+          <details
+            ref={metadataReviewRef}
+            id="metadata-review"
+            className={`scroll-mt-28 rounded-md border border-[#d9ded7] bg-white ${isCoreVerificationWorkflow && activeCoreWorkflowCheckId !== "metadata" ? "hidden" : ""}`}
+            open={metadataReviewOpen || metadataIssueCount > 0 || (isCoreVerificationWorkflow && activeCoreWorkflowCheckId === "metadata")}
+            onToggle={(event) => setMetadataReviewOpen(event.currentTarget.open)}
+          >
+            <summary className="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 text-sm font-semibold text-[#18212f]">
+              <span>第 1 步：基础信息与引用</span>
+              <Badge tone={metadataIssueCount ? "amber" : "green"}>{metadataIssueCount ? `${metadataIssueCount} 项待补` : "已完成，可展开编辑"}</Badge>
+            </summary>
+            <div className="border-t border-[#e4e7e2]">
+              <MetadataReviewPanel
+                paperId={paper.id}
+                draft={metadataDraft}
+                hasUnsavedChanges={metadataHasUnsavedChanges}
+                suggestions={metadataSuggestions}
+                checks={currentMetadataCheck}
+                actionMessage={metadataActionMessage}
+                busy={busy}
+                onChange={updateMetadataDraft}
+                onGenerateSuggestions={generateMetadataSuggestions}
+                onApplySuggestion={applyMetadataSuggestion}
+                onApplyMissingSuggestions={applyMissingMetadataSuggestions}
+                onSave={saveMetadataDraft}
+              />
+            </div>
+          </details>
 
-          <details ref={keyInfoReviewRef} id="key-info-review" className="scroll-mt-4 rounded-md border border-[#d9ded7] bg-white" open={Boolean(activeKeyInfo) || keyInfoIssueCount > 0}>
+          <details ref={keyInfoReviewRef} id="key-info-review" className={`scroll-mt-28 rounded-md border border-[#d9ded7] bg-white ${isCoreVerificationWorkflow && activeCoreWorkflowCheckId !== "analysis" ? "hidden" : ""}`} open={hasPendingKeyInfoReview || keyInfoIssueCount > 0 || (isCoreVerificationWorkflow && activeCoreWorkflowCheckId === "analysis")}>
             <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#18212f]">第 2 步：确认主题、方法和结论</summary>
             <Panel className="rounded-none border-0 border-t">
             <PanelHeader
-              title="自动提取结果"
+              title={hasPendingKeyInfoReview ? "逐条确认学术判断" : "已保存的精读结果"}
               action={
                 <div className="flex flex-wrap items-center gap-2">
-                  {activeKeyInfo ? (
-                    <Button onClick={applyAllKeyInfoSuggestions} disabled={busy}>
-                      <Sparkles className="h-4 w-4" aria-hidden />
-                      采用可用建议
+                  {hasPendingKeyInfoReview ? (
+                    <Button variant="secondary" onClick={() => setKeyInfoViewMode((mode) => (mode === "focus" ? "all" : "focus"))} disabled={busy}>
+                      {keyInfoViewMode === "focus" ? `查看全部 ${visibleKeyInfoFields.length} 项` : "返回逐条确认"}
                     </Button>
                   ) : null}
-                  {activeKeyInfo ? (
-                    <Button variant="secondary" onClick={saveKeyInfoDraft} disabled={busy}>
+                  {hasPendingKeyInfoReview ? (
+                    <Button onClick={saveKeyInfoDraft} disabled={busy}>
                       <Check className="h-4 w-4" aria-hidden />
-                      保存并检查
+                      保存已确认项
                     </Button>
                   ) : (
                     <Button onClick={extractKeyInfo} disabled={busy}>
@@ -894,50 +1191,133 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
                 </div>
               }
             />
-            <KeyInfoReviewOverview
-              paper={paper}
-              pending={activeKeyInfo}
-              draft={keyInfoDraft}
-              statuses={keyInfoFieldStatus}
-              onApplyAll={applyAllKeyInfoSuggestions}
-              onSave={saveKeyInfoDraft}
-              busy={busy}
-            />
-            <KeyInfoActionMessage message={keyInfoActionMessage} />
-            {activeKeyInfo ? <div className="border-b border-[#e4e7e2] bg-[#fff8e6] px-4 py-3 text-sm text-[#92400e]">AI 建议已生成，确认前不会覆盖正式字段。黄色卡片表示正式字段还需要你确认；“需补证据”和“不适用”不会进入正式矩阵。</div> : null}
-            <CheckSummary messages={keyInfoCheck} />
-            <div className="grid gap-3 p-4 md:grid-cols-2">
-              {visibleKeyInfoFields.map(([key, label]) => {
-                const officialValue = readPaperField(paper, key);
-                const trustedOfficialValue = trustedKeyInfoValue(key, officialValue);
-                const rawSuggestion = fieldSuggestion(key, paper, keyInfoSuggestionValue(activeKeyInfo, key));
-                const suggestion = isAdoptableKeyInfoSuggestion(key, rawSuggestion, activeKeyInfo?.sources?.[key]) ? rawSuggestion : "";
-                return (
-                  <InfoCard
-                    key={key}
-                    paperId={paper.id}
-                    fieldKey={key}
-                    label={label}
-                    value={trustedOfficialValue}
-                    suggestion={suggestion}
-                    source={activeKeyInfo?.sources?.[key]}
-                    evidenceCandidate={keyInfoEvidenceCandidate(key, paper, activeKeyInfo?.sources?.[key])}
-                    status={keyInfoFieldStatus[key] ?? "draft"}
-                    draftValue={keyInfoDraft[key] ?? trustedOfficialValue ?? suggestion ?? ""}
-                    onChange={(value) => updateKeyInfoDraft(key, value)}
-                    onAccept={suggestion ? () => applyKeyInfoSuggestion(key, suggestion) : undefined}
-                    onEdit={() => markKeyInfoEdited(key)}
-                    onIgnore={() => ignoreKeyInfoField(key)}
-                    onNeedsEvidence={() => markKeyInfoNeedsEvidence(key)}
-                    onNotApplicable={() => markKeyInfoNotApplicable(key)}
+            {hasPendingKeyInfoReview && keyInfoViewMode === "focus" ? (
+              <>
+                <KeyInfoFocusReviewHeader
+                  currentIndex={keyInfoFocusIndex}
+                  total={keyInfoFocusFields.length}
+                  currentLabel={focusedKeyInfoField?.[1]}
+                  blockedCount={keyInfoBlockedFieldCount}
+                  unreviewedCount={keyInfoUnreviewedCount}
+                  canAdvance={Boolean(focusedKeyInfoField && (keyInfoFieldStatus[focusedKeyInfoField[0]] ?? "draft") !== "draft")}
+                  onPrevious={() => moveKeyInfoFocus(-1)}
+                  onNext={() => moveKeyInfoFocus(1)}
+                  onSave={saveKeyInfoDraft}
+                  busy={busy}
+                />
+                <KeyInfoActionMessage message={keyInfoActionMessage} />
+                {focusedKeyInfoKey && focusedKeyInfoLabel ? (
+                  <div className="mx-auto max-w-4xl p-4">
+                    <InfoCard
+                      paperId={paper.id}
+                      readerReturnTo={isCoreVerificationWorkflow ? coreDetailReturnTo : undefined}
+                      fieldKey={focusedKeyInfoKey}
+                      label={focusedKeyInfoLabel}
+                      value={focusedOfficialValue}
+                      suggestion={focusedSuggestion}
+                      source={activeKeyInfo?.sources?.[focusedKeyInfoKey]}
+                      evidenceCandidate={keyInfoEvidenceCandidate(focusedKeyInfoKey, paper, activeKeyInfo?.sources?.[focusedKeyInfoKey])}
+                      status={keyInfoFieldStatus[focusedKeyInfoKey] ?? "draft"}
+                      draftValue={keyInfoDraft[focusedKeyInfoKey] ?? focusedOfficialValue ?? focusedSuggestion ?? ""}
+                      onChange={(value) => updateKeyInfoDraft(focusedKeyInfoKey, value)}
+                      onAccept={focusedSuggestion ? () => {
+                        applyKeyInfoSuggestion(focusedKeyInfoKey, focusedSuggestion);
+                        finishFocusedKeyInfoAction();
+                      } : undefined}
+                      onEdit={() => markKeyInfoEdited(focusedKeyInfoKey)}
+                      onIgnore={() => {
+                        ignoreKeyInfoField(focusedKeyInfoKey);
+                        finishFocusedKeyInfoAction();
+                      }}
+                      onNeedsEvidence={() => {
+                        markKeyInfoNeedsEvidence(focusedKeyInfoKey);
+                        finishFocusedKeyInfoAction();
+                      }}
+                      onNotApplicable={() => {
+                        markKeyInfoNotApplicable(focusedKeyInfoKey);
+                        finishFocusedKeyInfoAction();
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <KeyInfoFocusComplete
+                    confirmedCount={keyInfoFocusFields.length}
+                    blockedCount={keyInfoBlockedFieldCount}
+                    unreviewedCount={keyInfoUnreviewedCount}
+                    onSave={saveKeyInfoDraft}
+                    onShowAll={() => setKeyInfoViewMode("all")}
+                    busy={busy}
                   />
-                );
-              })}
-            </div>
+                )}
+              </>
+            ) : (
+              <>
+                {hasPendingKeyInfoReview ? (
+                  <KeyInfoReviewOverview
+                    paper={paper}
+                    pending={activeKeyInfo}
+                    draft={keyInfoDraft}
+                    statuses={keyInfoFieldStatus}
+                    onApplyAll={applyAllKeyInfoSuggestions}
+                    onSave={saveKeyInfoDraft}
+                    busy={busy}
+                  />
+                ) : (
+                  <div className="border-b border-[#d7eee7] bg-[#f4fbf8] px-4 py-3 text-sm leading-6 text-[#315c59]">
+                    当前没有待确认的新建议。下方是已经保存的字段；需要更新时点击“重新 AI 精读”。
+                  </div>
+                )}
+                <KeyInfoActionMessage message={keyInfoActionMessage} />
+                {hasPendingKeyInfoReview ? <div className="border-b border-[#e4e7e2] bg-[#fff8e6] px-4 py-3 text-sm text-[#92400e]">全量视图用于检查缺失项和来源。默认逐条模式只展示可安全核对的 AI 判断；“需补证据”和“不适用”不会进入正式矩阵。</div> : null}
+                <CheckSummary messages={keyInfoCheck} />
+                <div className="grid gap-3 p-4 md:grid-cols-2">
+                  {(hasPendingKeyInfoReview ? visibleKeyInfoFields : savedKeyInfoFields).map(([key, label]) => {
+                    const officialValue = readPaperField(paper, key);
+                    const trustedOfficialValue = trustedKeyInfoValue(key, officialValue);
+                    const rawSuggestion = fieldSuggestion(key, paper, keyInfoSuggestionValue(activeKeyInfo, key), activeKeyInfo?.sources?.[key]);
+                    const suggestion = hasPendingKeyInfoReview && isAdoptableKeyInfoSuggestion(key, rawSuggestion, activeKeyInfo?.sources?.[key]) ? rawSuggestion : "";
+                    return (
+                      <InfoCard
+                        key={key}
+                        paperId={paper.id}
+                        readerReturnTo={isCoreVerificationWorkflow ? coreDetailReturnTo : undefined}
+                        fieldKey={key}
+                        label={label}
+                        value={trustedOfficialValue}
+                        suggestion={suggestion}
+                        source={activeKeyInfo?.sources?.[key]}
+                        evidenceCandidate={keyInfoEvidenceCandidate(key, paper, activeKeyInfo?.sources?.[key])}
+                        status={keyInfoFieldStatus[key] ?? "draft"}
+                        draftValue={keyInfoDraft[key] ?? trustedOfficialValue ?? suggestion ?? ""}
+                        onChange={(value) => updateKeyInfoDraft(key, value)}
+                        onAccept={suggestion ? () => applyKeyInfoSuggestion(key, suggestion) : undefined}
+                        onEdit={() => markKeyInfoEdited(key)}
+                        onIgnore={() => ignoreKeyInfoField(key)}
+                        onNeedsEvidence={() => markKeyInfoNeedsEvidence(key)}
+                        onNotApplicable={() => markKeyInfoNotApplicable(key)}
+                      />
+                    );
+                  })}
+                </div>
+                {!hasPendingKeyInfoReview && missingKeyInfoFields.length ? (
+                  <details className="mx-4 mb-4 rounded-md border border-[#e4e7e2] bg-[#fafbf8]">
+                    <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#344054]">
+                      尚未形成可靠判断的 {missingKeyInfoFields.length} 项
+                    </summary>
+                    <div className="border-t border-[#e4e7e2] px-4 py-3 text-sm leading-6 text-[#667085]">
+                      <p>这些项目没有进入正式矩阵和知识网络。只有重新精读得到可定位原文，或你手动补充后，才会成为正式字段。</p>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        {missingKeyInfoFields.map(([key, label]) => <Badge key={key} tone="neutral">{label}</Badge>)}
+                      </div>
+                    </div>
+                  </details>
+                ) : null}
+              </>
+            )}
             </Panel>
           </details>
 
-          <details className="rounded-md border border-[#d9ded7] bg-white">
+          <details className={`rounded-md border border-[#d9ded7] bg-white ${isCoreVerificationWorkflow ? "hidden" : ""}`}>
             <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#18212f]">PDF 与可读文本（可选查看）</summary>
             <Panel className="rounded-none border-0 border-t">
             <PanelHeader
@@ -1004,7 +1384,7 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
             </Panel>
           </details>
 
-          <details className="rounded-md border border-[#d9ded7] bg-white">
+          <details className={`rounded-md border border-[#d9ded7] bg-white ${isCoreVerificationWorkflow ? "hidden" : ""}`}>
             <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#1f2933]">编辑元数据、标签与状态</summary>
             <form onSubmit={saveMetadata} className="grid gap-4 border-t border-[#e4e7e2] p-4 lg:grid-cols-2">
               <Field label="标题">
@@ -1070,18 +1450,18 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
           </details>
         </main>
 
-        <details className="rounded-md border border-[#d9ded7] bg-white">
+        <details className={`rounded-md border border-[#d9ded7] bg-white ${isCoreVerificationWorkflow ? "hidden" : ""}`}>
           <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#18212f]">可选工具：AI 草稿、快速摘录和笔记</summary>
           <aside className="grid gap-5 border-t border-[#e4e7e2] p-4 lg:grid-cols-3">
           <Panel>
             <PanelHeader title="AI 建议（待确认）" />
             <div className="space-y-3 p-4 text-sm leading-6 text-[#667085]">
               <p>系统建议只放在这里做参考，不会自动覆盖正式字段。你确认后，才会进入文献矩阵、知识网络和证据链。</p>
-              {activeKeyInfo ? (
+              {hasPendingKeyInfoReview && activeKeyInfo ? (
                 <>
                   <div className="space-y-2">
                     {visibleKeyInfoFields.slice(0, 8).map(([key, label]) => {
-                      const suggestion = fieldSuggestion(key, paper, keyInfoSuggestionValue(activeKeyInfo, key));
+                      const suggestion = fieldSuggestion(key, paper, keyInfoSuggestionValue(activeKeyInfo, key), activeKeyInfo.sources?.[key]);
                       if (!suggestion) return null;
                       return (
                         <div key={key} className="rounded-md border border-[#f0d698] bg-[#fffaf0] p-3">
@@ -1177,6 +1557,138 @@ export function PaperDetailClient({ paperId }: { paperId: string }) {
   );
 }
 
+function buildCoreWorkflowChecks(report: PaperHealthReport): CoreWorkflowCheck[] {
+  const byId = new Map(report.checks.map((check) => [check.id, check]));
+  const metadataIds = ["title", "authors", "journal", "year", "sourceMatch"];
+  const metadataProblems = metadataIds.map((id) => byId.get(id)).filter((check) => check && !check.ok);
+  const metadataDone = metadataProblems.length === 0;
+  const textDone = Boolean(byId.get("text")?.ok);
+  const analysisDone = Boolean(byId.get("keyInfo")?.ok);
+  const evidenceDone = Boolean(byId.get("evidence")?.ok);
+  const prechecksDone = metadataDone && textDone && analysisDone && evidenceDone;
+  const reviewedDone = prechecksDone && Boolean(byId.get("reviewed")?.ok);
+  return [
+    {
+      id: "metadata",
+      label: "确认题录",
+      done: metadataDone,
+      detail: metadataDone ? "题名、作者、期刊、年份与正文一致。" : `待处理：${metadataProblems.map((check) => check?.label).filter(Boolean).join("、")}。`,
+    },
+    {
+      id: "text",
+      label: "确认全文",
+      done: textDone,
+      detail: textDone ? "全文可读，可回到原文定位证据。" : byId.get("text")?.detail || "需要重新提取或 OCR。",
+    },
+    {
+      id: "analysis",
+      label: "确认精读",
+      done: analysisDone,
+      detail: analysisDone ? "研究主题、方法和结论已保存为正式字段。" : byId.get("keyInfo")?.detail || "需要逐条确认 AI 学术判断。",
+    },
+    {
+      id: "evidence",
+      label: "保存证据",
+      done: evidenceDone,
+      detail: evidenceDone ? "至少一条原文摘录或证据可追溯。" : byId.get("evidence")?.detail || "需要到阅读页保存原文证据。",
+    },
+    {
+      id: "review",
+      label: "完成本篇",
+      done: reviewedDone,
+      detail: reviewedDone ? "本篇已通过人工核验，可计入正式综述。" : prechecksDone ? "前置质量门已通过，等待你最终确认。" : "完成前四步后才能正式核验。",
+    },
+  ];
+}
+
+function CoreVerificationTaskPanel({
+  checks,
+  nextCheck,
+  entryTask,
+  busy,
+  returnTo,
+  activeCheckId,
+  notice,
+  onAction,
+}: {
+  checks: CoreWorkflowCheck[];
+  nextCheck: CoreWorkflowCheck | null;
+  entryTask?: string;
+  busy: boolean;
+  returnTo: string;
+  activeCheckId: CoreWorkflowCheck["id"];
+  notice: string;
+  onAction: (checkId: CoreWorkflowCheck["id"]) => void;
+}) {
+  const completed = checks.filter((check) => check.done).length;
+  const progress = Math.round((completed / Math.max(checks.length, 1)) * 100);
+  const actionLabels: Record<CoreWorkflowCheck["id"], string> = {
+    metadata: "去确认题录",
+    text: "去修复全文",
+    analysis: "去确认精读卡片",
+    evidence: "去阅读并保存证据",
+    review: "完成本篇并返回队列",
+  };
+  const entryLabels: Record<string, string> = {
+    metadata: "补齐题录",
+    text: "修复全文",
+    analysis: "确认精读卡片",
+    evidence: "保存原文证据",
+    finalize: "完成本篇核验",
+    completed: "复查本篇",
+  };
+  return (
+    <section id="core-verification-task" className="scroll-mt-4 overflow-hidden rounded-md border border-[#b9dcd4] bg-[#fbfdfc]" aria-label="本篇核心文献核验任务">
+      <div className="flex flex-col gap-3 border-b border-[#d7e8e3] p-4 lg:flex-row lg:items-start lg:justify-between">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge tone={progress === 100 ? "green" : "amber"}>核心文献核验 · {progress}%</Badge>
+            {entryTask && entryLabels[entryTask] ? <Badge>{entryLabels[entryTask]}</Badge> : null}
+          </div>
+          <h2 className="mt-2 text-base font-semibold text-[#18212f]">现在只做：{checks.find((check) => check.id === activeCheckId)?.label || "完成本篇"}</h2>
+          <p className="mt-1 text-sm leading-6 text-[#667085]">
+            每一步都必须保留来源；只有五项全部通过，本篇才进入正式综述、知识网络和跨文献比较。
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Link href={returnTo} className="inline-flex min-h-10 items-center justify-center rounded-md border border-[#cfd6d2] bg-white px-4 text-sm font-semibold text-[#344054] hover:border-[#0f766e] hover:text-[#0f766e]">
+            返回核心队列
+          </Link>
+          {nextCheck ? (
+            <Button type="button" onClick={() => onAction(nextCheck.id)} disabled={busy}>
+              {actionLabels[nextCheck.id]}
+            </Button>
+          ) : (
+            <Link href={returnTo} className="inline-flex min-h-10 items-center justify-center rounded-md bg-[#0f766e] px-4 text-sm font-semibold text-white hover:bg-[#0b625d]">
+              核验下一篇
+            </Link>
+          )}
+        </div>
+      </div>
+      {notice ? (
+        <div role="status" className="border-b border-[#b9dcd4] bg-[#f0fbf6] px-4 py-3 text-sm leading-6 text-[#0f766e]">
+          <span className="font-semibold">刚刚完成：</span>{notice}
+        </div>
+      ) : null}
+      <div className="grid sm:grid-cols-5">
+        {checks.map((check, index) => (
+          <button
+            key={check.id}
+            type="button"
+            onClick={() => onAction(check.id)}
+            className={`min-w-0 px-3 py-3 text-left hover:bg-[#f0fbf6] ${activeCheckId === check.id ? "bg-[#f0fbf6]" : ""} ${index ? "border-t border-[#e4ebe7] sm:border-l sm:border-t-0" : ""}`}
+          >
+            <div className={`text-xs font-semibold ${check.done ? "text-[#0f766e]" : activeCheckId === check.id ? "text-[#92400e]" : "text-[#667085]"}`}>
+              {check.done ? "已完成" : activeCheckId === check.id ? "现在处理" : "稍后"} · {check.label}
+            </div>
+            <p className="mt-1 line-clamp-3 text-xs leading-5 text-[#667085]">{check.detail}</p>
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 type ReadinessScore = {
   score: number;
   label: string;
@@ -1203,12 +1715,14 @@ type ReadinessActions = {
 };
 
 function PaperHealthReportPanel({
+  paperId,
   report,
   busy,
   hasStorageKey,
   onFixJournal,
   onRunOcr,
 }: {
+  paperId: string;
   report: PaperHealthReport;
   busy: boolean;
   hasStorageKey: boolean;
@@ -1234,29 +1748,52 @@ function PaperHealthReportPanel({
         </div>
       </div>
 
-      <div className="mt-4 grid gap-3 md:grid-cols-3">
-        {report.checks.map((item) => (
-          <div key={item.id} className={`rounded-md border p-3 ${item.ok ? "border-[#bfe8d8] bg-[#f0fbf6]" : item.tone === "red" ? "border-[#fecdca] bg-[#fff5f5]" : "border-[#f8d99a] bg-[#fffaf0]"}`}>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-sm font-semibold text-[#18212f]">{item.label}</span>
-              <Badge tone={item.ok ? "green" : item.tone === "red" ? "red" : "amber"}>{item.ok ? "通过" : "待处理"}</Badge>
-            </div>
-            <p className="mt-2 min-h-10 text-sm leading-6 text-[#667085]">{item.detail}</p>
-            {!item.ok ? <HealthCheckAction item={item} busy={busy} hasStorageKey={hasStorageKey} onFixJournal={onFixJournal} onRunOcr={onRunOcr} /> : null}
-          </div>
-        ))}
+      <div className="mt-4 rounded-md border border-[var(--line)] bg-[var(--panel-subtle)] px-4 py-3">
+        <ProgressMeter
+          value={report.score}
+          indeterminate={busy}
+          label={busy ? "正在更新文献分析" : "文献完成度"}
+          tone={busy ? "green" : report.tone}
+          detail={
+            busy
+              ? "系统正在处理当前操作。完成后会重新计算题录、全文、精读、证据和知识网络的完成度。"
+              : report.polishChecks.length
+                ? `还需处理：${report.polishChecks.slice(0, 4).map((item) => item.label).join("、")}。${report.nextAction}`
+                : "题录、全文、精读、证据与知识网络已达到当前质量门槛。"
+          }
+        />
       </div>
+
+      <details className="mt-4 rounded-md border border-[var(--line)] bg-white">
+        <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[var(--foreground)]">
+          查看详细检查：{report.polishChecks.length ? `${report.polishChecks.length} 项待处理` : "全部通过"}
+        </summary>
+        <div className="grid gap-3 border-t border-[var(--line)] p-4 md:grid-cols-3">
+          {report.checks.map((item) => (
+            <div key={item.id} className={`rounded-md border p-3 ${item.ok ? "border-[#bfe8d8] bg-[#f0fbf6]" : item.tone === "red" ? "border-[#fecdca] bg-[#fff5f5]" : "border-[#f8d99a] bg-[#fffaf0]"}`}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-semibold text-[#18212f]">{item.label}</span>
+                <Badge tone={item.ok ? "green" : item.tone === "red" ? "red" : "amber"}>{item.ok ? "通过" : "待处理"}</Badge>
+              </div>
+              <p className="mt-2 min-h-10 text-sm leading-6 text-[#667085]">{item.detail}</p>
+              {!item.ok ? <HealthCheckAction paperId={paperId} item={item} busy={busy} hasStorageKey={hasStorageKey} onFixJournal={onFixJournal} onRunOcr={onRunOcr} /> : null}
+            </div>
+          ))}
+        </div>
+      </details>
     </Panel>
   );
 }
 
 function HealthCheckAction({
+  paperId,
   item,
   busy,
   hasStorageKey,
   onFixJournal,
   onRunOcr,
 }: {
+  paperId: string;
   item: PaperHealthReport["checks"][number];
   busy: boolean;
   hasStorageKey: boolean;
@@ -1279,7 +1816,19 @@ function HealthCheckAction({
     );
   }
 
-  return <div className="mt-2 text-xs font-semibold text-[#0f766e]">{item.action}</div>;
+  const href =
+    item.id === "keyInfo" || item.id === "deepRead"
+      ? "#key-info-review"
+      : item.id === "evidence" || item.id === "reviewed"
+        ? `/reader?paperId=${paperId}`
+        : item.id === "knowledge"
+          ? "/knowledge"
+          : `/papers/${paperId}`;
+  return (
+    <Link href={href} className="mt-2 inline-flex text-xs font-semibold text-[#0f766e] hover:underline">
+      {item.action}
+    </Link>
+  );
 }
 
 function PaperCurrentStepPanel({
@@ -1379,6 +1928,94 @@ function PaperCurrentStepPanel({
       </div>
     </Panel>
   );
+}
+
+function PaperVerificationSnapshot({
+  paper,
+  sources,
+  reviewed,
+  onReview,
+}: {
+  paper: Paper;
+  sources?: Record<string, KeyInfoSource>;
+  reviewed: boolean;
+  onReview: () => void;
+}) {
+  const confirmed = [
+    { key: "researchTopic", label: "研究问题", value: trustedKeyInfoValue("researchTopic", readPaperField(paper, "researchTopic")) },
+    { key: "researchMethods", label: "研究方法", value: trustedKeyInfoValue("researchMethods", readPaperField(paper, "researchMethods")) },
+    { key: "mainFindings", label: "主要结论", value: trustedKeyInfoValue("mainFindings", readPaperField(paper, "mainFindings")) },
+  ].filter((item) => Boolean(item.value));
+  const absentCandidates: Array<[(typeof keyInfoFields)[number][0], string]> = [
+    ["researchHypotheses", "明确研究假设"],
+    ["academicContribution", "作者明确说明的学术贡献"],
+    ["researchGaps", "作者明确说明的研究空白"],
+    ["limitations", "局限性"],
+    ["futureDirections", "未来研究方向"],
+  ];
+  const absent = absentCandidates.filter(([key]) => !trustedKeyInfoValue(key, readPaperField(paper, key)));
+  const sourceBackedCount = confirmed.filter((item) => cleanKeyInfoEvidenceForDisplay(item.key, sources?.[item.key]?.sourceText)).length;
+  const topic = confirmed.find((item) => item.key === "researchTopic")?.value || cleanDisplayValue(paper.title);
+  const method = confirmed.find((item) => item.key === "researchMethods")?.value || "现有方法信息";
+  const explicitContribution = trustedKeyInfoValue("academicContribution", readPaperField(paper, "academicContribution"));
+  const cautiousInference = explicitContribution
+    ? explicitContribution
+    : confirmed.length >= 2
+      ? `可谨慎判断的增量是：围绕“${shortVerificationText(topic, 72)}”，用${shortVerificationText(method, 72)}提供了对应检验。它是否构成领域创新，仍要与既有文献比较；这不是作者原句。`
+      : "当前材料还不足以概括学术贡献，系统不会用摘要句或致谢内容代替。";
+
+  return (
+    <Panel className="border-[#cfe5df] bg-white p-4">
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge tone={reviewed ? "green" : "amber"}>{reviewed ? "本篇已完成人工核验" : "本篇仍待人工核验"}</Badge>
+            {sourceBackedCount ? <Badge tone="neutral">{sourceBackedCount} 项有原文定位</Badge> : <Badge tone="amber">原文定位待补</Badge>}
+          </div>
+          <h2 className="mt-2 text-lg font-semibold text-[#18212f]">本篇核验结论</h2>
+          <p className="mt-1 text-sm leading-6 text-[#667085]">下面把已保存判断、系统推断和文章未明确说明的内容分开，避免把三者混成一组 AI 卡片。</p>
+        </div>
+        <Button type="button" variant="secondary" onClick={onReview}>查看逐条依据</Button>
+      </div>
+
+      <div className="mt-4 grid gap-3 lg:grid-cols-3">
+        {confirmed.map((item) => (
+          <div key={item.key} className="rounded-md border border-[#d7eee7] bg-[#f7fcfa] p-3">
+            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-[#0f766e]">
+              <span>已核对并保存 · {item.label}</span>
+              {cleanKeyInfoEvidenceForDisplay(item.key, sources?.[item.key]?.sourceText) ? <span>有原文</span> : <span>待补定位</span>}
+            </div>
+            <p className="mt-2 text-sm leading-6 text-[#344054]">{shortVerificationText(item.value, 180)}</p>
+          </div>
+        ))}
+        {!confirmed.length ? (
+          <div className="rounded-md border border-[#f0d698] bg-[#fffaf0] p-3 text-sm leading-6 text-[#92400e]">还没有可可靠保存的研究问题、方法或结论。请先重新 AI 精读，再逐条核对原文。</div>
+        ) : null}
+      </div>
+
+      <div className="mt-3 grid gap-3 lg:grid-cols-2">
+        <div className="rounded-md border border-[#f0d698] bg-[#fffaf0] p-3">
+          <div className="text-xs font-semibold text-[#92400e]">系统谨慎判断 · 不是作者原句</div>
+          <p className="mt-2 text-sm leading-6 text-[#344054]">{shortVerificationText(cautiousInference, 260)}</p>
+        </div>
+        <div className="rounded-md border border-[#e4e7e2] bg-[#fafbf8] p-3">
+          <div className="text-xs font-semibold text-[#667085]">当前未找到作者明确说明</div>
+          <p className="mt-2 text-sm leading-6 text-[#344054]">
+            {absent.length ? absent.map(([, label]) => label).join("、") : "主要精读字段已有内容。仍需核对它们是否与原文语境一致。"}
+          </p>
+          {absent.length ? <p className="mt-2 text-xs leading-5 text-[#667085]">这不等于论文一定没有这些内容；只表示当前没有可靠依据，系统不会替作者强填。</p> : null}
+        </div>
+      </div>
+    </Panel>
+  );
+}
+
+function shortVerificationText(value: string, max: number) {
+  const text = cleanDisplayValue(value).replace(/\s+/g, " ").trim();
+  if (text.length <= max) return text;
+  const clipped = text.slice(0, max + 1);
+  const boundary = Math.max(clipped.lastIndexOf("。"), clipped.lastIndexOf("；"), clipped.lastIndexOf("，"));
+  return `${(boundary >= Math.floor(max * 0.55) ? clipped.slice(0, boundary + 1) : clipped.slice(0, max)).trim()}……`;
 }
 
 function HealthFlag({ label, ok }: { label: string; ok: boolean }) {
@@ -1952,10 +2589,10 @@ function ReadinessPanel({ paper, readiness, actions }: { paper: Paper; readiness
       hint: actions.hasMetadataSuggestions ? (
         <SuggestionNotice
           title={`已生成 ${actions.metadataSuggestionCount} 项基础信息建议`}
-          text="建议已经显示在下方“先确认文献基础信息”表单里；你可以逐项采用，也可以先一键填入空缺再保存检查。"
+          text="建议已经显示在下方“先确认文献基础信息”表单里；你可以逐项采用，也可以一键采用所有待核建议到草稿，再统一保存检查。"
           href="#metadata-review"
           hrefLabel="查看建议"
-          primaryLabel="填入空缺"
+          primaryLabel="采用可用建议"
           onPrimary={actions.onApplyMissingMetadata}
           disabled={actions.busy}
         />
@@ -2057,7 +2694,7 @@ function ReadinessCardActions({ label, ok, paperId, actions }: { label: string; 
             text="结果在下方基础信息表单；每个字段下都有“建议”和来源说明。"
             href="#metadata-review"
             hrefLabel="查看建议"
-            primaryLabel={!ok ? "填入空缺" : undefined}
+            primaryLabel={!ok ? "采用可用建议" : undefined}
             onPrimary={!ok ? actions.onApplyMissingMetadata : undefined}
             disabled={actions.busy}
           />
@@ -2068,7 +2705,7 @@ function ReadinessCardActions({ label, ok, paperId, actions }: { label: string; 
           </Button>
           {!ok && actions.hasMetadataSuggestions ? (
             <Button type="button" variant="secondary" onClick={actions.onApplyMissingMetadata} disabled={actions.busy}>
-              填入空缺
+              采用可用建议
             </Button>
           ) : null}
           <Button type="button" variant={ok ? "secondary" : "primary"} onClick={actions.onSaveMetadata} disabled={actions.busy}>
@@ -2206,7 +2843,9 @@ function buildReadinessScore(paper: Paper, metadataIssues: number, keyInfoIssues
 }
 
 function MetadataReviewPanel({
+  paperId,
   draft,
+  hasUnsavedChanges,
   suggestions,
   checks,
   actionMessage,
@@ -2217,7 +2856,9 @@ function MetadataReviewPanel({
   onApplyMissingSuggestions,
   onSave,
 }: {
+  paperId: string;
   draft: MetadataDraft;
+  hasUnsavedChanges: boolean;
   suggestions: MetadataSuggestionResponse | null;
   checks: CheckMessage[];
   actionMessage: string;
@@ -2244,7 +2885,7 @@ function MetadataReviewPanel({
             </Button>
             <Button variant="secondary" onClick={onApplyMissingSuggestions} disabled={busy || !suggestions}>
               <Check className="h-4 w-4" aria-hidden />
-              填入空缺
+              采用可用建议
             </Button>
             <Button onClick={onSave} disabled={busy}>
               <Save className="h-4 w-4" aria-hidden />
@@ -2280,6 +2921,48 @@ function MetadataReviewPanel({
               查看开放记录
             </a>
           ) : null}
+        </div>
+      ) : null}
+      {suggestions?.openMetadata?.verification ? (
+        <div
+          className={`border-b px-4 py-3 text-sm leading-6 ${
+            suggestions.openMetadata.verification.status === "conflict"
+              ? "border-[#fecdca] bg-[#fff5f5] text-[#9f2d2d]"
+              : suggestions.openMetadata.verification.citationReady
+                ? "border-[#d7eee7] bg-[#f7fffb] text-[#0f766e]"
+                : "border-[#f0d698] bg-[#fffaf0] text-[#92400e]"
+          }`}
+        >
+          <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold">题录核验 {suggestions.openMetadata.verification.score}/100</span>
+                <Badge tone={suggestions.openMetadata.verification.status === "conflict" ? "red" : suggestions.openMetadata.verification.citationReady ? "green" : "amber"}>
+                  {suggestions.openMetadata.verification.status === "conflict"
+                    ? "来源冲突"
+                    : suggestions.openMetadata.verification.citationReady
+                      ? "可生成引用"
+                      : "仍需核对"}
+                </Badge>
+                <Badge tone={suggestions.openMetadata.verification.doi.status === "registered" ? "green" : suggestions.openMetadata.verification.doi.status === "conflict" ? "red" : "amber"}>
+                  DOI {suggestions.openMetadata.verification.doi.status === "registered" ? "已注册匹配" : suggestions.openMetadata.verification.doi.status === "missing" ? "无 DOI" : "待核"}
+                </Badge>
+              </div>
+              <p className="mt-1">{suggestions.openMetadata.verification.summary}</p>
+            </div>
+            <span className="font-semibold">下一步：{suggestions.openMetadata.verification.nextAction}</span>
+          </div>
+          <details className="mt-2">
+            <summary className="cursor-pointer font-semibold">查看各字段核验依据</summary>
+            <div className="mt-2 grid gap-2 md:grid-cols-2 xl:grid-cols-5">
+              {Object.values(suggestions.openMetadata.verification.fields).map((field) => (
+                <div key={field.label} className="rounded-md border border-current/20 bg-white/70 px-3 py-2">
+                  <div className="font-semibold">{field.label} · {field.status === "verified" ? "多源一致" : field.status === "conflict" ? "冲突" : "待核"}</div>
+                  <div className="mt-1 text-xs leading-5">{field.message}</div>
+                </div>
+              ))}
+            </div>
+          </details>
         </div>
       ) : null}
       {suggestions?.openAccessCandidate ? (
@@ -2328,30 +3011,127 @@ function MetadataReviewPanel({
         <MetadataField label="关键词" field="keywords" value={draft.keywords} suggestions={suggestions} diagnostic={suggestions?.fieldDiagnostics?.keywords} onChange={onChange} onApply={onApplySuggestion} />
         <MetadataField label="摘要" field="abstract" value={draft.abstract} suggestions={suggestions} diagnostic={suggestions?.fieldDiagnostics?.abstract} onChange={onChange} onApply={onApplySuggestion} multiline className="lg:col-span-2" />
       </div>
-      <CitationReadinessPanel draft={draft} />
+      <CitationReadinessPanel paperId={paperId} draft={draft} hasUnsavedChanges={hasUnsavedChanges} suggestions={suggestions} onChange={onChange} />
     </Panel>
   );
 }
 
-function CitationReadinessPanel({ draft }: { draft: MetadataDraft }) {
+type ZoteroSyncResponse = {
+  mode?: "preview" | "write";
+  message?: string;
+  error?: string;
+  status?: {
+    local: { configured: boolean; ok: boolean; message: string };
+    web: { configured: boolean; ok: boolean; message: string };
+    nextAction: string;
+  };
+  result?: { ok?: boolean; configured?: boolean; message?: string };
+};
+
+type CitationDiscoveryCandidate = {
+  externalPaperId: string;
+  relation: "reference" | "citation";
+  title: string;
+  authors: string[];
+  year?: number;
+  venue?: string;
+  doi?: string;
+  abstract?: string;
+  url?: string;
+  openAccessUrl?: string;
+  citationCount: number;
+  confidence: number;
+  provider: "Semantic Scholar";
+  reason: string;
+  localPaperId?: string | null;
+};
+
+type CitationDiscoveryResponse = {
+  status?: "ready" | "not_found" | "unavailable";
+  message?: string;
+  boundary?: string;
+  origin?: {
+    matchedBy: "doi" | "title";
+    confidence: number;
+    citationCount: number;
+    referenceCount: number;
+  };
+  references?: CitationDiscoveryCandidate[];
+  citations?: CitationDiscoveryCandidate[];
+  notes?: string[];
+  error?: string;
+};
+
+function CitationReadinessPanel({
+  paperId,
+  draft,
+  hasUnsavedChanges,
+  suggestions,
+  onChange,
+}: {
+  paperId: string;
+  draft: MetadataDraft;
+  hasUnsavedChanges: boolean;
+  suggestions: MetadataSuggestionResponse | null;
+  onChange: (field: keyof MetadataDraft, value: string) => void;
+}) {
+  const [zoteroBusy, setZoteroBusy] = useState(false);
+  const [zoteroResponse, setZoteroResponse] = useState<ZoteroSyncResponse | null>(null);
   const authors = parseMetadataAuthors(draft.authors);
   const year = cleanDisplayValue(draft.year) || "n.d.";
   const title = cleanDisplayValue(draft.title) || "题名待补";
   const journal = cleanDisplayValue(draft.journal);
   const doi = cleanDisplayValue(draft.doi);
-  const missing = [
-    !title || title === "题名待补" ? "题名" : "",
-    !authors.length ? "作者" : "",
-    !journal ? "期刊" : "",
-    year === "n.d." ? "年份" : "",
-  ].filter(Boolean);
-  const apa = `${authors.length ? joinPreviewAuthors(authors, "apa") : "Unknown author"} (${year}). ${title}.${journal ? ` ${journal}.` : ""}${doi ? ` https://doi.org/${doi.replace(/^https?:\/\/doi.org\//, "")}` : ""}`;
-  const gb = `${authors.length ? authors.join(", ") : "作者待补"}. ${title}[J]. ${journal || "期刊待补"}, ${year}. ${doi ? `DOI:${doi}.` : ""}`;
-  const bibKey = `${authors[0]?.split(/\s+/).at(-1) ?? "paper"}${year}${title.slice(0, 2)}`.replace(/[^\w\u4e00-\u9fff]/g, "") || "paper";
-  const bib = `@article{${bibKey}, title={${title}}, author={${authors.join(" and ") || "作者待补"}}, year={${year}}${journal ? `, journal={${journal}}` : ""}${doi ? `, doi={${doi}}` : ""} }`;
+  const citationPaper = {
+    id: paperId,
+    title,
+    year: /^\d{4}$/.test(year) ? Number(year) : null,
+    journal: journal || null,
+    doi: doi || null,
+    volume: cleanDisplayValue(draft.volume) || null,
+    issue: cleanDisplayValue(draft.issue) || null,
+    pages: cleanDisplayValue(draft.pages) || null,
+    authors: authors.map((name) => ({ author: { name } })),
+  };
+  const citationReport = citationCompleteness(citationPaper);
+  const missing = citationReport.missing;
+  const apa = formatCitation(citationPaper, "apa");
+  const gb = formatCitation(citationPaper, "gbt7714");
+  const bib = paperToBibTex(citationPaper);
   const nextAction = missing.length
     ? `先补 ${missing.join("、")}。这些字段缺失时，Word 插件、CSL 样式、GB/T 和 APA 导出都会不完整。`
-    : "基础引用字段已可用。下一步可在设置中维护 CSL/期刊模板，或导出 BibTeX/RIS 给 Zotero、EndNote、Word 插件使用。";
+    : citationReport.warnings.length
+      ? `核心引用字段已可用；建议继续补 ${citationReport.warnings.map((item) => item.replace(/：.*/, "")).join("、")}，让期刊投稿格式更完整。`
+      : "引用字段完整，可复制单条格式、导出 BibTeX/RIS 或检查后写入 Zotero。";
+  const zoteroCanWrite = Boolean(zoteroResponse?.status?.web.ok && !missing.length && !hasUnsavedChanges);
+  const zoteroMessage = zoteroResponse?.result?.message || zoteroResponse?.message || zoteroResponse?.error;
+  const zoteroTone = zoteroResponse?.result?.ok || (zoteroResponse?.mode === "preview" && zoteroResponse?.status?.web.ok) ? "green" : "amber";
+
+  async function runZotero(write: boolean) {
+    if (write && hasUnsavedChanges) {
+      setZoteroResponse({ error: "当前题录还有未保存修改。请先点击上方“保存并检查”，再写入 Zotero。" });
+      return;
+    }
+    if (write && missing.length) {
+      setZoteroResponse({ error: `还缺少 ${missing.join("、")}，暂不写入 Zotero，避免制造不完整题录。` });
+      return;
+    }
+    setZoteroBusy(true);
+    try {
+      const response = await fetch("/api/zotero/sync-paper", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ paperId, write }),
+      });
+      const result = (await response.json().catch(() => ({}))) as ZoteroSyncResponse;
+      if (!response.ok) throw new Error(result.error || "Zotero 请求失败。");
+      setZoteroResponse(result);
+    } catch (error) {
+      setZoteroResponse({ error: error instanceof Error ? error.message : "Zotero 请求失败。" });
+    } finally {
+      setZoteroBusy(false);
+    }
+  }
 
   return (
     <div className="border-t border-[#e4e7e2] bg-[#fafbf8] px-4 py-4">
@@ -2359,7 +3139,7 @@ function CitationReadinessPanel({ draft }: { draft: MetadataDraft }) {
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-semibold text-[#18212f]">引用就绪度</h3>
-            <Badge tone={missing.length ? "amber" : "green"}>{missing.length ? `待补 ${missing.length} 项` : "可导出"}</Badge>
+            <Badge tone={missing.length ? "amber" : "green"}>{citationReport.score} 分 · {citationReport.label}</Badge>
           </div>
           <p className="mt-1 text-xs leading-5 text-[#667085]">{nextAction}</p>
         </div>
@@ -2367,7 +3147,12 @@ function CitationReadinessPanel({ draft }: { draft: MetadataDraft }) {
           <Badge tone="green">GB/T 7714</Badge>
           <Badge tone="green">APA</Badge>
           <Badge tone="green">BibTeX/RIS</Badge>
-          <Badge tone="amber">CSL/Word 插件预留</Badge>
+          <Badge tone="green">Zotero 题录</Badge>
+          <Badge tone="green">Word 原生引用</Badge>
+          <a href={`/api/export/word?ids=${encodeURIComponent(paperId)}`} className="inline-flex min-h-8 items-center gap-1 rounded-md border border-[#d9ded7] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#0f766e] hover:bg-[#eef8f5]">
+            <Download className="h-3.5 w-3.5" aria-hidden />
+            导出 Word
+          </a>
         </div>
       </div>
       <div className="mt-3 grid gap-3 lg:grid-cols-3">
@@ -2375,17 +3160,318 @@ function CitationReadinessPanel({ draft }: { draft: MetadataDraft }) {
         <CitationPreview label="GB/T 7714 预览" value={gb} />
         <CitationPreview label="BibTeX 预览" value={bib} />
       </div>
+      <details className="mt-3 rounded-md border border-[#d9ded7] bg-white px-3 py-2">
+        <summary className="cursor-pointer text-sm font-semibold text-[#344054]">
+          引用细节：卷、期、页码
+          <span className="ml-2 text-xs font-normal text-[#667085]">可先阅读，投稿或导出前再补齐</span>
+        </summary>
+        <div className="mt-3 grid gap-3 sm:grid-cols-3">
+          <CitationDetailField field="volume" label="卷号" placeholder="例如 19" value={draft.volume} suggestion={suggestions?.suggestions?.volume} source={suggestions?.sources?.volume} onChange={onChange} />
+          <CitationDetailField field="issue" label="期号" placeholder="例如 2" value={draft.issue} suggestion={suggestions?.suggestions?.issue} source={suggestions?.sources?.issue} onChange={onChange} />
+          <CitationDetailField field="pages" label="页码" placeholder="例如 41-60" value={draft.pages} suggestion={suggestions?.suggestions?.pages} source={suggestions?.sources?.pages} onChange={onChange} />
+        </div>
+        <p className="mt-2 text-xs leading-5 text-[#667085]">修改后请回到上方点击“保存并检查”。APA、GB/T、BibTeX 与 Zotero 预览会同步更新。</p>
+      </details>
+      <div className="mt-3 rounded-md border border-[#d9ded7] bg-white p-3">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h4 className="text-sm font-semibold text-[#18212f]">发送到 Zotero</h4>
+              {hasUnsavedChanges ? <Badge tone="amber">先保存当前修改</Badge> : null}
+              {zoteroResponse?.status ? (
+                <>
+                  <Badge tone={zoteroResponse.status.local.ok ? "green" : "neutral"}>本机 {zoteroResponse.status.local.ok ? "已连接" : "未连接"}</Badge>
+                  <Badge tone={zoteroResponse.status.web.ok ? "green" : "amber"}>云端 {zoteroResponse.status.web.ok ? "可写入" : "未配置"}</Badge>
+                </>
+              ) : null}
+            </div>
+            <p className="mt-1 text-xs leading-5 text-[#667085]">
+              先检查连接，再由你确认写入。系统读取数据库中已经保存的题录，不会把尚未保存的草稿或 PDF 全文上传到 Zotero。
+            </p>
+          </div>
+          <div className="flex shrink-0 flex-wrap gap-2">
+            <Button type="button" variant="secondary" onClick={() => void runZotero(false)} disabled={zoteroBusy}>
+              <RefreshCw className={`h-4 w-4 ${zoteroBusy ? "animate-spin" : ""}`} aria-hidden />
+              {zoteroBusy ? "检测中" : "检查 Zotero"}
+            </Button>
+            {zoteroCanWrite ? (
+              <Button type="button" onClick={() => void runZotero(true)} disabled={zoteroBusy}>
+                <Save className="h-4 w-4" aria-hidden />
+                写入 Zotero
+              </Button>
+            ) : null}
+            {zoteroResponse?.status && !zoteroResponse.status.web.ok ? (
+              <Link href="/settings#zotero-settings" className="inline-flex min-h-9 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-3 py-2 text-sm font-semibold text-[#344054] hover:bg-[#eef6f3]">
+                去配置
+              </Link>
+            ) : null}
+          </div>
+        </div>
+        {zoteroMessage ? (
+          <div className={`mt-3 rounded-md border px-3 py-2 text-xs leading-5 ${zoteroTone === "green" ? "border-[#bfe8d8] bg-[#f0fbf6] text-[#0f766e]" : "border-[#fed7aa] bg-[#fff8e6] text-[#92400e]"}`}>
+            {zoteroMessage}
+            {zoteroResponse?.status?.nextAction ? <div className="mt-1 text-[#667085]">下一步：{zoteroResponse.status.nextAction}</div> : null}
+          </div>
+        ) : null}
+      </div>
+      <CitationDiscoveryPanel paperId={paperId} />
     </div>
   );
 }
 
+function CitationDiscoveryPanel({ paperId }: { paperId: string }) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<CitationDiscoveryResponse | null>(null);
+  const [activeRelation, setActiveRelation] = useState<"reference" | "citation">("reference");
+  const [importingId, setImportingId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const candidates = activeRelation === "reference" ? result?.references ?? [] : result?.citations ?? [];
+
+  async function discover() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const response = await fetch(`/api/papers/${paperId}/citation-discovery`, { cache: "no-store" });
+      const payload = (await response.json().catch(() => ({}))) as CitationDiscoveryResponse;
+      if (!response.ok) throw new Error(payload.error || "外部引文发现失败。");
+      setResult(payload);
+      if (!(payload.references?.length) && payload.citations?.length) setActiveRelation("citation");
+    } catch (error) {
+      setResult({ status: "unavailable", message: error instanceof Error ? error.message : "外部引文发现失败。" });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function importCandidate(candidate: CitationDiscoveryCandidate) {
+    setImportingId(candidate.externalPaperId);
+    setNotice(null);
+    try {
+      const response = await fetch(`/api/papers/${paperId}/citation-discovery`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ candidate }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as { paperId?: string; message?: string; error?: string };
+      if (!response.ok) throw new Error(payload.error || "导入候选文献失败。");
+      if (payload.paperId) {
+        setResult((current) =>
+          current
+            ? {
+                ...current,
+                references: current.references?.map((item) =>
+                  item.externalPaperId === candidate.externalPaperId ? { ...item, localPaperId: payload.paperId } : item,
+                ),
+                citations: current.citations?.map((item) =>
+                  item.externalPaperId === candidate.externalPaperId ? { ...item, localPaperId: payload.paperId } : item,
+                ),
+              }
+            : current,
+        );
+      }
+      setNotice(payload.message || "已加入本地文献库。");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "导入候选文献失败。");
+    } finally {
+      setImportingId(null);
+    }
+  }
+
+  return (
+    <details id="citation-discovery" className="mt-3 scroll-mt-24 rounded-md border border-[#d9ded7] bg-white px-3 py-2">
+      <summary className="cursor-pointer list-none text-sm font-semibold text-[#344054]">
+        <span className="inline-flex items-center gap-2">
+          <Network className="h-4 w-4 text-[#0f766e]" aria-hidden />
+          沿引用网络找文献
+        </span>
+        <span className="ml-2 text-xs font-normal text-[#667085]">追溯理论来源，跟踪后续研究</span>
+      </summary>
+      <div className="mt-3 border-t border-[#e4e7e2] pt-3">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div>
+            <p className="text-sm font-semibold text-[#18212f]">先发现，再决定是否收入文献库</p>
+            <p className="mt-1 max-w-3xl text-xs leading-5 text-[#667085]">
+              “参考来源”帮助追根溯源，“后续引用”帮助跟踪扩展与争议。外部题录不会自动进入知识网络。
+            </p>
+          </div>
+          <Button type="button" variant="secondary" onClick={() => void discover()} disabled={busy}>
+            <RefreshCw className={`h-4 w-4 ${busy ? "animate-spin" : ""}`} aria-hidden />
+            {busy ? "正在查找" : result ? "重新查找" : "查找引文"}
+          </Button>
+        </div>
+
+        {result ? (
+          <div className="mt-3">
+            <div className={`rounded-md border px-3 py-2 text-xs leading-5 ${result.status === "ready" ? "border-[#bfe8d8] bg-[#f0fbf6] text-[#0f766e]" : "border-[#fed7aa] bg-[#fff8e6] text-[#92400e]"}`}>
+              {result.message}
+              {result.origin ? (
+                <span className="ml-2 text-[#667085]">
+                  以{result.origin.matchedBy === "doi" ? " DOI" : "题名"}匹配，可信度 {Math.round(result.origin.confidence * 100)}%。
+                </span>
+              ) : null}
+            </div>
+
+            {result.status === "ready" ? (
+              <>
+                {result.notes?.length ? (
+                  <div className="mt-2 space-y-1 text-xs leading-5 text-[#92400e]">
+                    {result.notes.map((note) => <p key={note}>{note}</p>)}
+                  </div>
+                ) : null}
+                <div className="mt-3 inline-flex rounded-md border border-[#d9ded7] bg-[#f7f8f5] p-1">
+                  <button
+                    type="button"
+                    className={`min-h-9 rounded px-3 text-sm font-semibold ${activeRelation === "reference" ? "bg-white text-[#0f766e] shadow-sm" : "text-[#667085]"}`}
+                    onClick={() => setActiveRelation("reference")}
+                  >
+                    参考来源 {result.references?.length ?? 0}
+                  </button>
+                  <button
+                    type="button"
+                    className={`min-h-9 rounded px-3 text-sm font-semibold ${activeRelation === "citation" ? "bg-white text-[#0f766e] shadow-sm" : "text-[#667085]"}`}
+                    onClick={() => setActiveRelation("citation")}
+                  >
+                    后续引用 {result.citations?.length ?? 0}
+                  </button>
+                </div>
+
+                <div className="mt-2 divide-y divide-[#e4e7e2] border-y border-[#e4e7e2]">
+                  {candidates.length ? (
+                    candidates.map((candidate) => (
+                      <div key={`${candidate.relation}-${candidate.externalPaperId}`} className="py-3">
+                        <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Badge tone={candidate.relation === "reference" ? "neutral" : "green"}>
+                                {candidate.relation === "reference" ? "理论/方法来源" : "后续检验"}
+                              </Badge>
+                              {candidate.openAccessUrl ? <Badge tone="green">有开放链接</Badge> : null}
+                              {candidate.localPaperId ? <Badge tone="green">已在本地</Badge> : null}
+                            </div>
+                            <p className="mt-2 text-sm font-semibold leading-6 text-[#18212f]">{candidate.title}</p>
+                            <p className="mt-1 text-xs leading-5 text-[#667085]">
+                              {[candidate.authors.slice(0, 3).join("、"), candidate.year, candidate.venue].filter(Boolean).join(" · ") || "题录信息待补"}
+                              {candidate.citationCount ? ` · 被引 ${candidate.citationCount}` : ""}
+                            </p>
+                            <p className="mt-1 text-xs leading-5 text-[#475467]">{candidate.reason}</p>
+                          </div>
+                          <div className="flex shrink-0 flex-wrap gap-2">
+                            {candidate.localPaperId ? (
+                              <Link href={`/papers/${candidate.localPaperId}`} className="inline-flex min-h-9 items-center gap-1.5 rounded-md border border-[#d9ded7] bg-white px-3 py-2 text-sm font-semibold text-[#344054] hover:bg-[#eef6f3]">
+                                <BookOpen className="h-4 w-4" aria-hidden />
+                                打开本地文献
+                              </Link>
+                            ) : (
+                              <Button type="button" variant="secondary" onClick={() => void importCandidate(candidate)} disabled={importingId === candidate.externalPaperId}>
+                                <Download className="h-4 w-4" aria-hidden />
+                                {importingId === candidate.externalPaperId ? "加入中" : "加入文献库"}
+                              </Button>
+                            )}
+                            {candidate.openAccessUrl || candidate.url ? (
+                              <a href={candidate.openAccessUrl || candidate.url} target="_blank" rel="noreferrer" className="inline-flex min-h-9 items-center gap-1.5 rounded-md px-3 py-2 text-sm font-semibold text-[#0f766e] hover:bg-[#eef8f5]">
+                                <ExternalLink className="h-4 w-4" aria-hidden />
+                                查看来源
+                              </a>
+                            ) : null}
+                          </div>
+                        </div>
+                      </div>
+                    ))
+                  ) : (
+                    <p className="py-4 text-sm text-[#667085]">
+                      当前方向暂无开放引文记录。这不表示没有相关研究，可补 DOI 后再试。
+                    </p>
+                  )}
+                </div>
+              </>
+            ) : null}
+            {notice ? <p className="mt-2 text-xs leading-5 text-[#0f766e]">{notice}</p> : null}
+            {result.boundary ? <p className="mt-2 text-xs leading-5 text-[#667085]">边界：{result.boundary}</p> : null}
+          </div>
+        ) : null}
+      </div>
+    </details>
+  );
+}
+
 function CitationPreview({ label, value }: { label: string; value: string }) {
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+
+  async function copyCitation() {
+    const copied = await copyTextToClipboard(value);
+    setCopyState(copied ? "copied" : "failed");
+    window.setTimeout(() => setCopyState("idle"), 1800);
+  }
+
   return (
     <div className="rounded-md border border-[#e4e7e2] bg-white px-3 py-2 text-xs leading-5">
-      <div className="mb-1 font-semibold text-[#475467]">{label}</div>
+      <div className="mb-1 flex items-center justify-between gap-2 font-semibold text-[#475467]">
+        <span>{label}</span>
+        <button type="button" onClick={() => void copyCitation()} className="inline-flex min-h-8 items-center gap-1 rounded-md px-2 text-xs font-semibold text-[#0f766e] hover:bg-[#eef8f5]" aria-label={`复制${label}`}>
+          <Copy className="h-3.5 w-3.5" aria-hidden />
+          {copyState === "copied" ? "已复制" : copyState === "failed" ? "复制失败" : "复制"}
+        </button>
+      </div>
       <div className="line-clamp-4 break-words text-[#344054]">{value}</div>
     </div>
   );
+}
+
+function CitationDetailField({
+  field,
+  label,
+  placeholder,
+  value,
+  suggestion,
+  source,
+  onChange,
+}: {
+  field: "volume" | "issue" | "pages";
+  label: string;
+  placeholder: string;
+  value: string;
+  suggestion?: string | number;
+  source?: MetadataSuggestionSource;
+  onChange: (field: keyof MetadataDraft, value: string) => void;
+}) {
+  const suggestedValue = cleanDisplayValue(suggestion);
+  const canApply = Boolean(suggestedValue && suggestedValue !== cleanDisplayValue(value));
+  return (
+    <Field label={label}>
+      <Input aria-label={label} value={value} onChange={(event) => onChange(field, event.target.value)} placeholder={placeholder} />
+      {canApply ? (
+        <div className="mt-2 rounded-md border border-[#d7eee7] bg-[#f4fbf8] px-2.5 py-2 text-xs leading-5 text-[#315c59]">
+          <div>联网建议：{suggestedValue}</div>
+          <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+            <span>{source?.source || "开放元数据"}{source?.confidence ? ` · ${Math.round(source.confidence * 100)}%` : ""}</span>
+            <button type="button" onClick={() => onChange(field, suggestedValue)} className="font-semibold text-[#0f766e] hover:underline" aria-label={`采用${label}建议`}>采用</button>
+          </div>
+        </div>
+      ) : null}
+    </Field>
+  );
+}
+
+async function copyTextToClipboard(value: string) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    // Fall through to the compatibility path used by embedded browsers.
+  }
+
+  const textarea = document.createElement("textarea");
+  textarea.value = value;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  const copied = document.execCommand("copy");
+  document.body.removeChild(textarea);
+  return copied;
 }
 
 function parseMetadataAuthors(value?: string | null) {
@@ -2394,11 +3480,6 @@ function parseMetadataAuthors(value?: string | null) {
     .map((item) => item.trim())
     .filter(Boolean)
     .slice(0, 12);
-}
-
-function joinPreviewAuthors(authors: string[], style: "apa" | "plain") {
-  if (style === "apa" && authors.length > 1) return `${authors.slice(0, -1).join(", ")} & ${authors.at(-1)}`;
-  return authors.join(", ");
 }
 
 function MetadataActionMessage({ message }: { message: string }) {
@@ -2612,6 +3693,108 @@ function KeyInfoActionMessage({ message }: { message: string }) {
   return <div className="border-b border-[#d7eee7] bg-[#f0fbf6] px-4 py-3 text-sm leading-6 text-[#0f766e]">{message}</div>;
 }
 
+function KeyInfoFocusReviewHeader({
+  currentIndex,
+  total,
+  currentLabel,
+  blockedCount,
+  unreviewedCount,
+  canAdvance,
+  onPrevious,
+  onNext,
+  onSave,
+  busy,
+}: {
+  currentIndex: number;
+  total: number;
+  currentLabel?: string;
+  blockedCount: number;
+  unreviewedCount: number;
+  canAdvance: boolean;
+  onPrevious: () => void;
+  onNext: () => void;
+  onSave: () => void;
+  busy: boolean;
+}) {
+  const position = total ? Math.min(currentIndex + 1, total) : 0;
+  const progress = total ? Math.round((Math.min(currentIndex, total) / total) * 100) : 100;
+  return (
+    <div className="border-b border-[#e4e7e2] bg-[#f8faf7] px-4 py-4">
+      <div className="mx-auto max-w-4xl">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone="green">一次只审一条</Badge>
+              {total ? <Badge tone="neutral">第 {position} / {total} 条</Badge> : <Badge tone="green">没有待确认建议</Badge>}
+              {blockedCount ? <Badge tone="amber">{blockedCount} 项因证据不足暂不入库</Badge> : null}
+            </div>
+            <h3 className="mt-2 text-base font-semibold text-[#18212f]">{currentLabel ? `现在确认：${currentLabel}` : "本轮可核对建议已处理"}</h3>
+            <p className="mt-1 text-sm leading-6 text-[#667085]">
+              {currentLabel
+                ? "先看 AI 学术判断，再展开原文依据。选择采用、修改、需补证据或忽略后，系统自动进入下一条。"
+                : "未确认的 AI 建议不会被偷偷写入；证据不足的字段也不会进入矩阵和知识网络。"}
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" variant="secondary" onClick={onPrevious} disabled={busy || currentIndex <= 0}>上一条</Button>
+            {currentIndex < total ? (
+              <Button type="button" variant="secondary" onClick={onNext} disabled={busy || !canAdvance}>
+                修改完成，下一条
+              </Button>
+            ) : null}
+            <Button type="button" onClick={onSave} disabled={busy || unreviewedCount > 0}>
+              <Check className="h-4 w-4" aria-hidden />
+              保存已确认项
+            </Button>
+          </div>
+        </div>
+        <div className="mt-3 h-2 overflow-hidden rounded-full bg-[#e6ebe7]" role="progressbar" aria-label="AI 判断确认进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}>
+          <div className="h-full rounded-full bg-[#0f766e] transition-[width]" style={{ width: `${Math.max(total ? 6 : 100, progress)}%` }} />
+        </div>
+        <div className="mt-2 flex items-center justify-between text-xs text-[#667085]">
+          <span>{unreviewedCount ? `还需确认 ${unreviewedCount} 条` : "所有可核对建议都已作出处理"}</span>
+          <span>{progress}%</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function KeyInfoFocusComplete({
+  confirmedCount,
+  blockedCount,
+  unreviewedCount,
+  onSave,
+  onShowAll,
+  busy,
+}: {
+  confirmedCount: number;
+  blockedCount: number;
+  unreviewedCount: number;
+  onSave: () => void;
+  onShowAll: () => void;
+  busy: boolean;
+}) {
+  return (
+    <div className="mx-auto max-w-4xl p-4">
+      <div className="rounded-md border border-[#bfe8d8] bg-[#f0fbf6] p-5">
+        <Badge tone="green">本轮确认完成</Badge>
+        <h3 className="mt-2 text-lg font-semibold text-[#18212f]">可以把已确认判断写入正式文献记录</h3>
+        <p className="mt-2 text-sm leading-6 text-[#475467]">
+          已处理 {confirmedCount} 条可核对判断；{blockedCount ? `${blockedCount} 个证据不足字段会继续留在待补区，不进入矩阵。` : "没有证据不足字段。"}
+        </p>
+        <div className="mt-4 flex flex-wrap gap-2">
+          <Button type="button" onClick={onSave} disabled={busy || unreviewedCount > 0}>
+            <Check className="h-4 w-4" aria-hidden />
+            保存并运行质量检查
+          </Button>
+          <Button type="button" variant="secondary" onClick={onShowAll}>查看全部字段与原因</Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function KeyInfoReviewOverview({
   paper,
   pending,
@@ -2710,6 +3893,7 @@ function KeyInfoStat({ label, value, tone }: { label: string; value: number; ton
 
 function InfoCard({
   paperId,
+  readerReturnTo,
   fieldKey,
   label,
   value,
@@ -2726,6 +3910,7 @@ function InfoCard({
   onNotApplicable,
 }: {
   paperId: string;
+  readerReturnTo?: string;
   fieldKey: string;
   label: string;
   value?: string | null;
@@ -2743,7 +3928,12 @@ function InfoCard({
 }) {
   const field = fieldKey as (typeof keyInfoFields)[number][0];
   const officialValue = trustedKeyInfoValue(field, value);
-  const suggestionValue = trustedKeyInfoValue(field, suggestion);
+  const rawSuggestionValue = trustedKeyInfoValue(field, suggestion);
+  const sourceIsNonAdoptable =
+    source?.suggestionType === "provisional_ai_judgment" ||
+    source?.suggestionType === "no_safe_suggestion" ||
+    source?.reviewStatus === "blocked";
+  const suggestionValue = sourceIsNonAdoptable ? "" : rawSuggestionValue;
   const draftClean = cleanDisplayValue(draftValue);
   const adopted = status === "accepted" && Boolean(suggestionValue) && draftClean === suggestionValue;
   const isPending = !officialValue;
@@ -2756,15 +3946,24 @@ function InfoCard({
   const evidenceQuality = evidenceConfidenceLabel(evidenceConfidence, source?.sourceText);
   const statusMeta = keyInfoStatusMeta(status);
   const missingGuide = !suggestionValue ? keyInfoMissingGuide(fieldKey, label, source) : null;
-  const provisionalSuggestion = cleanDisplayValue(source?.provisionalSuggestion);
+  const provisionalSuggestion = cleanDisplayValue(source?.provisionalSuggestion || (sourceIsNonAdoptable ? rawSuggestionValue : ""));
   const provisionalReason = cleanDisplayValue(source?.provisionalReason);
   const provisionalAction = cleanDisplayValue(source?.provisionalAction);
   const optional = isOptionalKeyInfoField(fieldKey);
   const officialChineseAssist = buildChineseAssist(officialValue);
   const suggestionChineseAssist = buildChineseAssist(suggestionValue);
   const writingUse = keyInfoWritingUse(fieldKey);
-  const missingEvidenceHref = readerEvidenceHref(paperId, sourceTextForQuality || `${label} ${keyInfoReviewQuestion(fieldKey)}`);
+  const missingEvidenceHref = readerEvidenceHref(paperId, sourceTextForQuality || `${label} ${keyInfoReviewQuestion(fieldKey)}`, source?.pageNumber, readerReturnTo);
   const [showJudgmentDetails, setShowJudgmentDetails] = useState(false);
+  const [editingOfficial, setEditingOfficial] = useState(false);
+  const confirmedWithoutNewSuggestion = Boolean(
+    officialValue &&
+      !suggestionValue &&
+      status !== "draft" &&
+      status !== "needs_evidence" &&
+      status !== "ignored" &&
+      status !== "not_applicable",
+  );
   const cardTone =
     status === "ignored"
       ? "border-[#d9ded7] bg-[#f8faf7]"
@@ -2827,7 +4026,7 @@ function InfoCard({
               <Button type="button" variant="secondary" onClick={() => setShowJudgmentDetails((value) => !value)}>
                 {showJudgmentDetails ? "收起详细解释" : "查看详细解释"}
               </Button>
-              <Link href={readerEvidenceHref(paperId, sourceTextForQuality || suggestionValue)} className="inline-flex min-h-9 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-3 py-1.5 text-sm font-semibold text-[#344054] hover:bg-[#f3f5f2]">
+              <Link href={readerEvidenceHref(paperId, sourceTextForQuality || suggestionValue, source?.pageNumber, readerReturnTo)} className="inline-flex min-h-9 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-3 py-1.5 text-sm font-semibold text-[#344054] hover:bg-[#f3f5f2]">
                 打开原文核对
               </Link>
             </div>
@@ -2841,6 +4040,7 @@ function InfoCard({
               chineseAssist={suggestionChineseAssist}
               source={source}
               adopted={adopted}
+              readerReturnTo={readerReturnTo}
             />
           ) : null}
           {adopted ? (
@@ -2849,7 +4049,7 @@ function InfoCard({
             </div>
           ) : null}
         </div>
-      ) : missingGuide ? (
+      ) : !officialValue && missingGuide ? (
         <div className="mt-2 space-y-2">
           <div className="rounded-md border border-[#f0d698] bg-white px-3 py-2 text-xs leading-5 text-[#92400e]">
             <div className="font-semibold">AI 没有生成可直接采用建议的原因</div>
@@ -2884,7 +4084,7 @@ function InfoCard({
                 >
                   填入草稿后修改
                 </button>
-                <Link href={readerEvidenceHref(paperId, sourceTextForQuality || provisionalSuggestion)} className="inline-flex min-h-8 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-3 py-1 text-xs font-semibold text-[#344054] hover:bg-[#f3f5f2]">
+                <Link href={readerEvidenceHref(paperId, sourceTextForQuality || provisionalSuggestion, source?.pageNumber, readerReturnTo)} className="inline-flex min-h-8 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-3 py-1 text-xs font-semibold text-[#344054] hover:bg-[#f3f5f2]">
                   打开原文核对
                 </Link>
               </div>
@@ -2899,7 +4099,7 @@ function InfoCard({
               <p className="text-[#667085]">{evidenceCandidate.label}{evidenceCandidate.pageNumber ? ` · 第 ${evidenceCandidate.pageNumber} 页` : ""}：{evidenceCandidate.reason}</p>
               <blockquote className="mt-2 line-clamp-4 border-l-4 border-[#0f766e] bg-white py-2 pl-3 text-sm leading-6 text-[#344054]">{evidenceCandidate.text}</blockquote>
               <div className="mt-2 flex flex-wrap gap-2">
-                <Link href={readerEvidenceHref(paperId, evidenceCandidate.hrefText)} className="inline-flex min-h-8 items-center justify-center rounded-md border border-[#0f766e] bg-white px-3 py-1 text-xs font-semibold text-[#0f766e] hover:bg-[#eef8f5]">
+                <Link href={readerEvidenceHref(paperId, evidenceCandidate.hrefText, evidenceCandidate.pageNumber, readerReturnTo)} className="inline-flex min-h-8 items-center justify-center rounded-md border border-[#0f766e] bg-white px-3 py-1 text-xs font-semibold text-[#0f766e] hover:bg-[#eef8f5]">
                   打开原文核对
                 </Link>
                 <button type="button" onClick={onNeedsEvidence} className="inline-flex min-h-8 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-3 py-1 text-xs font-semibold text-[#344054] hover:bg-[#f3f5f2]">
@@ -2912,28 +4112,52 @@ function InfoCard({
         </div>
       ) : null}
 
-      <div className="mt-3 space-y-2">
-        <Textarea value={draftValue} onChange={(event) => onChange(event.target.value)} rows={4} placeholder={`确认或补充${label}`} />
-        <div className={`grid gap-2 ${optional ? "sm:grid-cols-5" : "sm:grid-cols-4"}`}>
-          <Button type="button" variant={canAcceptSuggestion ? "primary" : "secondary"} onClick={onAccept} disabled={!canAcceptSuggestion}>
-            {canAcceptSuggestion ? (adopted ? "重新采用" : "采用到草稿") : suggestionTooCloseToEvidence ? "先修改判断" : "无可采用建议"}
-          </Button>
-          <Button type="button" variant="secondary" onClick={onEdit}>
-            修改
-          </Button>
-          <Button type="button" variant="secondary" onClick={onNeedsEvidence}>
-            需补证据
-          </Button>
-          <Button type="button" variant="ghost" onClick={onIgnore}>
-            忽略
-          </Button>
-          {optional ? (
-            <Button type="button" variant="ghost" onClick={onNotApplicable}>
-              不适用
+      {confirmedWithoutNewSuggestion && !editingOfficial ? (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#d7eee7] bg-[#f4fbf8] px-3 py-2">
+          <p className="text-xs leading-5 text-[#315c59]">已保存为正式字段。只有发现更准确的表述或证据时才需要修改。</p>
+          <div className="flex flex-wrap gap-2">
+            <Link
+              href={readerEvidenceHref(paperId, sourceTextForQuality, source?.pageNumber, readerReturnTo)}
+              className="inline-flex min-h-8 items-center justify-center rounded-md border border-[#99d6cd] bg-white px-3 py-1 text-xs font-semibold text-[#0f766e] hover:bg-[#eef8f5]"
+            >
+              回到原文核对
+            </Link>
+            <Button type="button" variant="secondary" onClick={() => setEditingOfficial(true)}>
+              修改
             </Button>
-          ) : null}
+          </div>
         </div>
-      </div>
+      ) : (
+        <div className="mt-3 space-y-2">
+          <Textarea value={draftValue} onChange={(event) => onChange(event.target.value)} rows={4} placeholder={`确认或补充${label}`} />
+          <div className={`grid gap-2 ${optional ? "sm:grid-cols-5" : "sm:grid-cols-4"}`}>
+            <Button type="button" variant={canAcceptSuggestion ? "primary" : "secondary"} onClick={onAccept} disabled={!canAcceptSuggestion}>
+              {canAcceptSuggestion ? (adopted ? "重新采用" : "采用到草稿") : suggestionTooCloseToEvidence ? "先修改判断" : "无可采用建议"}
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={() => {
+                onEdit();
+                setEditingOfficial(false);
+              }}
+            >
+              保存修改
+            </Button>
+            <Button type="button" variant="secondary" onClick={onNeedsEvidence}>
+              需补证据
+            </Button>
+            <Button type="button" variant="ghost" onClick={onIgnore}>
+              {officialValue && suggestionValue && cleanDisplayValue(officialValue) !== cleanDisplayValue(suggestionValue) ? "保留正式值" : "忽略此项"}
+            </Button>
+            {optional ? (
+              <Button type="button" variant="ghost" onClick={onNotApplicable}>
+                不适用
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      )}
 
       {suggestionTooCloseToEvidence ? (
         <p className="mt-2 rounded-md border border-[#f0d698] bg-[#fff8e6] px-3 py-2 text-xs leading-5 text-[#92400e]">
@@ -2960,11 +4184,11 @@ function InfoCard({
         </p>
       ) : null}
 
-      {!suggestionValue && source?.sourceText ? (
+      {!confirmedWithoutNewSuggestion && !suggestionValue && source?.sourceText ? (
         <div className="mt-2 rounded-md border border-[#e4e7e2] bg-white px-3 py-2 text-xs leading-5 text-[#667085]">
           <div className="mb-1 flex flex-wrap items-center justify-between gap-2 font-medium text-[#344054]">
-            <span>来源：{source.sourceSection || "待复核"}</span>
-            <Link href={readerEvidenceHref(paperId, source.sourceText)} className="font-semibold text-[#0f766e] hover:underline">
+            <span>来源：{source.sourceSection || "待复核"}{source.pageNumber ? ` · 第 ${source.pageNumber} 页` : ""}</span>
+            <Link href={readerEvidenceHref(paperId, source.sourceText, source.pageNumber, readerReturnTo)} className="font-semibold text-[#0f766e] hover:underline">
               打开原文定位
             </Link>
           </div>
@@ -2984,6 +4208,7 @@ function EvidenceBasedJudgmentCard({
   chineseAssist,
   source,
   adopted,
+  readerReturnTo,
 }: {
   paperId: string;
   fieldKey: string;
@@ -2992,15 +4217,17 @@ function EvidenceBasedJudgmentCard({
   chineseAssist: string;
   source?: KeyInfoSource;
   adopted: boolean;
+  readerReturnTo?: string;
 }) {
   const writingUse = keyInfoWritingUse(fieldKey);
   const structuredWritingUse = source?.writingUse || writingUse;
   const sourceText = cleanKeyInfoEvidenceForDisplay(fieldKey, source?.sourceText);
   const sourceSection = source?.sourceSection || source?.label || "原文位置待核对";
   const confidence = source?.evidenceConfidence ?? source?.confidence;
-  const evidenceHref = readerEvidenceHref(paperId, sourceText || suggestion);
+  const evidenceHref = readerEvidenceHref(paperId, sourceText || suggestion, source?.pageNumber, readerReturnTo);
   const mentorGuide = keyInfoMentorGuide(fieldKey, suggestion, source);
   const evidenceTooClose = sourceText ? keyInfoTextTooClose(suggestion, sourceText) : false;
+  const specificityIssue = sourceText ? academicJudgmentSpecificityIssue(fieldKey, suggestion, sourceText) : "";
   const backendReview = keyInfoSourceReviewState(source, adopted);
   const qualityCheck = buildJudgmentQualityCheck({
     suggestion,
@@ -3008,6 +4235,7 @@ function EvidenceBasedJudgmentCard({
     sourceText,
     writingUse: structuredWritingUse,
     evidenceTooClose,
+    specificityIssue,
   });
   const mentorChecklist = buildMentorReviewChecklist({
     fieldKey,
@@ -3017,6 +4245,7 @@ function EvidenceBasedJudgmentCard({
     writingUse: structuredWritingUse,
     confidence,
     evidenceTooClose,
+    specificityIssue,
     adopted,
   });
   return (
@@ -3035,6 +4264,11 @@ function EvidenceBasedJudgmentCard({
         <div className="rounded-md border border-[#e4e7e2] bg-[#fafbf8] px-3 py-2 text-sm leading-6 text-[#344054]">
           <div className="mb-1 text-xs font-semibold text-[#667085]">1. AI 概括出的学术判断</div>
           <p>{suggestion}</p>
+          {specificityIssue ? (
+            <p className="mt-2 rounded-md border border-[#f3b7b2] bg-[#fff6f5] px-2.5 py-2 text-xs font-medium leading-5 text-[#b42318]">
+              这条判断尚不能采用：{specificityIssue}。
+            </p>
+          ) : null}
           <p className="mt-2 text-xs leading-5 text-[#667085]">
             这部分应该是“读完后的判断”，不是原文摘录。若你觉得它仍像原文句子，请点“修改”或“需补证据”。
           </p>
@@ -3131,6 +4365,9 @@ function EvidenceBasedJudgmentCard({
 
 function keyInfoSourceReviewState(source?: KeyInfoSource, adopted?: boolean) {
   if (adopted) return { tone: "green" as const, label: "已写入草稿" };
+  if (source?.reviewStatus === "not_applicable" || source?.suggestionType === "not_applicable") return { tone: "neutral" as const, label: "本文不适用" };
+  if (source?.suggestionType === "provisional_ai_judgment") return { tone: "amber" as const, label: "仅供参考，需补证据" };
+  if (source?.suggestionType === "no_safe_suggestion") return { tone: "red" as const, label: "暂无可靠建议" };
   if (source?.reviewStatus === "ready_for_review") return { tone: "green" as const, label: "可复核采用" };
   if (source?.reviewStatus === "needs_human_review") return { tone: "amber" as const, label: "先人工核对" };
   if (source?.reviewStatus === "blocked") return { tone: "red" as const, label: "已拦截" };
@@ -3164,18 +4401,27 @@ function buildJudgmentQualityCheck({
   sourceText,
   writingUse,
   evidenceTooClose,
+  specificityIssue,
 }: {
   suggestion: string;
   chineseAssist: string;
   sourceText: string;
   writingUse: string;
   evidenceTooClose: boolean;
+  specificityIssue: string;
 }) {
   const items = [
     {
       label: "AI 概括",
-      done: suggestion.trim().length >= 16 && !evidenceTooClose,
-      text: evidenceTooClose ? "判断过于接近原文，建议改写成自己的学术判断。" : "不是简单摘原文，而是读完后的概括。",
+      done: suggestion.trim().length >= 16 && !evidenceTooClose && !specificityIssue,
+      text: evidenceTooClose
+        ? "判断过于接近原文，建议改写成自己的学术判断。"
+        : specificityIssue || "不是简单摘原文，而是读完后的概括。",
+    },
+    {
+      label: "信息增量",
+      done: !specificityIssue,
+      text: specificityIssue || "判断说清了机制、方向、边界或相对既有研究的新信息。",
     },
     {
       label: "中文解释",
@@ -3207,6 +4453,7 @@ function buildMentorReviewChecklist({
   writingUse,
   confidence,
   evidenceTooClose,
+  specificityIssue,
   adopted,
 }: {
   fieldKey: string;
@@ -3216,12 +4463,13 @@ function buildMentorReviewChecklist({
   writingUse: string;
   confidence?: number;
   evidenceTooClose: boolean;
+  specificityIssue: string;
   adopted: boolean;
 }) {
   const hasSuggestion = cleanDisplayValue(suggestion).length >= 12;
   const hasEvidence = cleanDisplayValue(sourceText).length >= 12;
   const confidenceLabel = typeof confidence === "number" ? `${Math.round(confidence * 100)}%` : "待判断";
-  const usable = hasSuggestion && hasEvidence && !evidenceTooClose && (typeof confidence !== "number" || confidence >= 0.45);
+  const usable = hasSuggestion && hasEvidence && !evidenceTooClose && !specificityIssue && (typeof confidence !== "number" || confidence >= 0.45);
   const question = keyInfoReviewQuestion(fieldKey);
   return [
     {
@@ -3290,9 +4538,16 @@ function normalizeComparisonText(value: string) {
     .trim();
 }
 
-function readerEvidenceHref(paperId: string, text?: string | null) {
+function readerEvidenceHref(paperId: string, text?: string | null, pageNumber?: number | null, returnTo?: string) {
   const query = cleanDisplayValue(text).replace(/\s+/g, " ").slice(0, 260);
-  return query ? `/reader?paperId=${paperId}&q=${encodeURIComponent(query)}` : `/reader?paperId=${paperId}`;
+  const params = new URLSearchParams({ paperId });
+  if (query) params.set("q", query);
+  if (pageNumber) params.set("page", String(pageNumber));
+  if (returnTo) {
+    params.set("source", "review-core");
+    params.set("returnTo", returnTo);
+  }
+  return `/reader?${params.toString()}`;
 }
 
 function keyInfoWritingUse(fieldKey: string) {
@@ -3350,15 +4605,17 @@ function keyInfoMentorGuide(fieldKey: string, value: string, source?: KeyInfoSou
 }
 
 const metadataDraftFields: Array<keyof MetadataDraft> = ["title", "authors", "journal", "year", "abstract", "doi", "keywords"];
+const metadataCitationDetailFields: Array<keyof MetadataDraft> = ["volume", "issue", "pages"];
+const allMetadataDraftFields = [...metadataDraftFields, ...metadataCitationDetailFields];
 
 function countMetadataSuggestions(suggestions: MetadataSuggestionResponse | null) {
   if (!suggestions?.suggestions) return 0;
-  return metadataDraftFields.filter((field) => cleanDisplayValue(suggestions.suggestions[field])).length;
+  return allMetadataDraftFields.filter((field) => cleanDisplayValue(suggestions.suggestions[field])).length;
 }
 
 function countAdoptedMetadataSuggestions(draft: MetadataDraft, suggestions: MetadataSuggestionResponse | null) {
   if (!suggestions?.suggestions) return 0;
-  return metadataDraftFields.filter((field) => {
+  return allMetadataDraftFields.filter((field) => {
     const suggestion = cleanDisplayValue(suggestions.suggestions[field]);
     return suggestion && cleanDisplayValue(draft[field]) === suggestion;
   }).length;
@@ -3368,7 +4625,7 @@ function markMetadataSuggestionsAfterSave(suggestions: MetadataSuggestionRespons
   if (!suggestions) return null;
   const fieldDiagnostics = { ...(suggestions.fieldDiagnostics ?? {}) };
   const failedLabels = new Set(checks.filter((item) => item.tone !== "green").map((item) => item.field));
-  for (const field of metadataDraftFields) {
+  for (const field of allMetadataDraftFields) {
     const value = cleanDisplayValue(savedDraft[field]);
     if (!value) continue;
     if (failedLabels.has(metadataFieldLabel(field))) continue;
@@ -3403,7 +4660,14 @@ function isAdoptableKeyInfoSuggestion(field: (typeof keyInfoFields)[number][0], 
   const reviewStatus = source.reviewStatus || "";
   const suggestionType = source.suggestionType || "";
   const diagnosticText = `${source.diagnostic || ""}\n${source.reason || ""}`.replace(/\s+/g, " ");
-  if (reviewStatus === "blocked" || suggestionType === "no_safe_suggestion" || suggestionType.includes("blocked")) return false;
+  if (
+    reviewStatus === "blocked" ||
+    reviewStatus === "not_applicable" ||
+    suggestionType === "no_safe_suggestion" ||
+    suggestionType === "not_applicable" ||
+    suggestionType === "provisional_ai_judgment" ||
+    suggestionType.includes("blocked")
+  ) return false;
   if (/没有生成可采用建议|没有稳定原文来源句|当前没有稳定原文来源句|低置信来源|只定位到低置信|不视为已核验|不会把它视为已核验|来源句没有足够关键词对应|原文证据置信度只有约|正式建议被拦截/.test(diagnosticText)) {
     return false;
   }
@@ -3439,7 +4703,7 @@ function organizeKeyInfoSuggestions(
   let notApplicableCount = 0;
 
   for (const [field] of keyInfoFields) {
-    const rawSuggestion = cleanDisplayValue(fieldSuggestion(field, paper, keyInfoSuggestionValue(pendingInfo, field)));
+    const rawSuggestion = cleanDisplayValue(fieldSuggestion(field, paper, keyInfoSuggestionValue(pendingInfo, field), pendingInfo?.sources?.[field]));
     const suggestion = isAdoptableKeyInfoSuggestion(field, rawSuggestion, pendingInfo?.sources?.[field]) ? rawSuggestion : "";
     if (suggestion) {
       nextDraft[field] = suggestion;
@@ -3477,7 +4741,7 @@ function buildKeyInfoReviewStats(paper: Paper, pendingInfo: PendingKeyInfo | nul
   let pending = 0;
 
   for (const [field] of keyInfoFields) {
-    const rawSuggestion = cleanDisplayValue(fieldSuggestion(field, paper, keyInfoSuggestionValue(pendingInfo, field)));
+    const rawSuggestion = cleanDisplayValue(fieldSuggestion(field, paper, keyInfoSuggestionValue(pendingInfo, field), pendingInfo?.sources?.[field]));
     if (isAdoptableKeyInfoSuggestion(field, rawSuggestion, pendingInfo?.sources?.[field])) suggestions += 1;
     const status = statuses[field] ?? "draft";
     if ((status === "accepted" || status === "edited") && cleanDisplayValue(draft[field])) accepted += 1;
@@ -3500,6 +4764,9 @@ function metadataFieldLabel(field: keyof MetadataDraft) {
       abstract: "摘要",
       doi: "DOI",
       keywords: "关键词",
+      volume: "卷号",
+      issue: "期号",
+      pages: "页码",
     }[field] ?? field
   );
 }
@@ -3549,6 +4816,18 @@ function metadataMissingGuide(field: keyof MetadataDraft, hasValue: boolean, tex
     keywords: {
       reason: "没有找到关键词段，或关键词文本层不稳定。",
       next: "可先生成关键内容，再把主题、方法、理论整理为关键词草稿。",
+    },
+    volume: {
+      reason: "开放元数据或 PDF 首页没有给出可信卷号。",
+      next: "可从期刊官网或 PDF 页眉补充；阅读阶段允许先留空。",
+    },
+    issue: {
+      reason: "开放元数据或 PDF 首页没有给出可信期号。",
+      next: "可从期刊官网或 PDF 页眉补充；阅读阶段允许先留空。",
+    },
+    pages: {
+      reason: "开放元数据或 PDF 首页没有给出文章页码范围。",
+      next: "正式投稿前从期刊官网或 PDF 书目信息补充；阅读阶段允许先留空。",
     },
   };
   return guides[field] ?? { reason: qualityReason, next: qualityNext };
@@ -3682,6 +4961,10 @@ function shouldAutoMarkNotApplicable(fieldKey: string, paper: Paper) {
 }
 
 function isLikelyNonVariablePaper(paper: Paper) {
+  const title = cleanDisplayValue(paper.title);
+  const conceptualTitle = /(机遇.{0,12}挑战|推进思路|路径探索|路径研究|对策建议|发展策略|现状.{0,12}对策|战略目标|理论研究|理论分析|研究述评|文献综述|概念辨析|体系构建|演进轨迹|政策评论|思考与启示|关键问题)/i.test(title);
+  const empiricalTitle = /(基于.{0,30}(数据|样本|调查|面板|案例)|实证|效应|影响.{0,12}(吗|研究|检验)|来自.{0,30}证据|DID|双重差分|问卷调查|实验研究)/i.test(title);
+  if (conceptualTitle && !empiricalTitle) return true;
   const text = [
     paper.title,
     paper.abstract,
@@ -3707,6 +4990,9 @@ const emptyMetadataDraft: MetadataDraft = {
   abstract: "",
   doi: "",
   keywords: "",
+  volume: "",
+  issue: "",
+  pages: "",
 };
 
 function paperToMetadataDraft(paper: Paper): MetadataDraft {
@@ -3718,6 +5004,9 @@ function paperToMetadataDraft(paper: Paper): MetadataDraft {
     abstract: cleanDisplayValue(paper.abstract),
     doi: cleanDisplayValue(paper.doi),
     keywords: cleanDisplayValue(paper.keywords),
+    volume: cleanDisplayValue(paper.volume),
+    issue: cleanDisplayValue(paper.issue),
+    pages: cleanDisplayValue(paper.pages),
   };
 }
 
@@ -3989,6 +5278,7 @@ function shouldPreferPendingKeyInfo(
   if (!isAdoptableKeyInfoSuggestion(field, aiValue, source)) return false;
   const evidenceConfidence = source?.evidenceConfidence ?? source?.confidence ?? 0;
   const suggestionConfidence = source?.suggestionConfidence ?? 0;
+  if (!isKeyInfoSuggestionImprovement(field, officialValue, aiValue, { evidenceConfidence, suggestionConfidence })) return false;
   if (evidenceConfidence >= 0.72 || suggestionConfidence >= 0.72) return true;
 
   if (field === "researchMethods" && /面板数据|panel data/i.test(officialValue) && /风险游戏|问卷|调查|实地|field survey|risk game/i.test(aiValue)) return true;
@@ -4122,7 +5412,7 @@ function parsePendingKeyInfo(paper?: Paper | null): PendingKeyInfo | null {
         .filter(([key, value]) => !["sources", "sourcePolicy"].includes(key) && typeof value === "string")
         .map(([key, value]) => [key, value as string]),
     );
-    return { extractionId: extraction.id, keyInfo, sources: parsed.sources, sourcePolicy: parsed.sourcePolicy };
+    return { extractionId: extraction.id, extractionStatus: extraction.status, keyInfo, sources: parsed.sources, sourcePolicy: parsed.sourcePolicy };
   } catch {
     return null;
   }
@@ -4148,7 +5438,11 @@ function normalizePendingKeyInfo(extractionId: string, raw: unknown): PendingKey
       .filter(([key, value]) => !["sources", "sourcePolicy"].includes(key) && typeof value === "string")
       .map(([key, value]) => [key, value as string]),
   );
-  return { extractionId, keyInfo, sources: parsed.sources, sourcePolicy: parsed.sourcePolicy };
+  return { extractionId, extractionStatus: "pending", keyInfo, sources: parsed.sources, sourcePolicy: parsed.sourcePolicy };
+}
+
+function isOpenKeyInfoReview(extraction?: PendingKeyInfo | null) {
+  return Boolean(extraction && ["pending", "needs_review"].includes(extraction.extractionStatus));
 }
 
 function confidenceToneClass(confidence?: number, hasSuggestion = false) {
@@ -4274,11 +5568,12 @@ function polishChineseAssist(text: string) {
 
 function keyInfoEvidenceCandidate(fieldKey: string, paper: Paper, source?: KeyInfoSource): FieldEvidenceCandidate | null {
   const sourceText = cleanKeyInfoEvidenceForDisplay(fieldKey, source?.sourceText);
-  if (sourceText) {
+  if (sourceText && isEvidenceRoleCompatible(fieldKey, sourceText)) {
     return {
       label: source?.sourceSection || source?.label || "AI 定位的原文线索",
       text: trimReadableSuggestion(sourceText, 360),
       hrefText: sourceText,
+      pageNumber: source?.pageNumber,
       reason: source?.reason || "系统只把它作为可核对线索，还没有把它转成可直接采用的学术判断。",
     };
   }
@@ -4295,7 +5590,7 @@ function keyInfoEvidenceCandidate(fieldKey: string, paper: Paper, source?: KeyIn
   }
 
   const abstract = cleanDisplayValue(paper.abstract);
-  if (abstract && canUseAbstractAsEvidenceHint(fieldKey)) {
+  if (abstract && canUseAbstractAsEvidenceHint(fieldKey) && isEvidenceRoleCompatible(fieldKey, abstract)) {
     return {
       label: "摘要候选线索",
       text: trimReadableSuggestion(abstract, 360),
@@ -4310,13 +5605,14 @@ function keyInfoEvidenceCandidate(fieldKey: string, paper: Paper, source?: KeyIn
 function bestExcerptCandidateForField(fieldKey: string, excerpts: Excerpt[]) {
   return excerpts
     .map((excerpt) => ({ excerpt, score: scoreExcerptForField(fieldKey, excerpt) }))
-    .filter((item) => item.score > 0)
+    .filter((item) => item.score >= 3)
     .sort((left, right) => right.score - left.score || new Date(right.excerpt.createdAt).getTime() - new Date(left.excerpt.createdAt).getTime())[0]?.excerpt;
 }
 
 function scoreExcerptForField(fieldKey: string, excerpt: Excerpt) {
   const content = cleanKeyInfoEvidenceForDisplay(fieldKey, excerpt.content);
   if (!isUsableCandidateEvidenceText(fieldKey, content)) return 0;
+  if (!isEvidenceRoleCompatible(fieldKey, content)) return 0;
   const context = `${content} ${excerpt.comment || ""} ${excerpt.tagText || ""} ${excerpt.writingUse || ""} ${excerpt.sourceSection || ""}`.toLowerCase();
   let score = excerpt.isKeySentence ? 2 : 1;
   if (excerpt.pageNumber) score += 1;
@@ -4356,18 +5652,20 @@ function canUseAbstractAsEvidenceHint(fieldKey: string) {
   return ["researchTopic", "researchObject", "researchMethods", "mainArguments", "mainFindings", "academicContribution", "researchGaps", "futureDirections", "relevanceToUser"].includes(fieldKey);
 }
 
-function isUsableCandidateEvidenceText(fieldKey: string, text: string) {
+function isUsableCandidateEvidenceText(_fieldKey: string, text: string) {
   if (!text || text.length < 18) return false;
-  if (looksLikeBrokenKeyInfoValue(fieldKey as (typeof keyInfoFields)[number][0], text)) return false;
-  if (isDetailNoiseLine(text)) return false;
-  if (/^\d+(\s+\d+){4,}$/.test(text)) return false;
-  if ((text.match(/[0-9]/g)?.length ?? 0) > text.length * 0.35) return false;
+  if (looksLikeBrokenEvidenceForUi(text)) return false;
   return true;
 }
 
-function fieldSuggestion(key: (typeof keyInfoFields)[number][0], paper: Paper, aiValue?: string | null) {
+function fieldSuggestion(
+  key: (typeof keyInfoFields)[number][0],
+  paper: Paper,
+  aiValue?: string | null,
+  source?: KeyInfoSource,
+) {
   const aiSuggestion = trustedKeyInfoValue(key, aiValue);
-  if (aiSuggestion) return refineKeyInfoSuggestionForDisplay(key, aiSuggestion);
+  if (aiSuggestion) return refineKeyInfoSuggestionForDisplay(key, aiSuggestion, source);
 
   const abstract = cleanDisplayValue(paper.abstract);
   const title = cleanDisplayValue(paper.title);
@@ -4395,9 +5693,10 @@ function fieldSuggestion(key: (typeof keyInfoFields)[number][0], paper: Paper, a
   return "";
 }
 
-function refineKeyInfoSuggestionForDisplay(key: string, value: string) {
+function refineKeyInfoSuggestionForDisplay(key: string, value: string, source?: KeyInfoSource) {
   const text = cleanEvidenceLikeText(value);
   if (!text) return "";
+  if (isReviewedStructuredHypothesisSummary(key, text, source)) return text;
   if (!looksLikeRawEvidenceSuggestion(text)) return text;
 
   if (key === "mainFindings" || key === "mainArguments") {
@@ -4428,6 +5727,25 @@ function refineKeyInfoSuggestionForDisplay(key: string, value: string) {
 
   if (isInterpretiveKeyInfoFieldForUi(key)) return "";
   return trimReadableSuggestion(text, 160);
+}
+
+function isReviewedStructuredHypothesisSummary(key: string, text: string, source?: KeyInfoSource) {
+  if (key !== "researchHypotheses") return false;
+  if (source?.suggestionType !== "reviewable_evidence_judgment") return false;
+  if (source.reviewStatus === "blocked" || source.reviewStatus === "not_applicable") return false;
+  const evidenceConfidence = source.evidenceConfidence ?? source.confidence ?? 0;
+  const suggestionConfidence = source.suggestionConfidence ?? 0;
+  if (evidenceConfidence < 0.72 || suggestionConfidence < 0.56) return false;
+  if (/基于上述分析.{0,20}提出如下假设|假设\s*H\d/i.test(text)) return false;
+
+  const hypotheses = text
+    .split(/(?=H\d+[a-z]?\s*[:：])/i)
+    .map((item) => item.trim().replace(/[；;。]+$/, ""))
+    .filter(Boolean);
+  if (!hypotheses.length) return false;
+  return hypotheses.every(
+    (item) => /^H\d+[a-z]?\s*[:：]/i.test(item) && /(作者预期|本文预期|研究预期|作者提出|作者假定)/.test(item),
+  );
 }
 
 function looksLikeRawEvidenceSuggestion(text: string) {
@@ -4472,9 +5790,20 @@ function cleanEvidenceLikeText(value?: string | null) {
 function cleanKeyInfoEvidenceForDisplay(fieldKey: string, value?: string | null) {
   const text = cleanEvidenceLikeText(value);
   if (!text) return "";
-  const field = fieldKey as (typeof keyInfoFields)[number][0];
-  if (looksLikeBrokenKeyInfoValue(field, text)) return "";
+  if (looksLikeBrokenEvidenceForUi(text)) return "";
   return text;
+}
+
+function looksLikeBrokenEvidenceForUi(text: string) {
+  const value = text.replace(/\s+/g, " ").trim();
+  if (!value || value.length < 12) return true;
+  if (/\(cid:\d+\)|�|锟|中图分类号|文献标识码|作者简介|基金项目/.test(value)) return true;
+  if (looksLikeAcknowledgementOrCitationKeyInfo(value)) return true;
+  if (isDetailNoiseLine(value)) return true;
+  if (/^\d+(\s+\d+){4,}$/.test(value)) return true;
+  if ((value.match(/[0-9]/g)?.length ?? 0) > value.length * 0.35) return true;
+  if (/^[,，。；;:\s()（）\[\]0-9.%+-]+$/.test(value)) return true;
+  return false;
 }
 
 function trimReadableSuggestion(value: string, max = 160) {
@@ -4844,6 +6173,7 @@ function statusLabel(status: string) {
     to_read: "待读",
     reading: "阅读中",
     read: "已读",
+    reviewed: "已核验",
     important: "重点阅读",
   };
   return labels[status] || status;

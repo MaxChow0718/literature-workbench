@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import { getCurrentWorkspaceId, getDefaultUserId } from "@/lib/bootstrap";
+import { inferAcademicLanguage } from "@/lib/text-quality";
 
 export const paperDetailInclude = {
   folder: true,
@@ -229,7 +230,7 @@ export async function createPaper(input: PaperInput, tagNames: string[] = []) {
       openAccessUrl: input.openAccessUrl || null,
       externalDatabaseUrl: input.externalDatabaseUrl || null,
       databaseUrl: input.databaseUrl || null,
-      language: input.language || "en",
+      language: input.language || inferAcademicLanguage(input.title, input.abstract, input.pdfText),
       status: input.status || "to_read",
       readingStatus: input.status || "to_read",
       isFavorite: Boolean(input.isFavorite),
@@ -256,7 +257,8 @@ export async function createPaper(input: PaperInput, tagNames: string[] = []) {
 
 export async function syncPaperAuthors(paperId: string, authorNames: string[]) {
   await prisma.paperAuthor.deleteMany({ where: { paperId } });
-  for (const [order, name] of authorNames.entries()) {
+  const names = Array.from(new Set(authorNames.map((name) => String(name || "").trim()).filter(Boolean)));
+  for (const [order, name] of names.entries()) {
     const author = await prisma.author.upsert({
       where: { name },
       update: {},

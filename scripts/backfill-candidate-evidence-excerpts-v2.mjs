@@ -116,6 +116,12 @@ function looksBadEvidence(value, paper) {
   const text = clean(value, 500);
   if (text.length < 28 || text.length > 160) return true;
   if (!hasCjk(text)) return true;
+  // Policy quotations and broken extraction joins can sound authoritative while
+  // providing no paper-specific finding. Keep them out of the evidence queue.
+  if (/(?:\u6b63\u5982.{0,24}(?:\u6307\u51fa|\u5f3a\u8c03)|\u603b\u4e66\u8bb0.{0,24}(?:\u6307\u51fa|\u5f3a\u8c03))/.test(text)) return true;
+  if (/(?:\u62a5\u544a|\u4e2d\u592e|\u515a\u7684.{0,12}\u5927).{0,24}(?:\u6307\u51fa|\u5f3a\u8c03)/.test(text)) return true;
+  if (/\u7814\u7a76\u7ed3\u679c\u663e\u793a[,，].{0,80}\u7684\u5f71\u54cd\u53ca\u5176\u4f5c\u7528\u673a\u5236[,，]/.test(text)) return true;
+  if (/\u519c\u6751\u5c45\u6c11\u6751\u793a\u8303\u53bf/.test(text)) return true;
   if (!/[。！？!?]$/.test(text)) return true;
   if (looksLikeTitleHeader(text, paper)) return true;
   if (looksLikeMetadataNoise(text)) return true;

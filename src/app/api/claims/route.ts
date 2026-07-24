@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getCurrentWorkspaceId, getDefaultUserId } from "@/lib/bootstrap";
+import { buildClaimEvidenceTrace } from "@/lib/evidence-trace.mjs";
 import { serializePaper } from "@/lib/papers";
 
 type EvidenceInput = Record<string, string | number | null | undefined>;
@@ -106,9 +107,16 @@ export async function POST(request: Request) {
 }
 
 function serializeClaim<T extends { evidenceLinks?: { paper: Record<string, unknown> }[]; evidences?: { paper: Record<string, unknown> }[] }>(claim: T) {
+  const serializedEvidenceLinks = claim.evidenceLinks?.map((link) => ({ ...link, paper: serializePaper(link.paper) })) ?? [];
+  const serializedEvidences = claim.evidences?.map((evidence) => ({ ...evidence, paper: serializePaper(evidence.paper) })) ?? [];
   return {
     ...claim,
-    evidenceLinks: claim.evidenceLinks?.map((link) => ({ ...link, paper: serializePaper(link.paper) })) ?? [],
-    evidences: claim.evidences?.map((evidence) => ({ ...evidence, paper: serializePaper(evidence.paper) })) ?? [],
+    evidenceLinks: serializedEvidenceLinks,
+    evidences: serializedEvidences,
+    trace: buildClaimEvidenceTrace({
+      ...claim,
+      evidenceLinks: serializedEvidenceLinks,
+      evidences: serializedEvidences,
+    }),
   };
 }

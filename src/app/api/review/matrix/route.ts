@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { getDefaultUserId } from "@/lib/bootstrap";
+import { getCurrentWorkspaceId, getDefaultUserId } from "@/lib/bootstrap";
+import { resolveBackgroundTask, updateBackgroundTask } from "@/lib/background-tasks";
 import { prisma } from "@/lib/prisma";
 import { analyzePaperHealth, analyzeMatrixReadiness } from "@/lib/research-intelligence";
 import { isReliableInsight } from "@/lib/paper-insights";
@@ -12,71 +13,120 @@ const MATRIX_CACHE_TTL_MS = 5 * 60 * 1000;
 
 export async function POST(request: Request) {
   const userId = await getDefaultUserId();
+  const workspaceId = await getCurrentWorkspaceId();
   const body = await request.json().catch(() => ({}));
   const paperIds = Array.isArray(body.paperIds) ? body.paperIds.filter(Boolean) : [];
-  const papers = await loadPapers(userId, paperIds);
-  const cacheKey = buildCacheKey(userId, paperIds, papers);
-  const cached = matrixCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return NextResponse.json(markCached(cached.value));
+  const backgroundTask = await resolveBackgroundTask(request, {
+    userId,
+    workspaceId,
+    kind: "review_generation",
+    title: paperIds.length ? `生成 ${paperIds.length} 篇文献矩阵` : "生成全库文献矩阵",
+    totalItems: Math.max(1, paperIds.length),
+    resultUrl: "/review",
+  });
+
+  try {
+    await updateBackgroundTask(backgroundTask.id, userId, {
+      status: "running",
+      stage: "metadata",
+      message: "正在读取题录、关键卡片和证据状态。",
+    });
+    const papers = await loadPapers(userId, paperIds);
+    const cacheKey = buildCacheKey(userId, paperIds, papers);
+    const cached = matrixCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      await updateBackgroundTask(backgroundTask.id, userId, {
+        status: "completed",
+        stage: "completed",
+        processedItems: papers.length,
+        totalItems: Math.max(1, papers.length),
+        message: `已读取缓存中的 ${papers.length} 篇文献矩阵。`,
+        resultUrl: "/review",
+      });
+      return NextResponse.json({ ...(markCached(cached.value) as Record<string, unknown>), backgroundTaskId: backgroundTask.id });
+    }
+
+    await updateBackgroundTask(backgroundTask.id, userId, {
+      status: "running",
+      stage: "verifying",
+      processedItems: Math.floor(papers.length * 0.55),
+      totalItems: Math.max(1, papers.length),
+      message: `正在核查 ${papers.length} 篇文献的结论来源和证据边界。`,
+    });
+    const rows = papers.map((paper) => buildMatrixRow(paper));
+    const readiness = analyzeMatrixReadiness(rows);
+
+    const result = {
+      rows: rows.map((row) => ({ title: row.标题, year: row.年份, journal: row.期刊 })),
+      reviewReminder:
+        "矩阵已按“可靠结论 / 候选结论 / 待补证据”分层。没有原文证据或来源段落的内容只作为复核方向，不应直接写进论文。",
+      readiness,
+      meta: {
+        paperCount: papers.length,
+        generatedAt: new Date().toISOString(),
+        cached: false,
+      },
+      tables: {
+        literatureMatrix: rows,
+        theoryTrace: rows.map((row) => ({
+          标题: row.标题,
+          理论基础: row.理论基础,
+          研究假设: row.研究假设,
+          支撑结论: row.主要结论,
+          证据状态: row.证据状态,
+          结论来源: row.结论来源,
+          写作位置: row.建议写作位置,
+        })),
+        methodCompare: rows.map((row) => ({
+          标题: row.标题,
+          研究方法: row.研究方法,
+          数据来源: row.数据来源,
+          研究区域: row.研究区域,
+          文本质量: row.文本质量,
+          复核提示: row.复核提示,
+        })),
+        gapTable: rows.map((row) => ({
+          标题: row.标题,
+          局限性: row.局限性,
+          研究空白: row.研究空白,
+          未来方向: row.未来方向,
+          下一步: row.研究空白或下一步,
+          复核提示: row.复核提示,
+        })),
+        consensusTable: rows.map((row) => ({
+          主要观点: row.主要观点,
+          次要观点: row.次要观点,
+          观点或结论: row.主要结论,
+          学术贡献: row.学术贡献,
+          状态: row.可靠程度,
+          支撑文献: row.标题,
+          证据状态: row.证据状态,
+          可否写入: canWriteMatrixRow(row) ? "可作为综述素材" : "仅作候选，需复核",
+        })),
+      },
+    };
+
+    matrixCache.set(cacheKey, { expiresAt: Date.now() + MATRIX_CACHE_TTL_MS, value: result });
+    pruneMatrixCache();
+    await updateBackgroundTask(backgroundTask.id, userId, {
+      status: "completed",
+      stage: "completed",
+      processedItems: papers.length,
+      totalItems: Math.max(1, papers.length),
+      message: `已生成 ${papers.length} 篇文献矩阵，并完成证据边界分层。`,
+      resultUrl: "/review",
+    });
+    return NextResponse.json({ ...result, backgroundTaskId: backgroundTask.id });
+  } catch (error) {
+    await updateBackgroundTask(backgroundTask.id, userId, {
+      status: "failed",
+      stage: "failed",
+      message: "文献矩阵生成失败，原文和已保存证据没有被修改。",
+      error: error instanceof Error ? error.message : "矩阵生成失败",
+      resultUrl: "/review",
+    });
+    return NextResponse.json({ error: error instanceof Error ? error.message : "矩阵生成失败" }, { status: 500 });
   }
-
-  const rows = papers.map((paper) => buildMatrixRow(paper));
-  const readiness = analyzeMatrixReadiness(rows);
-
-  const result = {
-    rows: rows.map((row) => ({ title: row.标题, year: row.年份, journal: row.期刊 })),
-    reviewReminder:
-      "矩阵已按“可靠结论 / 候选结论 / 待补证据”分层。没有原文证据或来源段落的内容只作为复核方向，不应直接写进论文。",
-    readiness,
-    meta: {
-      paperCount: papers.length,
-      generatedAt: new Date().toISOString(),
-      cached: false,
-    },
-    tables: {
-      literatureMatrix: rows,
-      theoryTrace: rows.map((row) => ({
-        标题: row.标题,
-        理论基础: row.理论基础,
-        研究假设: row.研究假设,
-        支撑结论: row.主要结论,
-        证据状态: row.证据状态,
-        结论来源: row.结论来源,
-        写作位置: row.建议写作位置,
-      })),
-      methodCompare: rows.map((row) => ({
-        标题: row.标题,
-        研究方法: row.研究方法,
-        数据来源: row.数据来源,
-        研究区域: row.研究区域,
-        文本质量: row.文本质量,
-        复核提示: row.复核提示,
-      })),
-      gapTable: rows.map((row) => ({
-        标题: row.标题,
-        局限性: row.局限性,
-        研究空白: row.研究空白,
-        未来方向: row.未来方向,
-        下一步: row.研究空白或下一步,
-        复核提示: row.复核提示,
-      })),
-      consensusTable: rows.map((row) => ({
-        主要观点: row.主要观点,
-        次要观点: row.次要观点,
-        观点或结论: row.主要结论,
-        学术贡献: row.学术贡献,
-        状态: row.可靠程度,
-        支撑文献: row.标题,
-        证据状态: row.证据状态,
-        可否写入: canWriteMatrixRow(row) ? "可作为综述素材" : "仅作候选，需复核",
-      })),
-    },
-  };
-
-  matrixCache.set(cacheKey, { expiresAt: Date.now() + MATRIX_CACHE_TTL_MS, value: result });
-  pruneMatrixCache();
-  return NextResponse.json(result);
 }
 
 async function loadPapers(userId: string, paperIds: string[]) {
@@ -85,8 +135,10 @@ async function loadPapers(userId: string, paperIds: string[]) {
     select: {
       id: true,
       title: true,
+      fileName: true,
       abstract: true,
       journal: true,
+      publisher: true,
       year: true,
       doi: true,
       keywords: true,
@@ -140,9 +192,12 @@ async function loadPapers(userId: string, paperIds: string[]) {
 function buildMatrixRow(paper: MatrixPaper): MatrixRow {
   const sourceText = matrixAnalysisText(paper.extractedText || paper.pdfText || "");
   const title = clean(paper.title, "未命名文献", 220);
+  const frontMatterText = [title, paper.keywords, paper.abstract].filter(Boolean).join("\n");
   const text = [title, paper.keywords, paper.abstract, paper.mainFindings, sourceText].filter(Boolean).join("\n");
   const latestKeyInfo = latestKeyInfoFromPaper(paper);
+  const suggestedKeyInfo = latestSuggestedKeyInfoFromPaper(paper);
   const keyInfo = (field: string) => keyInfoValue(latestKeyInfo, field);
+  const suggestion = (field: string) => keyInfoValue(suggestedKeyInfo, field);
   const health = analyzePaperHealth({
     ...paper,
     authorNames: paper.authors.map((item) => item.author.name),
@@ -151,23 +206,43 @@ function buildMatrixRow(paper: MatrixPaper): MatrixRow {
     evidences: countPlaceholders(paper._count.evidences),
     knowledgeNodes: countPlaceholders(paper._count.knowledgeNodes),
   });
-  const preliminaryEmpirical = hasEmpiricalSignal(text);
-  const topic = keyInfo("researchTopic") || firstReliableField("researchTopic", [paper.researchTopic, inferTopic(title, paper.keywords)], title);
-  const method = augmentMethodByTitle(keyInfo("researchMethods") || firstReliableField("researchMethods", [paper.researchMethod, inferByRules(text, METHOD_RULES)], title), title);
-  const empirical = preliminaryEmpirical && !looksLikeConceptualOrPolicyPaper(method, text);
-  const theory = keyInfo("theoreticalBases") || firstReliableField("theoreticalBases", [paper.theoreticalBases, inferByRules(text, THEORY_RULES)], title);
-  const object = augmentObjectByTitle(keyInfo("researchObject") || firstReliableField("researchObject", [paper.researchObject, inferByRules(text, OBJECT_RULES)], title), title);
-  const region = keyInfo("researchRegion") || firstReliableField("researchRegion", [paper.researchRegion, inferByRules(text, REGION_RULES)], title);
-  const dataSources = keyInfo("dataSources") || firstReliableField("dataSources", [paper.dataSources, inferByRules(text, DATA_RULES)], title, empirical ? "待确认" : "不适用：本文未稳定呈现实证数据来源。");
-  const variables = keyInfo("coreVariables") || firstReliableField("coreVariables", [paper.coreVariables, inferVariables(text)], title, empirical ? "待确认" : "不适用：本文未稳定呈现实证变量或指标体系。");
-  const hypotheses = firstReliableField("researchHypotheses", [keyInfo("researchHypotheses"), paper.researchHypotheses], title, empirical ? "待确认" : "不适用：本文没有稳定的模型假设或 H1/H2 式假设。");
+  const preliminaryEmpirical = hasEmpiricalSignal(frontMatterText);
+  const topic = keyInfo("researchTopic") || suggestion("researchTopic") || firstReliableField("researchTopic", [paper.researchTopic, inferTopic(title, paper.keywords)], title);
+  const suggestedMethod = suggestionWithTrace(suggestedKeyInfo, "researchMethods");
+  const rawMethod = augmentMethodByTitle(
+    keyInfo("researchMethods") || suggestedMethod || firstReliableField("researchMethods", [inferByRules(frontMatterText, METHOD_RULES)], title),
+    title,
+  );
+  const conceptualOrPolicy = looksLikeConceptualOrPolicyPaper(rawMethod, text, title);
+  const method = conceptualOrPolicy ? conceptualMethodSummary(rawMethod, title) : rawMethod;
+  const empirical = preliminaryEmpirical && !conceptualOrPolicy;
+  const suggestedTheory = suggestionWithTrace(suggestedKeyInfo, "theoreticalBases");
+  const theory = keyInfo("theoreticalBases") || suggestedTheory || firstReliableField("theoreticalBases", [supportedLegacyField(paper.theoreticalBases, frontMatterText, "theory"), inferByRules(frontMatterText, THEORY_RULES)], title);
+  const object = augmentObjectByTitle(keyInfo("researchObject") || suggestion("researchObject") || firstReliableField("researchObject", [paper.researchObject, inferByRules(frontMatterText, OBJECT_RULES)], title), title);
+  const region = keyInfo("researchRegion") || suggestion("researchRegion") || firstReliableField("researchRegion", [paper.researchRegion, inferByRules(frontMatterText, REGION_RULES)], title);
+  const dataSources = empirical
+    ? keyInfo("dataSources") || suggestionWithTrace(suggestedKeyInfo, "dataSources") || firstReliableField("dataSources", [paper.dataSources, inferByRules(frontMatterText, DATA_RULES)], title)
+    : conceptualDataSource(keyInfo("dataSources"), paper.dataSources);
+  const variables = empirical
+    ? keyInfo("coreVariables") || suggestionWithTrace(suggestedKeyInfo, "coreVariables") || firstReliableField("coreVariables", [paper.coreVariables, inferVariables(frontMatterText)], title)
+    : "不适用：本文属于理论、综述或政策分析，不以实证变量或指标体系为中心。";
+  const hypotheses = empirical
+    ? firstReliableField("researchHypotheses", [keyInfo("researchHypotheses"), suggestionWithTrace(suggestedKeyInfo, "researchHypotheses"), paper.researchHypotheses], title)
+    : "不适用：本文没有稳定的模型假设或 H1/H2 式假设。";
   const conclusionCandidate = firstReliableField("mainFindings", [keyInfo("mainFindings"), paper.mainFindings], title, "未定位可靠结论");
   const hasConclusion = isReliableMatrixConclusion(conclusionCandidate, title) && isReliableInsight(conclusionCandidate, "mainFindings", title);
   const conclusion = hasConclusion ? conclusionCandidate : "未定位可靠结论";
   const keyInfoConclusionSource = keyInfoSourceText(latestKeyInfo, "mainFindings");
   const evidenceCount = paper._count.evidenceLinks + paper._count.evidences + paper._count.excerpts + (keyInfoConclusionSource ? 1 : 0);
   const reliability = buildReliabilityLabel(health.score, hasConclusion, evidenceCount, paper.ocrStatus);
-  const aiSuggestion = hasConclusion ? "" : buildSuggestedConclusion({ title, topic, method, theory, object, region, healthScore: health.score, empirical });
+  const suggestedFinding = suggestionWithTrace(suggestedKeyInfo, "mainFindings");
+  const suggestedFindingSource = keyInfoSourceText(suggestedKeyInfo, "mainFindings");
+  const usableSuggestedFinding = isReliableMatrixConclusion(suggestedFinding, title) && isReliableInsight(suggestedFinding, "mainFindings", title);
+  const aiSuggestion = hasConclusion
+    ? ""
+    : usableSuggestedFinding
+      ? buildGroundedSuggestedConclusion(suggestedFinding, suggestedFindingSource, suggestedKeyInfo.sources?.mainFindings?.sourceSection)
+      : buildSuggestedConclusion({ title, topic, method, theory, object, region, healthScore: health.score, empirical });
   const conclusionSource = hasConclusion ? firstUseful([keyInfoConclusionSource, "已保存关键字段"]) : "未定位";
 
   return {
@@ -187,19 +262,22 @@ function buildMatrixRow(paper: MatrixPaper): MatrixRow {
     研究区域: region,
     数据来源: dataSources,
     研究方法: method,
+    方法状态: keyInfo("researchMethods") ? "已确认" : suggestedMethod ? "AI 候选，待确认" : "规则线索，待确认",
+    方法来源: keyInfoSourceText(latestKeyInfo, "researchMethods") || keyInfoSourceText(suggestedKeyInfo, "researchMethods") || "未定位",
     理论基础: theory,
+    理论状态: keyInfo("theoreticalBases") ? "已确认" : suggestedTheory ? "AI 候选，待确认" : "待确认",
     核心变量: variables,
     研究假设: hypotheses,
-    主要观点: firstReliableField("mainArguments", [keyInfo("mainArguments"), paper.mainArguments, conclusion], title),
-    次要观点: firstReliableField("secondaryArguments", [keyInfo("secondaryArguments"), paper.secondaryArguments], title),
+    主要观点: firstReliableField("mainArguments", [keyInfo("mainArguments"), suggestionWithTrace(suggestedKeyInfo, "mainArguments"), paper.mainArguments, conclusion], title),
+    次要观点: firstReliableField("secondaryArguments", [keyInfo("secondaryArguments"), suggestionWithTrace(suggestedKeyInfo, "secondaryArguments"), paper.secondaryArguments], title),
     主要结论: conclusion,
     结论来源: conclusionSource,
     AI建议结论: aiSuggestion,
-    学术贡献: firstReliableField("academicContribution", [keyInfo("academicContribution"), paper.academicContribution, paper.innovations], title),
-    研究空白: firstReliableField("researchGaps", [keyInfo("researchGaps"), paper.researchGaps], title),
-    未来方向: firstReliableField("futureDirections", [keyInfo("futureDirections"), paper.futureDirections], title),
-    创新点: firstReliableField("innovations", [keyInfo("innovations"), paper.innovations], title),
-    局限性: firstReliableField("limitations", [keyInfo("limitations"), paper.limitations], title),
+    学术贡献: firstReliableField("academicContribution", [keyInfo("academicContribution"), suggestionWithTrace(suggestedKeyInfo, "academicContribution"), paper.academicContribution, paper.innovations], title),
+    研究空白: firstReliableField("researchGaps", [keyInfo("researchGaps"), suggestionWithTrace(suggestedKeyInfo, "researchGaps"), paper.researchGaps], title),
+    未来方向: firstReliableField("futureDirections", [keyInfo("futureDirections"), suggestionWithTrace(suggestedKeyInfo, "futureDirections"), paper.futureDirections], title),
+    创新点: firstReliableField("innovations", [keyInfo("innovations"), suggestionWithTrace(suggestedKeyInfo, "innovations"), paper.innovations], title),
+    局限性: firstReliableField("limitations", [keyInfo("limitations"), suggestionWithTrace(suggestedKeyInfo, "limitations"), paper.limitations], title),
     可引用语句: firstReliableField("quotableStatements", [keyInfo("quotableStatements"), paper.quotableStatements], title, "待保存原文证据"),
     相关性: firstUseful([keyInfo("relevanceToUser"), paper.relevanceToUser, topic !== "待确认" ? `可用于“${topic}”相关综述。` : "待结合研究主题判断"]),
     证据状态: evidenceCount > 0 ? `${evidenceCount} 条证据/来源句` : "暂无证据链",
@@ -284,6 +362,19 @@ function latestKeyInfoFromPaper(paper: MatrixPaper): LatestKeyInfo {
   return {};
 }
 
+function latestSuggestedKeyInfoFromPaper(paper: MatrixPaper): LatestKeyInfo {
+  for (const extraction of paper.keyInfoExtractions ?? []) {
+    if (!/^(pending|needs_review)$/i.test(extraction.status || "")) continue;
+    try {
+      const parsed = JSON.parse(extraction.resultJson || "{}") as LatestKeyInfo;
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch {
+      continue;
+    }
+  }
+  return {};
+}
+
 function keyInfoValue(info: LatestKeyInfo, field: string) {
   const value = info[field];
   return typeof value === "string" ? clean(value, "", 520) : "";
@@ -294,6 +385,50 @@ function keyInfoSourceText(info: LatestKeyInfo, field: string) {
   if (!source?.sourceText) return "";
   const label = source.sourceSection ? `${source.sourceSection}：` : "";
   return clean(`${label}${source.sourceText}`, "", 360);
+}
+
+function suggestionWithTrace(info: LatestKeyInfo, field: string) {
+  const source = info.sources?.[field];
+  const sourceText = clean(source?.sourceText, "", 520);
+  const sourceSection = clean(source?.sourceSection, "", 80);
+  const confidence = Number(source?.evidenceConfidence ?? 0);
+  const value = keyInfoValue(info, field) || inferSuggestionFromSource(field, sourceText);
+  if (!value || !sourceText || /待补证据|未定位|无法定位/.test(sourceSection)) return "";
+  const directFindingSource = field === "mainFindings" && /(摘要|结果|结论)/.test(sourceSection) && /(研究发现|结果表明|结果显示|实证结果|本文发现)/.test(sourceText);
+  if (confidence > 0 && confidence < 0.45 && !directFindingSource) return "";
+  return value;
+}
+
+function inferSuggestionFromSource(field: string, sourceText: string) {
+  if (field !== "mainFindings" || !sourceText) return "";
+  const match = sourceText.match(/(?:研究发现|结果表明|结果显示|实证结果|本文发现)[：:,，\s]*(.{18,260}?)(?:[。；;]|$)/);
+  if (!match?.[1]) return "";
+  return clean(`本文发现，${match[1]}`, "", 300);
+}
+
+function supportedLegacyField(value: string | null | undefined, sourceText: string, kind: "theory") {
+  const text = clean(value, "", 260);
+  if (!text) return "";
+  const terms = text.split(/[;；、,，/]+/).map((item) => item.trim()).filter(Boolean);
+  if (!terms.length || terms.length > 2) return "";
+  if (kind === "theory") {
+    const supported = terms.every((term) => {
+      const stem = term.replace(/理论|机制|框架/g, "").trim();
+      return stem.length >= 2 && sourceText.includes(stem);
+    });
+    return supported ? terms.join("；") : "";
+  }
+  return "";
+}
+
+function buildGroundedSuggestedConclusion(finding: string, sourceText: string, sourceSection?: string) {
+  const section = clean(sourceSection, "原文来源段", 60);
+  const source = clean(sourceText, "", 260);
+  return [
+    `AI 候选判断：${finding}`,
+    `定位依据：${section}${source ? `；${source}` : ""}`,
+    "确认方法：打开原文核对研究对象、影响方向、显著性和适用边界；确认后才进入正式矩阵。",
+  ].join("\n");
 }
 
 const METHOD_RULES: Array<[RegExp, string]> = [
@@ -308,9 +443,10 @@ const METHOD_RULES: Array<[RegExp, string]> = [
   [/case study|案例/i, "案例分析"],
   [/interview|访谈/i, "访谈研究"],
   [/questionnaire|survey|问卷|调查/i, "问卷/调查研究"],
-  [/mechanism|机制|机理/i, "机制分析"],
-  [/policy|政策|对策|策略|路径/i, "政策/路径分析"],
-  [/literature review|文献研究|综述/i, "文献研究"],
+  [/mechanism test|mediation analysis|机制检验|中介效应/i, "机制检验"],
+  [/policy analysis|政策文本分析|政策分析法|规范分析|制度分析/i, "规范/政策分析"],
+  [/path analysis|路径分析法/i, "路径分析"],
+  [/systematic review|literature review|系统综述|文献综述/i, "文献研究"],
   [/实证研究|经验研究|经验证据|基于.{0,24}(数据|样本|调查|面板)/i, "实证分析"],
 ];
 
@@ -362,9 +498,6 @@ function augmentMethodByTitle(method: string, title: string) {
   const labels = method && !isPending(method) ? method.split(/[;；、,，/]/).map((item) => item.trim()).filter(Boolean) : [];
   if (/实证研究|经验研究|经验证据|基于.{0,24}(数据|样本|调查|面板)/i.test(title) && !labels.some((item) => /实证|回归|DID|PSM|DEA|SEM|IV|RDD|面板|计量/.test(item))) {
     labels.push("实证分析");
-  }
-  if (/能否|影响|效应|促进|抑制|提升|降低/.test(title) && !labels.some((item) => /实证|回归|DID|PSM|DEA|SEM|IV|RDD|面板|计量|机制/.test(item))) {
-    labels.push("待核验影响效应");
   }
   return labels.length ? unique(labels).join("；") : method;
 }
@@ -604,9 +737,33 @@ function hasEmpiricalSignal(text: string) {
   return /(实证|回归|样本|样本数据|数据来源|数据来自|问卷|调查|访谈|案例|DID|PSM|DEA|SEM|IV|RDD|panel data|regression|empirical|survey|sample|dataset|field experiment|risk game)/i.test(text);
 }
 
-function looksLikeConceptualOrPolicyPaper(method: string, text: string) {
+function looksLikeConceptualOrPolicyPaper(method: string, text: string, title: string) {
+  const conceptualTitle = /(机遇.{0,12}挑战|推进思路|路径探索|路径研究|对策建议|发展策略|现状.{0,12}对策|战略目标|理论研究|理论分析|研究述评|文献综述|概念辨析|体系构建|演进轨迹|政策评论|思考与启示|关键问题)/i.test(title);
+  const empiricalTitle = /(基于.{0,30}(数据|样本|调查|面板|案例)|实证|效应|影响.{0,12}(吗|研究|检验)|来自.{0,30}证据|DID|双重差分|问卷调查|实验研究)/i.test(title);
+  if (conceptualTitle && !empiricalTitle) return true;
   const conceptualMethod = /文献研究|理论分析|机制分析|路径分析|规范分析|政策分析|政策\/路径分析/.test(method);
   if (!conceptualMethod) return false;
   const strongEmpirical = /(实证|回归|样本数据|数据来源|调查数据|问卷调查|调查问卷|面板数据|DID|PSM|DEA|SEM|IV|RDD|regression|empirical|survey data|dataset|field experiment|risk game)/i.test(text);
   return !strongEmpirical;
+}
+
+function conceptualMethodSummary(method: string, title: string) {
+  const methods = method
+    .split(/[;；、,，/]+/)
+    .map((item) => item.trim())
+    .filter((item) => /文献研究|文献综述|理论分析|机制分析|路径分析|规范分析|政策分析|案例研究/.test(item));
+  if (/综述|述评/.test(title)) methods.unshift("文献综述");
+  if (/政策|对策|推进思路|发展策略|战略目标/.test(title)) methods.push("政策分析");
+  if (/理论|机制/.test(title)) methods.push("理论分析");
+  const unique = Array.from(new Set(methods)).slice(0, 4);
+  return unique.length ? unique.join("；") : "规范分析；政策/文献分析";
+}
+
+function conceptualDataSource(...values: Array<string | null | undefined>) {
+  const reliable = values
+    .flatMap((value) => clean(value, "", 240).split(/[;；、,，/]+/))
+    .map((value) => value.trim())
+    .filter((value) => /(政策文本|文献资料|二手资料|案例材料|历史资料|法规|统计公报)/.test(value));
+  const unique = Array.from(new Set(reliable)).slice(0, 4);
+  return unique.length ? unique.join("；") : "不适用：本文主要使用理论文献、政策文本或规范性材料，不呈现实证样本数据。";
 }

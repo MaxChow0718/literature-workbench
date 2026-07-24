@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { getDefaultUserId } from "@/lib/bootstrap";
 import { prisma } from "@/lib/prisma";
 import { analyzePaperHealth, analyzeResearchWorkspace, QUALITY_EXCELLENT_SCORE, QUALITY_USABLE_SCORE, type PaperHealthCheck, type PaperHealthReport, type PaperLike } from "@/lib/research-intelligence";
+import { resolveKeyInfoHealthState } from "@/lib/key-info-health-state.mjs";
 
 type HealthPaperSummary = {
   id: string;
@@ -20,6 +21,7 @@ type HealthPaperRecord = {
   extractedText: string | null;
   pdfText: string | null;
   journal: string | null;
+  publisher: string | null;
   year: number | null;
   doi: string | null;
   keywords: string | null;
@@ -61,7 +63,7 @@ type HealthItem = {
 const regressionLabels: Record<string, { label: string; description: string }> = {
   metadata: { label: "元数据可引用", description: "题名、作者、期刊、年份和摘要不会让引用或矩阵出错。" },
   readableText: { label: "可读文本可用", description: "正文足够完整，可以阅读、搜索和保存摘录。" },
-  sourceMatch: { label: "题文一致", description: "题名、摘要和正文主题没有明显错配，避免把另一篇文章整理进矩阵。" },
+  sourceMatch: { label: "题文匹配", description: "题名、摘要和正文主题没有明显错配，避免把另一篇文章整理进矩阵。" },
   keyInfo: { label: "关键字段完整", description: "研究主题、方法和主要结论已经形成结构化字段。" },
   evidence: { label: "证据可追溯", description: "至少有摘录或证据句可以回到原文核对。" },
   knowledge: { label: "知识网络已连接", description: "文献已经关联到主题、理论、方法或变量节点。" },
@@ -81,6 +83,7 @@ export async function GET() {
         extractedText: true,
         pdfText: true,
         journal: true,
+        publisher: true,
         year: true,
         doi: true,
         keywords: true,
@@ -240,13 +243,16 @@ export async function GET() {
 function toHealthPaper(paper: HealthPaperRecord) {
   const authorNames = paper.authors.map((item) => item.author.name).filter(Boolean);
   const relationCounts = paper._count;
-  const keyInfoSuggestionFields = extractKeyInfoSuggestionFields(paper.keyInfoExtractions);
+  const keyInfoState = resolveKeyInfoHealthState(paper.keyInfoExtractions);
+  const keyInfoSuggestionFields = extractKeyInfoSuggestionFields(keyInfoState.activeSuggestionResultJson);
+  const assistedReview = extractAssistedReviewState(keyInfoState.confirmedResultJson);
   const analysis: PaperLike = {
     id: paper.id,
     title: paper.title,
     fileName: paper.fileName,
     abstract: paper.abstract,
     journal: paper.journal,
+    publisher: paper.publisher,
     year: paper.year,
     doi: paper.doi,
     keywords: paper.keywords,
@@ -278,6 +284,8 @@ function toHealthPaper(paper: HealthPaperRecord) {
     evidenceLinks: countArray(relationCounts.evidenceLinks),
     evidences: countArray(relationCounts.evidences),
     knowledgeNodes: countArray(relationCounts.knowledgeNodes),
+    keyInfoReviewStatus: keyInfoState.reviewStatus,
+    keyInfoAssistedReviewCompleted: assistedReview.completed,
     hasKeyInfoSuggestion: keyInfoSuggestionFields.length >= 2,
     keyInfoSuggestionFields,
   };
@@ -295,14 +303,19 @@ function toHealthPaper(paper: HealthPaperRecord) {
   };
 }
 
-function extractKeyInfoSuggestionFields(extractions: Array<{ resultJson: string; status: string }>) {
-  const fields = new Set<string>();
-  const extraction =
-    extractions.find((item) => item.status === "pending" || item.status === "needs_review") ??
-    extractions.find((item) => item.status === "confirmed");
-  if (!extraction) return [];
+function extractAssistedReviewState(resultJson?: string | null) {
+  if (!resultJson) return { completed: false };
+  const payload = parseJsonRecord(resultJson);
+  const groundingReview = parseRecord(payload.groundingReview);
+  const assistedReview = parseRecord(groundingReview.assistedReview);
+  return { completed: assistedReview.completed === true };
+}
 
-  const payload = parseJsonRecord(extraction.resultJson);
+function extractKeyInfoSuggestionFields(resultJson?: string | null) {
+  const fields = new Set<string>();
+  if (!resultJson) return [];
+
+  const payload = parseJsonRecord(resultJson);
   const sourceRecord = parseRecord(payload.sources);
   for (const field of ["researchTopic", "researchMethods", "mainFindings", "mainArguments", "theoreticalBases", "dataSources", "researchGaps", "futureDirections"]) {
     const source = parseRecord(sourceRecord[field]);

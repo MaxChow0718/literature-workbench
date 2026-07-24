@@ -4,8 +4,8 @@
     "title": "文献工作台：从上传到综述草稿",
     "caption": "这段视频会演示上传确认、阅读摘录、证据链、知识树、文献矩阵、综述草稿和设置导出。",
     "kind": "cover",
-    "htmlPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_00.html",
-    "pngPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_00.png"
+    "htmlPath": "docs/manual-video/slides/slide_00.html",
+    "pngPath": "docs/manual-video/slides/slide_00.png"
   },
   {
     "id": "01",
@@ -13,8 +13,8 @@
     "title": "01 工作台",
     "caption": "先看下一步任务：上传、确认、阅读、综述都从这里进入。",
     "kind": "page",
-    "htmlPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_01.html",
-    "pngPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_01.png"
+    "htmlPath": "docs/manual-video/slides/slide_01.html",
+    "pngPath": "docs/manual-video/slides/slide_01.png"
   },
   {
     "id": "02",
@@ -22,8 +22,8 @@
     "title": "02 上传与确认",
     "caption": "支持 PDF/ZIP 批量上传。上传后系统会自动保存、解析，并列出需要你确认的字段。",
     "kind": "page",
-    "htmlPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_02.html",
-    "pngPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_02.png"
+    "htmlPath": "docs/manual-video/slides/slide_02.html",
+    "pngPath": "docs/manual-video/slides/slide_02.png"
   },
   {
     "id": "03",
@@ -31,8 +31,8 @@
     "title": "03 文献详情",
     "caption": "在详情页按三步整理：确认信息、保存证据、加入知识树。",
     "kind": "page",
-    "htmlPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_03.html",
-    "pngPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_03.png"
+    "htmlPath": "docs/manual-video/slides/slide_03.html",
+    "pngPath": "docs/manual-video/slides/slide_03.png"
   },
   {
     "id": "04",
@@ -40,8 +40,8 @@
     "title": "04 阅读与摘录",
     "caption": "切到可读文本，选中一句话，就能存证据、加入证据链、点亮知识树。",
     "kind": "page",
-    "htmlPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_04.html",
-    "pngPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_04.png"
+    "htmlPath": "docs/manual-video/slides/slide_04.html",
+    "pngPath": "docs/manual-video/slides/slide_04.png"
   },
   {
     "id": "05",
@@ -49,8 +49,8 @@
     "title": "05 观点证据链",
     "caption": "证据链把观点、原文句、来源文献和适用位置连在一起，并生成可编辑综述段落。",
     "kind": "page",
-    "htmlPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_05.html",
-    "pngPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_05.png"
+    "htmlPath": "docs/manual-video/slides/slide_05.html",
+    "pngPath": "docs/manual-video/slides/slide_05.png"
   },
   {
     "id": "06",
@@ -58,8 +58,8 @@
     "title": "06 知识树",
     "caption": "知识树把主题、理论、方法和证据组成网络，可按关联优先、高频证据、全部节点切换。",
     "kind": "page",
-    "htmlPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_06.html",
-    "pngPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_06.png"
+    "htmlPath": "docs/manual-video/slides/slide_06.html",
+    "pngPath": "docs/manual-video/slides/slide_06.png"
   },
   {
     "id": "07",
@@ -67,8 +67,8 @@
     "title": "07 综述工作台",
     "caption": "生成矩阵后，会自动组装综述草稿，把矩阵、证据链和知识树合在一起。",
     "kind": "page",
-    "htmlPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_07.html",
-    "pngPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_07.png"
+    "htmlPath": "docs/manual-video/slides/slide_07.html",
+    "pngPath": "docs/manual-video/slides/slide_07.png"
   },
   {
     "id": "08",
@@ -76,15 +76,15 @@
     "title": "08 设置与导出",
     "caption": "在设置里管理 AI、术语表、引用格式、OCR 预留和导出入口。",
     "kind": "page",
-    "htmlPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_08.html",
-    "pngPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_08.png"
+    "htmlPath": "docs/manual-video/slides/slide_08.html",
+    "pngPath": "docs/manual-video/slides/slide_08.png"
   },
   {
     "id": "09",
     "title": "检查时建议这样走一遍",
     "caption": "上传一篇 PDF，进入阅读页保存证据，在证据链查看可编辑段落，最后到综述工作台生成矩阵和草稿。",
     "kind": "ending",
-    "htmlPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_09.html",
-    "pngPath": "C:\\Users\\38321\\Documents\\周世杰\\literature-workbench\\docs\\manual-video\\slides\\slide_09.png"
+    "htmlPath": "docs/manual-video/slides/slide_09.html",
+    "pngPath": "docs/manual-video/slides/slide_09.png"
   }
 ]

@@ -14,17 +14,19 @@ import {
   Lightbulb,
   Link2,
   ListChecks,
-  Network as NetworkIcon,
   Plus,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Target,
   Trash2,
 } from "lucide-react";
-import { Badge, Button, Field, Input, Panel, PanelHeader, Select, Textarea } from "@/components/ui";
+import { Badge, Button, Field, Input, PageHeader, Panel, PanelHeader, ProgressMeter, Select, Textarea } from "@/components/ui";
 import type { Excerpt, Paper } from "@/components/papers/types";
 import { analyzeKnowledgeNetwork } from "@/lib/research-intelligence";
+import { refreshBackgroundTasks, startBackgroundTask } from "@/lib/background-task-client";
+import { assessKnowledgeNodeQuality, knowledgeNodeSemanticPriority } from "@/lib/knowledge-node-quality.mjs";
 
 type KnowledgeEdgeNode = {
   id: string;
@@ -35,6 +37,8 @@ type KnowledgeEdgeNode = {
   paperCount?: number;
   relationType?: string | null;
   description?: string | null;
+  sharedPaperCount?: number;
+  sharedExcerptCount?: number;
 };
 
 type KnowledgeNode = {
@@ -45,6 +49,9 @@ type KnowledgeNode = {
   status: string;
   evidenceCount: number;
   paperCount: number;
+  candidateEvidenceCount?: number;
+  candidatePaperCount?: number;
+  relationCount?: number;
   relationType?: string | null;
   aiSuggested?: boolean;
   confirmedByUser?: boolean;
@@ -106,7 +113,7 @@ type ResearchWorkspaceReport = {
   label: string;
   summary: string;
   nextAction: string;
-  clusters: Array<{ id: string; label: string; type: string; paperCount: number; evidenceCount: number; strength: number; nextAction: string }>;
+  clusters: Array<{ id: string; label: string; type: string; paperCount: number; evidenceCount: number; confirmedPaperCount?: number; strength: number; nextAction: string }>;
   opportunities: Array<{ id: string; title: string; topic: string; score: number; tone: ResearchTone; gap: string; suggestedQuestion: string; evidenceNeed: string }>;
   mentorChecklist?: ResearchMentorChecklistItem[];
   writingRoutes?: ResearchWritingRoute[];
@@ -121,6 +128,10 @@ type NodeChecklistItem = {
   href?: string;
   actionLabel?: string;
 };
+
+function isRelationEvidenceBacked(node: { sharedPaperCount?: number | null; sharedExcerptCount?: number | null }) {
+  return Number(node.sharedPaperCount ?? 0) > 0 || Number(node.sharedExcerptCount ?? 0) > 0;
+}
 
 type ViewMode = "all" | "topic" | "theory" | "method";
 type GraphScope = "related" | "strong" | "all";
@@ -157,6 +168,7 @@ const viewTypeGroups: Record<ViewMode, string[]> = {
 export function KnowledgeTreeClient() {
   const [nodes, setNodes] = useState<KnowledgeNode[]>([]);
   const [papers, setPapers] = useState<Paper[]>([]);
+  const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState(() => getInitialSearchParam("q"));
   const [type, setType] = useState("");
   const [view, setView] = useState<ViewMode>("all");
@@ -170,6 +182,7 @@ export function KnowledgeTreeClient() {
   const [manualPanelOpen, setManualPanelOpen] = useState(false);
   const [aiPanelOpen, setAiPanelOpen] = useState(false);
   const [evidencePanelOpen, setEvidencePanelOpen] = useState(false);
+  const [controlsOpen, setControlsOpen] = useState(false);
   const [research, setResearch] = useState<ResearchWorkspaceReport | null>(null);
 
   const uniqueNodes = useMemo(() => uniqueKnowledgeNodes(nodes), [nodes]);
@@ -181,22 +194,39 @@ export function KnowledgeTreeClient() {
   );
   const visibleSuggested = useMemo(() => (showAllSuggested ? suggestedToConfirm : suggestedToConfirm.slice(0, 3)), [showAllSuggested, suggestedToConfirm]);
   const hiddenSuggestedCount = Math.max(suggestedToConfirm.length - visibleSuggested.length, 0);
-  const litNodes = useMemo(() => cleanNodes.filter((node) => node.confirmedByUser), [cleanNodes]);
+  const litNodes = useMemo(
+    () => cleanNodes.filter((node) => node.confirmedByUser).sort((a, b) => knowledgePriority(b) - knowledgePriority(a)),
+    [cleanNodes],
+  );
 
-  const visibleLitNodes = useMemo(() => {
+  const filteredLitNodes = useMemo(() => {
     const allowedTypes = viewTypeGroups[view];
     return litNodes.filter((node) => {
       if (allowedTypes.length && !allowedTypes.includes(node.type)) return false;
       return true;
     });
   }, [litNodes, view]);
-  const visibleConfirmedCards = useMemo(() => (showAllConfirmed ? visibleLitNodes : visibleLitNodes.slice(0, 6)), [showAllConfirmed, visibleLitNodes]);
-  const hiddenConfirmedCount = Math.max(visibleLitNodes.length - visibleConfirmedCards.length, 0);
-  const focusedNode = useMemo(
-    () => visibleLitNodes.find((node) => node.id === focusedNodeId) ?? visibleLitNodes.find((node) => node.paperCount || node.evidenceCount) ?? visibleLitNodes[0],
-    [focusedNodeId, visibleLitNodes],
+  const coreLitNodes = useMemo(
+    () => filteredLitNodes.filter((node) => assessKnowledgeNodeQuality(node).coreReady),
+    [filteredLitNodes],
   );
-  const duplicateNodeGroups = useMemo(() => findSimilarKnowledgeNodeGroups(visibleLitNodes), [visibleLitNodes]);
+  const detailLitNodes = useMemo(
+    () => filteredLitNodes.filter((node) => !assessKnowledgeNodeQuality(node).coreReady),
+    [filteredLitNodes],
+  );
+  const focusedCandidate = useMemo(() => filteredLitNodes.find((node) => node.id === focusedNodeId), [filteredLitNodes, focusedNodeId]);
+  const visibleLitNodes = useMemo(() => {
+    if (showAllConfirmed) return filteredLitNodes;
+    if (focusedCandidate && !coreLitNodes.some((node) => node.id === focusedCandidate.id)) return [focusedCandidate, ...coreLitNodes];
+    return coreLitNodes.length ? coreLitNodes : filteredLitNodes.slice(0, 1);
+  }, [coreLitNodes, filteredLitNodes, focusedCandidate, showAllConfirmed]);
+  const visibleConfirmedCards = useMemo(() => (showAllConfirmed ? filteredLitNodes : coreLitNodes.slice(0, 6)), [coreLitNodes, filteredLitNodes, showAllConfirmed]);
+  const hiddenConfirmedCount = Math.max(filteredLitNodes.length - visibleConfirmedCards.length, 0);
+  const focusedNode = useMemo(
+    () => focusedCandidate ?? visibleLitNodes[0],
+    [focusedCandidate, visibleLitNodes],
+  );
+  const duplicateNodeGroups = useMemo(() => findSimilarKnowledgeNodeGroups(filteredLitNodes), [filteredLitNodes]);
 
   const stats = useMemo(() => {
     const frequent = cleanNodes.filter((node) => node.paperCount >= 3).length;
@@ -222,13 +252,18 @@ export function KnowledgeTreeClient() {
   );
 
   async function load() {
+    setLoading(true);
     const params = new URLSearchParams();
     if (query) params.set("q", query);
     if (type) params.set("type", type);
-    const [nodeRes, paperRes, researchRes] = await Promise.all([fetch(`/api/knowledge-nodes?${params.toString()}`), fetch("/api/papers"), fetch("/api/research/intelligence")]);
-    setNodes((await nodeRes.json()).nodes ?? []);
-    setPapers((await paperRes.json()).papers ?? []);
-    setResearch((await researchRes.json()).report ?? null);
+    try {
+      const [nodeRes, paperRes, researchRes] = await Promise.all([fetch(`/api/knowledge-nodes?${params.toString()}`), fetch("/api/papers"), fetch("/api/research/intelligence")]);
+      setNodes((await nodeRes.json()).nodes ?? []);
+      setPapers((await paperRes.json()).papers ?? []);
+      setResearch((await researchRes.json()).report ?? null);
+    } finally {
+      setLoading(false);
+    }
   }
 
   useEffect(() => {
@@ -239,7 +274,8 @@ export function KnowledgeTreeClient() {
       setNodes((await nodeRes.json()).nodes ?? []);
       setPapers((await paperRes.json()).papers ?? []);
       setResearch((await researchRes.json()).report ?? null);
-    });
+    }).catch(() => setMessage("知识网络加载失败，请检查本地服务后重试。"))
+      .finally(() => setLoading(false));
   }, [query, type]);
 
   async function createNode(event: FormEvent<HTMLFormElement>) {
@@ -293,9 +329,15 @@ export function KnowledgeTreeClient() {
     setBusy(true);
     setMessage("正在从文献库重新生成知识网络候选节点...");
     try {
+      const backgroundTaskId = await startBackgroundTask({
+        kind: "knowledge_rebuild",
+        title: "从文献库更新知识网络",
+        totalItems: papers.length,
+        resultUrl: "/knowledge",
+      });
       const response = await fetch("/api/knowledge-nodes/rebuild", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...(backgroundTaskId ? { "x-background-task-id": backgroundTaskId } : {}) },
         body: JSON.stringify({}),
       });
       const data = await response.json().catch(() => ({}));
@@ -309,6 +351,7 @@ export function KnowledgeTreeClient() {
       setMessage(error instanceof Error ? error.message : "知识网络重建失败");
     } finally {
       setBusy(false);
+      refreshBackgroundTasks();
     }
   }
 
@@ -391,42 +434,74 @@ export function KnowledgeTreeClient() {
     scrollToKnowledgeSection("knowledge-network-main");
   }
 
+  if (loading) {
+    return (
+      <div className="mx-auto max-w-7xl space-y-5 pb-10">
+        <PageHeader
+          eyebrow="研究网络"
+          title="知识网络"
+          description="正在读取核心节点、支撑文献、原文证据和关系强度。载入完成前不会显示空网络结论。"
+          actions={<Badge tone="neutral">正在载入</Badge>}
+        />
+        <Panel className="border-[#b9ded6] bg-[var(--accent-soft)] px-4 py-4">
+          <ProgressMeter
+            indeterminate
+            label="正在载入知识网络"
+            detail="文献较多时需要数秒。完成后会显示核心节点、待确认候选、支撑文献和下一步任务。"
+          />
+        </Panel>
+      </div>
+    );
+  }
+
   return (
     <div className="mx-auto max-w-7xl space-y-5 pb-10">
-      <header className="space-y-2 border-b border-[#d9ded7] pb-4">
-        <div className="text-xs font-medium uppercase tracking-wide text-[#0f766e]">知识网络</div>
-        <h1 className="text-3xl font-semibold tracking-normal text-[#18212f]">把文献变成可复用的研究网络</h1>
-        <p className="max-w-3xl text-sm leading-6 text-[#667085]">知识网络只保留稳定知识点。AI 先给建议，你确认后才点亮；乱码、页眉、学校名称和长句会被隐藏。</p>
-      </header>
+      <PageHeader
+        eyebrow="研究网络"
+        title="知识网络"
+        description="从一个节点进入：看支撑文献、原文证据、相邻理论与方法，再决定是否写入综述。"
+        actions={
+          <Button type="button" variant="secondary" onClick={() => setControlsOpen((open) => !open)} aria-expanded={controlsOpen}>
+            <SlidersHorizontal className="h-4 w-4" aria-hidden />
+            {controlsOpen ? "收起整理工具" : "需要时筛选或补充"}
+          </Button>
+        }
+      />
 
       {message ? <Panel className="p-3 text-sm leading-6 text-[#0f766e]">{message}</Panel> : null}
 
+      {busy ? (
+        <Panel className="border-[#b9ded6] bg-[var(--accent-soft)] px-4 py-3">
+          <ProgressMeter
+            indeterminate
+            label="后台正在更新知识网络"
+            detail="正在读取文献、生成候选节点或保存关系。完成后会刷新节点、证据和网络成熟度。"
+          />
+        </Panel>
+      ) : null}
+
       <KnowledgeWorkflowGuide stats={stats} focusedNode={focusedNode} research={research} visibleNodeCount={visibleLitNodes.length} />
 
-      <details className="rounded-md border border-[#d9ded7] bg-white">
-        <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#344054]">查看网络统计和隐藏项</summary>
-        <div className="grid gap-3 border-t border-[#e4e7e2] p-4 md:grid-cols-5">
-          <Stat label="待确认" value={stats.suggested} tone="amber" />
-          <Stat label="已点亮" value={stats.confirmed} tone="green" />
-          <Stat label="高频节点" value={stats.frequent} tone="violet" />
-          <Stat label="整理完成" value={stats.completed} tone="green" />
-          <Stat label="已隐藏低质项" value={stats.hidden} tone="neutral" />
-        </div>
-      </details>
-
-      <details className="rounded-md border border-[#d9ded7] bg-white">
-        <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#344054]">查看当前节点证据摘要</summary>
-        <div className="border-t border-[#e4e7e2] p-4">
+      <details className="lw-disclosure">
+        <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#344054]">查看网络统计与研究摘要</summary>
+        <div className="space-y-4 border-t border-[#e4e7e2] p-4">
+          <div className="grid gap-3 md:grid-cols-5">
+            <Stat label="待确认" value={stats.suggested} tone="amber" />
+            <Stat label="已点亮" value={stats.confirmed} tone="green" />
+            <Stat label="高频节点" value={stats.frequent} tone="violet" />
+            <Stat label="整理完成" value={stats.completed} tone="green" />
+            <Stat label="已隐藏低质项" value={stats.hidden} tone="neutral" />
+          </div>
           <KnowledgeNetworkOutcomePanel focusedNode={focusedNode} research={research} stats={stats} visibleNodeCount={visibleLitNodes.length} />
         </div>
       </details>
 
-      <section className="grid gap-5 xl:grid-cols-[340px_minmax(0,1fr)]">
-        <aside className="space-y-4 xl:sticky xl:top-4 xl:self-start">
+      <section className={`grid gap-4 ${controlsOpen ? "xl:grid-cols-[316px_minmax(0,1fr)]" : "grid-cols-1"}`}>
+        <aside className={`space-y-4 xl:sticky xl:top-[72px] xl:self-start ${controlsOpen ? "block" : "hidden"}`}>
           <Panel id="knowledge-view-tabs" className="scroll-mt-6 p-4">
             <h2 className="text-base font-semibold text-[#18212f]">现在看什么</h2>
             <p className="mt-2 text-sm leading-6 text-[#667085]">
-              {visibleLitNodes.length ? "先选一个正式节点，看它的支撑文献、证据句和关系；候选节点可以稍后再处理。" : "第一次使用只做一件事：确认 3 个真正有用的节点。其它入口先不用管。"}
+              {visibleLitNodes.length ? "先选一个核心节点，看它的支撑文献、证据句和关系；单篇线索与候选节点可以稍后再处理。" : "第一次使用只做一件事：确认 3 个真正有用的节点。其它入口先不用管。"}
             </p>
             <div className="mt-4 grid gap-2">
               {viewTabs.map((item) => (
@@ -450,9 +525,9 @@ export function KnowledgeTreeClient() {
             <div className="space-y-3 p-4">
               <label className="relative block">
                 <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-[#667085]" aria-hidden />
-                <Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索节点、理解或说明" className="pl-9" />
+                <Input value={query} onChange={(event) => { setLoading(true); setQuery(event.target.value); }} placeholder="搜索节点、理解或说明" className="pl-9" />
               </label>
-              <Select value={type} onChange={(event) => setType(event.target.value)}>
+              <Select value={type} onChange={(event) => { setLoading(true); setType(event.target.value); }}>
                 <option value="">全部类型</option>
                 {nodeTypes.map(([value, label]) => (
                   <option key={value} value={value}>
@@ -558,11 +633,21 @@ export function KnowledgeTreeClient() {
         <main className="space-y-5">
           {visibleLitNodes.length ? (
             <div id="knowledge-network-main" className="scroll-mt-6">
-              <KnowledgeNetwork nodes={visibleLitNodes} focusedNode={focusedNode} onFocus={setFocusedNodeId} onReload={load} />
+              <KnowledgeNetwork
+                nodes={visibleLitNodes}
+                focusedNode={focusedNode}
+                onFocus={setFocusedNodeId}
+                onReload={load}
+              />
             </div>
           ) : null}
 
-          <Panel id="pending-nodes" className="scroll-mt-6 p-4">
+          <details id="pending-nodes" open={!visibleLitNodes.length} className="scroll-mt-6">
+            <summary className="lw-disclosure flex cursor-pointer items-center justify-between gap-3 px-4 py-3 text-sm font-semibold text-[#344054]">
+              <span>{visibleLitNodes.length ? "候选节点收件箱" : "第一步：确认 3 个有用节点"}</span>
+              <span className="text-xs font-normal text-[#667085]">{suggestedToConfirm.length} 个待确认</span>
+            </summary>
+          <Panel className="mt-2 p-4">
             <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
               <div>
                 <h2 className="text-lg font-semibold text-[#18212f]">{visibleLitNodes.length ? "候选节点收件箱" : "第一步：确认 3 个有用节点"}</h2>
@@ -607,6 +692,7 @@ export function KnowledgeTreeClient() {
               <div className="mt-4 rounded-md border border-[#e4e7e2] bg-[#fafbf8] p-4 text-sm leading-6 text-[#667085]">暂无待确认节点。上传文献或粘贴摘要后，系统会在这里给出候选。</div>
             )}
           </Panel>
+          </details>
 
           {!visibleLitNodes.length ? (
             <div id="knowledge-network-main" className="scroll-mt-6">
@@ -616,26 +702,56 @@ export function KnowledgeTreeClient() {
             </div>
           ) : null}
 
-          {research ? <KnowledgeResearchMap report={research} onFocusByTitle={(title) => setQuery(title)} /> : null}
+          {research ? (
+            <details className="lw-disclosure">
+              <summary className="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 text-sm font-semibold text-[#344054]">
+                <span>研究准备度与候选方向</span>
+                <span className="text-xs font-normal text-[#667085]">{research.score} 分 · {research.opportunities.length} 个待核切口</span>
+              </summary>
+              <div className="border-t border-[#e4e7e2]">
+                <KnowledgeResearchMap report={research} onFocusByTitle={(title) => { setLoading(true); setQuery(title); }} />
+              </div>
+            </details>
+          ) : null}
 
-          {visibleLitNodes.length ? <SimilarKnowledgeNodesPanel groups={duplicateNodeGroups} onFocus={setFocusedNodeId} /> : null}
+          {visibleLitNodes.length ? (
+            <details className="lw-disclosure">
+              <summary className="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 text-sm font-semibold text-[#344054]">
+                <span>结构整理提示</span>
+                <span className="text-xs font-normal text-[#667085]">
+                  {duplicateNodeGroups.length ? `${duplicateNodeGroups.length} 组可能重复，按需处理` : "暂未发现明显重复节点"}
+                </span>
+              </summary>
+              <div className="border-t border-[#e4e7e2] p-3">
+                <SimilarKnowledgeNodesPanel groups={duplicateNodeGroups} onFocus={setFocusedNodeId} />
+              </div>
+            </details>
+          ) : null}
 
-          <Panel id="confirmed-nodes" className="scroll-mt-6 p-4">
+          <details id="confirmed-nodes" className="scroll-mt-6">
+            <summary className="lw-disclosure flex cursor-pointer items-center justify-between gap-3 px-4 py-3 text-sm font-semibold text-[#344054]">
+              <span>浏览全部已点亮节点</span>
+              <span className="text-xs font-normal text-[#667085]">{coreLitNodes.length} 个核心 · {detailLitNodes.length} 个待补</span>
+            </summary>
+          <Panel className="mt-2 p-4">
             <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
               <div>
                 <h2 className="text-lg font-semibold text-[#18212f]">已点亮节点</h2>
                 <p className="mt-1 text-sm text-[#667085]">这些是已经确认的知识点，适合进入综述、理论框架和方法比较。</p>
               </div>
-              <Badge tone="green">{visibleLitNodes.length} 个正式节点</Badge>
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge tone="green">{coreLitNodes.length} 个核心节点</Badge>
+                {detailLitNodes.length ? <Badge tone="neutral">{detailLitNodes.length} 个单篇/待补节点</Badge> : null}
+              </div>
             </div>
             {visibleLitNodes.length ? (
               <>
                 <div className="mt-4 flex flex-wrap items-center gap-2 text-sm text-[#667085]">
                   <Badge tone="neutral">默认展示 {visibleConfirmedCards.length} 个</Badge>
-                  {hiddenConfirmedCount ? <span>其余 {hiddenConfirmedCount} 个节点已收起，避免一屏过载。</span> : null}
+                  {hiddenConfirmedCount ? <span>其余 {hiddenConfirmedCount} 个单篇或待补证据节点已收起，不占据核心网络。</span> : null}
                   {hiddenConfirmedCount || showAllConfirmed ? (
                     <button type="button" className="font-semibold text-[#0f766e] hover:underline" onClick={() => setShowAllConfirmed((value) => !value)}>
-                      {showAllConfirmed ? "收起节点" : "展开全部节点"}
+                      {showAllConfirmed ? "只看核心节点" : "查看全部节点"}
                     </button>
                   ) : null}
                 </div>
@@ -649,6 +765,7 @@ export function KnowledgeTreeClient() {
               <div className="mt-4 rounded-md border border-[#e4e7e2] bg-[#fafbf8] p-4 text-sm leading-6 text-[#667085]">还没有正式点亮的节点。先从上方候选里确认 1 个即可开始。</div>
             )}
           </Panel>
+          </details>
 
           {cleanNodes.length === 0 ? <KnowledgeStartChecklist /> : null}
         </main>
@@ -678,6 +795,7 @@ type WorkflowTask = {
   actionLabel: string;
   href: string;
   done: boolean;
+  statusLabel?: string;
   tone: "green" | "amber" | "neutral";
   icon: ReactNode;
 };
@@ -705,12 +823,13 @@ function KnowledgeWorkflowGuide({
       value: stats.suggested ? (visibleNodeCount ? `${stats.suggested} 个稍后处理` : `${stats.suggested} 个待确认`) : `${stats.confirmed} 个已点亮`,
       description: stats.suggested
         ? visibleNodeCount
-          ? "正式网络已经可用，候选节点放在后面慢慢清理，不影响当前阅读和综述。"
+          ? "核心网络已经可用，候选节点放在后面慢慢清理，不影响当前阅读和综述。"
           : "先把 AI 候选筛成正式节点，低质、乱码和无来源内容不要进入网络。"
-        : "候选已处理，可以围绕正式节点继续补文献和证据。",
-      actionLabel: stats.suggested ? (visibleNodeCount ? "稍后整理候选" : "去确认候选") : "看正式节点",
+        : "候选已处理，可以围绕核心节点继续补文献和证据。",
+      actionLabel: stats.suggested ? (visibleNodeCount ? "稍后整理候选" : "去确认候选") : "看核心节点",
       href: stats.suggested ? "#pending-nodes" : "#confirmed-nodes",
       done: visibleNodeCount > 0 || (stats.suggested === 0 && stats.confirmed > 0),
+      statusLabel: stats.suggested && visibleNodeCount ? "已分流" : undefined,
       tone: stats.suggested && !visibleNodeCount ? "amber" : "green",
       icon: <ListChecks className="h-5 w-5" aria-hidden />,
     },
@@ -737,59 +856,59 @@ function KnowledgeWorkflowGuide({
     {
       title: "生成综述素材",
       value: research ? `${research.score} 分` : "待评估",
-      description: "当节点有文献和证据后，再进入文献矩阵和综述素材，避免生成空泛段落。",
+      description: "有文献和原文证据后再进入矩阵核验；研究准备度达到 80 分才算完成，避免把候选素材当成成稿。",
       actionLabel: "去综述矩阵",
       href: reviewHref,
-      done: Boolean(focusedNode && focusedNode.paperCount > 0 && focusedNode.evidenceCount > 0),
-      tone: focusedNode?.paperCount && focusedNode.evidenceCount ? "green" : "neutral",
+      done: Boolean(focusedNode && focusedNode.paperCount > 0 && focusedNode.evidenceCount > 0 && research && research.score >= 80),
+      statusLabel: focusedNode?.paperCount && focusedNode.evidenceCount && (research?.score ?? 0) < 80 ? "待准备" : undefined,
+      tone: focusedNode?.paperCount && focusedNode.evidenceCount ? "amber" : "neutral",
       icon: <FileText className="h-5 w-5" aria-hidden />,
     },
   ];
+  const completedTaskCount = Math.max(0, tasks.filter((task) => task.done).length);
+  const nextTask = tasks.find((task) => !task.done) ?? tasks[tasks.length - 1];
 
   return (
-    <Panel className="p-4">
-      <div className="grid gap-4 xl:grid-cols-[1fr_0.86fr]">
-        <div className="rounded-md border border-[#99d6cd] bg-[#eefaf7] p-4">
+    <Panel className="lw-command-deck overflow-hidden">
+      <div className="bg-[var(--accent-soft)] p-5 pl-6">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="min-w-0 max-w-3xl">
           <div className="flex flex-wrap items-center gap-2">
+            <span className="lw-stage-dot text-[var(--accent)]" aria-hidden />
+            <span className="text-[10px] font-bold uppercase text-[var(--muted)]">当前研究动作</span>
             <Badge tone={recommendation.tone}>{recommendation.label}</Badge>
             {focusedNode ? <Badge>{nodeTypeLabel(focusedNode.type)}</Badge> : null}
           </div>
-          <h2 className="mt-3 text-lg font-semibold text-[#18212f]">现在这一步是干什么？</h2>
+          <h2 className="mt-3 text-lg font-semibold text-[var(--foreground)]">{nextTask.title}</h2>
           <p className="mt-2 text-sm leading-6 text-[#344054]">{recommendation.description}</p>
-          <div className="mt-4 flex flex-wrap gap-2">
+          </div>
+          <div className="flex shrink-0 flex-wrap gap-2">
             <WorkflowTaskLink href={recommendation.href} className="bg-[#0f766e] text-white hover:bg-[#0b5f59]">
               {recommendation.actionLabel}
               <ArrowRight className="h-4 w-4" aria-hidden />
             </WorkflowTaskLink>
-            <WorkflowTaskLink href="#knowledge-network-main" className="border border-[#d9ded7] bg-white text-[#344054] hover:bg-[#f8faf7]">
-              看网络关系
-              <NetworkIcon className="h-4 w-4" aria-hidden />
-            </WorkflowTaskLink>
           </div>
         </div>
+      </div>
 
-        <div className="rounded-md border border-[#d9ded7] bg-white p-4">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-semibold text-[#18212f]">用户路径</h2>
-              <p className="mt-1 text-xs leading-5 text-[#667085]">不用从功能入口猜用途，按下面顺序走就能把文献变成可写作的知识网络。</p>
-            </div>
-            <Badge tone="green">{Math.max(0, tasks.filter((task) => task.done).length)} / 4</Badge>
-          </div>
-          <div className="mt-3 grid gap-2 sm:grid-cols-2">
+        <details className="border-t border-[var(--line)] bg-white">
+          <summary className="flex cursor-pointer items-center justify-between gap-3 px-5 py-4 text-sm font-semibold text-[#18212f]">
+            <span>查看完整四步路径</span>
+            <Badge tone={completedTaskCount >= 4 ? "green" : "amber"}>{completedTaskCount} / 4</Badge>
+          </summary>
+          <div className="grid gap-x-4 border-t border-[var(--line)] px-5 pb-3 sm:grid-cols-2">
             {tasks.map((task, index) => (
-              <div key={task.title} className={`rounded-md border p-3 ${task.done ? "border-[#b7e4d6] bg-[#f0fbf7]" : "border-[#e4e7e2] bg-[#fafbf8]"}`}>
+              <div key={task.title} className="border-t border-[var(--line)] py-3 first:border-t-0 sm:[&:nth-child(2)]:border-t-0">
                 <div className="flex items-start gap-3">
-                  <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-md ${task.done ? "bg-[#dff2ed] text-[#0f766e]" : "bg-white text-[#667085]"}`}>{task.icon}</div>
+                  <div className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md border ${task.done ? "border-[#b7e4d6] bg-[#e8f6f2] text-[var(--accent)]" : "border-[var(--line)] bg-[var(--panel-subtle)] text-[var(--muted)]"}`}>{task.icon}</div>
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-semibold text-[#667085]">{index + 1}</span>
                       <h3 className="text-sm font-semibold text-[#18212f]">{task.title}</h3>
-                      <Badge tone={task.done ? "green" : task.tone}>{task.done ? "完成" : "下一步"}</Badge>
+                      <Badge tone={task.done ? "green" : task.tone}>{task.statusLabel ?? (task.done ? "完成" : "下一步")}</Badge>
                     </div>
                     <p className="mt-1 text-xs leading-5 text-[#667085]">{task.value}</p>
-                    <p className="mt-2 line-clamp-2 text-xs leading-5 text-[#344054]">{task.description}</p>
-                    <WorkflowTaskLink href={task.href} className="mt-3 border border-[#d9ded7] bg-white text-[#344054] hover:bg-[#eef6f3]">
+                    <WorkflowTaskLink href={task.href} className="mt-2 border border-[var(--line)] bg-white text-[var(--muted-strong)] hover:bg-[var(--panel-subtle)]">
                       {task.actionLabel}
                     </WorkflowTaskLink>
                   </div>
@@ -797,8 +916,7 @@ function KnowledgeWorkflowGuide({
               </div>
             ))}
           </div>
-        </div>
-      </div>
+        </details>
     </Panel>
   );
 }
@@ -870,24 +988,29 @@ function KnowledgeNetworkOutcomePanel({
         <div className="grid gap-3 lg:grid-cols-3">
           <NetworkOutcomeCard
             title="支撑文献"
-            badge={`${relatedPapers.length || focusedNode?.paperCount || 0} 篇`}
+            badge={`${Math.max(relatedPapers.length, focusedNode?.paperCount || 0)} 篇`}
             empty="还没有支撑文献，先去文献库搜索并关联。"
           >
             {relatedPapers.slice(0, 3).map((paper) => (
-              <Link key={paper.id} href={`/reader?paperId=${paper.id}&q=${encodeURIComponent(focusedNode?.title ?? "")}`} className="block rounded-md border border-[#e4e7e2] bg-white px-3 py-2 text-sm hover:bg-[#f8faf7]">
-                <span className="line-clamp-2 font-semibold text-[#18212f]">{paper.title}</span>
-                <span className="mt-1 block text-xs text-[#667085]">{paper.authorNames?.join("; ") || "作者待识别"}{paper.year ? ` · ${paper.year}` : ""}</span>
-              </Link>
+              <div key={paper.id} className="rounded-md border border-[#e4e7e2] bg-white px-3 py-2 text-sm">
+                <Link href={`/reader?paperId=${paper.id}&q=${encodeURIComponent(focusedNode?.title ?? "")}`} className="block hover:text-[#0f766e]">
+                  <span className="line-clamp-2 font-semibold text-[#18212f]">{paper.title}</span>
+                  <span className="mt-1 block text-xs text-[#667085]">{paper.authorNames?.join("; ") || "作者待识别"}{paper.year ? ` · ${paper.year}` : ""}</span>
+                </Link>
+                <Link href={`/papers/${paper.id}#citation-discovery`} className="mt-2 inline-flex text-xs font-semibold text-[#0f766e] hover:underline">
+                  沿这篇文献扩展引文
+                </Link>
+              </div>
             ))}
           </NetworkOutcomeCard>
 
           <NetworkOutcomeCard
             title="原文证据"
-            badge={`${relatedExcerpts.length || focusedNode?.evidenceCount || 0} 条`}
+            badge={`${Math.max(relatedExcerpts.length, focusedNode?.evidenceCount || 0)} 条`}
             empty="还没有原文证据，先去阅读页保存关键句。"
           >
             {relatedExcerpts.slice(0, 3).map((excerpt) => (
-              <Link key={excerpt.id} href={readerNodeHref(excerpt.paper?.id, excerpt.content)} className="block rounded-md border-l-4 border-[#0f766e] bg-[#f8faf7] px-3 py-2 text-sm leading-6 text-[#344054] hover:bg-[#eef8f5]">
+              <Link key={excerpt.id} href={readerNodeHref(excerpt.paper?.id, excerpt.content, excerpt.pageNumber)} className="block rounded-md border-l-4 border-[#0f766e] bg-[#f8faf7] px-3 py-2 text-sm leading-6 text-[#344054] hover:bg-[#eef8f5]">
                 <span className="line-clamp-3">{excerpt.content}</span>
                 <span className="mt-1 block text-xs text-[#667085]">{excerpt.paper?.title || "来源文献待识别"}</span>
               </Link>
@@ -896,7 +1019,7 @@ function KnowledgeNetworkOutcomePanel({
 
           <NetworkOutcomeCard
             title="相邻理论/方法"
-            badge={`${relatedNodes.length} 个`}
+            badge={`${focusedNode?.relationCount ?? relatedNodes.length} 个`}
             empty="还没有关系边。补关系后，网络才会从标签升级成研究结构。"
           >
             {relatedNodes.map((node, index) => (
@@ -971,7 +1094,7 @@ function buildKnowledgeNetworkOutcomeFocus(
 
   const paperCount = focusedNode.paperCount || focusedNode.papers?.length || 0;
   const evidenceCount = focusedNode.evidenceCount || focusedNode.excerpts?.length || 0;
-  const relationCount = (focusedNode.outgoingEdges?.length ?? 0) + (focusedNode.incomingEdges?.length ?? 0);
+  const relationCount = focusedNode.relationCount ?? (focusedNode.outgoingEdges?.length ?? 0) + (focusedNode.incomingEdges?.length ?? 0);
   const query = encodeURIComponent(focusedNode.title);
 
   if (!paperCount) {
@@ -1077,7 +1200,7 @@ function buildKnowledgeWorkflowRecommendation(
   if (stats.suggested > 0) {
     return {
       label: "先用正式网络",
-      description: `当前已有 ${visibleNodeCount} 个正式节点。待确认候选已放到后面的收件箱，不必一次清完；现在先围绕“${focusedNode.title}”核对证据、关系和写作位置。`,
+      description: `当前从 ${stats.confirmed} 个正式节点中筛出 ${visibleNodeCount} 个核心节点（按文献、原文证据和关系强度）。待确认候选和单篇线索不会占据核心图谱；现在先围绕“${focusedNode.title}”核对证据、关系和写作位置。`,
       actionLabel: "看当前节点",
       href: "#knowledge-network-main",
       tone: "green",
@@ -1103,13 +1226,13 @@ function buildKnowledgeWorkflowRecommendation(
 
 function KnowledgeResearchMap({ report, onFocusByTitle }: { report: ResearchWorkspaceReport; onFocusByTitle: (title: string) => void }) {
   return (
-    <Panel className="p-4">
+    <div className="p-4">
       <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <Badge tone={report.tone}>{report.score} 分</Badge>
             <Badge>{report.label}</Badge>
-            <Badge tone={report.opportunities.length ? "green" : "amber"}>{report.opportunities.length} 个可发展切口</Badge>
+            <Badge tone={report.opportunities.length ? "amber" : "neutral"}>{report.opportunities.length} 个待核研究切口</Badge>
           </div>
           <h2 className="mt-3 text-lg font-semibold text-[#18212f]">知识网络现在能支持什么研究？</h2>
           <p className="mt-2 max-w-4xl text-sm leading-6 text-[#667085]">{report.summary}</p>
@@ -1119,6 +1242,14 @@ function KnowledgeResearchMap({ report, onFocusByTitle }: { report: ResearchWork
           去矩阵里比较
         </Link>
       </div>
+
+      <ProgressMeter
+        value={report.score}
+        label="研究准备度"
+        tone={report.tone}
+        detail={report.nextAction}
+        className="mt-4 max-w-4xl"
+      />
 
       {(report.mentorChecklist?.length || report.writingRoutes?.length) ? (
         <div className="mt-4 grid gap-3 lg:grid-cols-[0.92fr_1.08fr]">
@@ -1198,7 +1329,7 @@ function KnowledgeResearchMap({ report, onFocusByTitle }: { report: ResearchWork
                   <Badge tone={cluster.strength >= 80 ? "green" : cluster.strength >= 55 ? "amber" : "red"}>{cluster.strength}</Badge>
                 </div>
                 <div className="mt-1 text-xs leading-5 text-[#667085]">
-                  {cluster.paperCount} 篇文献 · {cluster.evidenceCount} 条证据 · {clusterTypeLabel(cluster.type)}
+                  {cluster.paperCount} 篇候选文献 · {cluster.evidenceCount} 条节点证据 · {cluster.confirmedPaperCount ?? 0} 篇精读确认 · {clusterTypeLabel(cluster.type)}
                 </div>
                 <p className="mt-2 text-xs leading-5 text-[#667085]">{cluster.nextAction}</p>
               </button>
@@ -1234,7 +1365,7 @@ function KnowledgeResearchMap({ report, onFocusByTitle }: { report: ResearchWork
           </div>
         </div>
       </div>
-    </Panel>
+    </div>
   );
 }
 
@@ -1292,17 +1423,18 @@ function uniqueEdgeNodes(items: KnowledgeEdgeNode[]) {
   return Array.from(byKey.values());
 }
 
+function knowledgeNeighborNodes(node?: KnowledgeNode) {
+  if (!node) return [];
+  return uniqueEdgeNodes(
+    [
+      ...(node.outgoingEdges ?? []).map((edge) => ({ ...edge.targetNode, relationType: edge.relationType, description: edge.description })),
+      ...(node.incomingEdges ?? []).map((edge) => ({ ...edge.sourceNode, relationType: edge.relationType, description: edge.description })),
+    ].filter(Boolean),
+  ).filter((neighbor) => neighbor.id !== node.id);
+}
+
 function knowledgePriority(node: KnowledgeNode) {
-  const typeWeight: Record<string, number> = {
-    topic: 9,
-    theory: 8,
-    method: 7,
-    concept: 6,
-    variable: 6,
-    finding: 6,
-    data: 4,
-  };
-  return (typeWeight[node.type] ?? 3) * 10 + Math.min(node.paperCount, 5) * 3 + Math.min(node.evidenceCount, 3);
+  return knowledgeNodeSemanticPriority(node);
 }
 
 function SimilarKnowledgeNodesPanel({ groups, onFocus }: { groups: SimilarKnowledgeGroup[]; onFocus: (id: string) => void }) {
@@ -1630,10 +1762,7 @@ function KnowledgeNetwork({
 
   const relatedPapers = uniquePapersById((activeNode?.papers ?? []).map((item) => item.paper).filter(Boolean));
   const relatedExcerpts = uniqueExcerptsById((activeNode?.excerpts ?? []).map((item) => item.excerpt).filter(Boolean));
-  const neighborNodes = uniqueEdgeNodes([
-    ...(activeNode?.outgoingEdges ?? []).map((edge) => ({ ...edge.targetNode, relationType: edge.relationType, description: edge.description })),
-    ...(activeNode?.incomingEdges ?? []).map((edge) => ({ ...edge.sourceNode, relationType: edge.relationType, description: edge.description })),
-  ].filter(Boolean));
+  const neighborNodes = knowledgeNeighborNodes(activeNode);
   const networkReport = analyzeKnowledgeNetwork(networkNodes);
 
   return (
@@ -1641,23 +1770,18 @@ function KnowledgeNetwork({
       <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
         <div>
           <h2 className="text-lg font-semibold text-[#18212f]">知识网络工作台</h2>
-          <p className="mt-1 text-sm leading-6 text-[#667085]">
-            这里不只是展示节点，而是回答四个问题：这个知识点由哪些文献支撑、原文证据在哪里、它和哪些理论/方法/变量相连、能否写进综述。
-          </p>
+          <p className="mt-1 text-sm leading-6 text-[#667085]">选一个节点，先看它是什么意思、证据够不够、下一步做什么。</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2" role="group" aria-label="知识网络视图">
           <GraphScopeButton active={viewMode === "graph"} onClick={() => setViewMode("graph")}>
             图谱视图
           </GraphScopeButton>
           <GraphScopeButton active={viewMode === "list"} onClick={() => setViewMode("list")}>
             列表+详情
           </GraphScopeButton>
-          <Badge tone="green">{networkNodes.length} 个可查看节点</Badge>
+          <Badge tone="green">{networkNodes.length} 个核心节点</Badge>
         </div>
       </div>
-
-      <KnowledgeNodeTypeLegend />
-      <KnowledgeNetworkDiagnostic nodes={networkNodes} focusedNode={activeNode} neighborNodes={neighborNodes} />
 
       {viewMode === "graph" ? (
         <KnowledgeGraphPreview nodes={networkNodes} focusedNode={activeNode} neighborNodes={neighborNodes} onFocus={onFocus} onReload={onReload} />
@@ -1672,14 +1796,23 @@ function KnowledgeNetwork({
         />
       )}
 
-      {activeNode ? (
-        <FocusedNodeSummaryPanel
-          node={activeNode}
-          relatedPapers={relatedPapers}
-          relatedExcerpts={relatedExcerpts}
-          neighborNodes={neighborNodes}
-        />
-      ) : null}
+      <details className="mt-4 rounded-md border border-[#d9ded7] bg-white">
+        <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#18212f]">
+          查看节点完整解释与网络质量
+        </summary>
+        <div className="border-t border-[#e4e7e2] p-4">
+          <KnowledgeNodeTypeLegend />
+          <KnowledgeNetworkDiagnostic nodes={networkNodes} focusedNode={activeNode} neighborNodes={neighborNodes} />
+          {activeNode ? (
+            <FocusedNodeSummaryPanel
+              node={activeNode}
+              relatedPapers={relatedPapers}
+              relatedExcerpts={relatedExcerpts}
+              neighborNodes={neighborNodes}
+            />
+          ) : null}
+        </div>
+      </details>
 
       <details id="advanced-node-workbench" className="mt-4 scroll-mt-6 rounded-md border border-[#d9ded7] bg-white">
         <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#18212f]">
@@ -1724,11 +1857,11 @@ function KnowledgeNodeTypeLegend() {
     { type: "variable", title: "变量/结论", text: "指标、发现和可比较结果" },
   ];
   return (
-    <div className="mt-3 grid gap-2 text-xs leading-5 text-[#667085] md:grid-cols-4">
+    <div className="mt-3 grid grid-cols-2 gap-2 text-xs leading-5 text-[#667085] sm:grid-cols-4">
       {items.map((item) => (
         <div key={item.type} className={`rounded-md border px-3 py-2 ${graphNodeClass(item.type)}`}>
           <div className="font-semibold">{item.title}</div>
-          <p className="mt-1 opacity-80">{item.text}</p>
+          <p className="mt-1 hidden opacity-80 md:block">{item.text}</p>
         </div>
       ))}
     </div>
@@ -1776,13 +1909,32 @@ function KnowledgeNetworkDiagnostic({ nodes, focusedNode, neighborNodes }: { nod
   const confirmed = nodes.filter((node) => node.confirmedByUser).length;
   const supported = nodes.filter((node) => node.paperCount > 0).length;
   const evidenced = nodes.filter((node) => node.evidenceCount > 0).length;
-  const complete = nodes.filter((node) => node.paperCount >= 3 && node.evidenceCount > 0 && node.writingUse).length;
-  const relationCount = nodes.reduce((sum, node) => sum + (node.outgoingEdges?.length ?? 0) + (node.incomingEdges?.length ?? 0), 0);
+  const relationCount = nodes.reduce((sum, node) => sum + (node.outgoingEdges?.length ?? 0), 0);
+  const verifiedRelationCount = nodes.reduce(
+    (sum, node) =>
+      sum +
+      (node.outgoingEdges ?? []).filter(
+        (edge) => Number(edge.targetNode.sharedPaperCount ?? 0) > 0 || Number(edge.targetNode.sharedExcerptCount ?? 0) > 0,
+      ).length,
+    0,
+  );
+  const complete = nodes.filter(
+    (node) =>
+      node.paperCount >= 3 &&
+      node.evidenceCount >= 2 &&
+      Boolean(node.writingUse) &&
+      [...(node.outgoingEdges ?? []).map((edge) => edge.targetNode), ...(node.incomingEdges ?? []).map((edge) => edge.sourceNode)].some(
+        (neighbor) => Number(neighbor.sharedPaperCount ?? 0) > 0 || Number(neighbor.sharedExcerptCount ?? 0) > 0,
+      ),
+  ).length;
   const focusedPaperCount = focusedNode?.paperCount ?? 0;
   const focusedEvidenceCount = focusedNode?.evidenceCount ?? 0;
   const focusedRelationCount = neighborNodes.length;
-  const readiness = Math.min(
-    100,
+  const focusedVerifiedRelationCount = neighborNodes.filter(
+    (node) => Number(node.sharedPaperCount ?? 0) > 0 || Number(node.sharedExcerptCount ?? 0) > 0,
+  ).length;
+  const structureReadiness = Math.min(
+    96,
     Math.round(
       Math.min(30, supported * 4) +
         Math.min(28, evidenced * 5) +
@@ -1790,9 +1942,21 @@ function KnowledgeNetworkDiagnostic({ nodes, focusedNode, neighborNodes }: { nod
         Math.min(20, complete * 5),
     ),
   );
-  const canWrite = readiness >= 75 && complete > 0;
-  const tone: "green" | "amber" | "neutral" = canWrite ? "green" : readiness >= 45 ? "amber" : "neutral";
-  const title = canWrite ? "已有可进入综述的知识网络" : readiness >= 45 ? "已有雏形，但还缺证据或关系" : "现在还更像节点清单";
+  const nodeCount = Math.max(nodes.length, 1);
+  const relationDenominator = Math.max(relationCount, 1);
+  const writingReadiness = Math.min(
+    98,
+    Math.round(
+      (supported / nodeCount) * 18 +
+        (evidenced / nodeCount) * 24 +
+        (verifiedRelationCount / relationDenominator) * 26 +
+        (complete / nodeCount) * 22 +
+        (confirmed / nodeCount) * 10,
+    ),
+  );
+  const canWrite = writingReadiness >= 75 && complete > 0;
+  const tone: "green" | "amber" | "neutral" = canWrite ? "green" : structureReadiness >= 45 ? "amber" : "neutral";
+  const title = canWrite ? "已有可进入综述的知识网络" : structureReadiness >= 45 ? "网络结构已成，关系证据仍需核对" : "现在还更像节点清单";
   const focusedAdvice = !focusedNode
     ? "先选择一个节点，页面会显示它的支撑文献、原文证据和关系。"
     : !focusedPaperCount
@@ -1801,7 +1965,9 @@ function KnowledgeNetworkDiagnostic({ nodes, focusedNode, neighborNodes }: { nod
         ? `“${focusedNode.title}”已有文献，但缺原文摘录，先去阅读页保存关键句。`
         : !focusedRelationCount
           ? `“${focusedNode.title}”已有证据，但还没连到理论、方法、变量或观点。`
-          : `“${focusedNode.title}”已具备网络关系，可以进入综述素材页比较文献差异。`;
+          : !focusedVerifiedRelationCount
+            ? `“${focusedNode.title}”已有 ${focusedRelationCount} 条关系边，但没有共同文献或共同摘录，先核对关系再进入综述。`
+            : `“${focusedNode.title}”已有 ${focusedVerifiedRelationCount} 条可回溯关系，可以进入综述素材页比较文献差异。`;
   const primaryHref = !focusedNode
     ? "#confirmed-nodes"
     : !focusedPaperCount
@@ -1810,7 +1976,7 @@ function KnowledgeNetworkDiagnostic({ nodes, focusedNode, neighborNodes }: { nod
         ? focusedNode.papers?.[0]?.paper?.id
           ? `/reader?paperId=${focusedNode.papers[0].paper.id}&q=${encodeURIComponent(focusedNode.title)}`
           : `/library?q=${encodeURIComponent(focusedNode.title)}`
-        : !focusedRelationCount
+        : !focusedVerifiedRelationCount
           ? "#knowledge-network-main"
           : `/review?q=${encodeURIComponent(focusedNode.title)}`;
   const primaryLabel = !focusedNode
@@ -1819,8 +1985,8 @@ function KnowledgeNetworkDiagnostic({ nodes, focusedNode, neighborNodes }: { nod
       ? "找支撑文献"
       : !focusedEvidenceCount
         ? "去摘录证据"
-        : !focusedRelationCount
-          ? "补网络关系"
+        : !focusedVerifiedRelationCount
+          ? focusedRelationCount ? "核对关系证据" : "补网络关系"
           : "进入综述素材";
 
   return (
@@ -1828,13 +1994,14 @@ function KnowledgeNetworkDiagnostic({ nodes, focusedNode, neighborNodes }: { nod
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={tone}>{readiness} 分</Badge>
+            <Badge tone="neutral">结构覆盖 {structureReadiness}</Badge>
+            <Badge tone={tone}>可写 {writingReadiness}</Badge>
             <Badge>{title}</Badge>
             <Badge tone={complete ? "green" : "amber"}>{complete} 个可写节点</Badge>
           </div>
           <p className="mt-2 text-sm leading-6 text-[#344054]">{focusedAdvice}</p>
-          <p className="mt-1 text-xs leading-5 text-[#667085]">
-            网络成熟度按“已确认节点、支撑文献、原文摘录、关系边、写作位置”计算；没有原文摘录的节点不会被当作可靠综述结论。
+          <p className="mt-1 hidden text-xs leading-5 text-[#667085] md:block">
+            “结构覆盖”看节点和连线是否齐全，自动评估最高 96 分；“可写”只计算共同文献/共同摘录支持的关系。相邻节点自身文献再多，也不会把一条无共同来源的边判成强关系。
           </p>
         </div>
         <WorkflowTaskLink href={primaryHref} className="border border-[#0f766e] bg-[#0f766e] text-white hover:bg-[#0b5f59]">
@@ -1842,11 +2009,11 @@ function KnowledgeNetworkDiagnostic({ nodes, focusedNode, neighborNodes }: { nod
           <ArrowRight className="h-4 w-4" aria-hidden />
         </WorkflowTaskLink>
       </div>
-      <div className="mt-3 grid gap-2 md:grid-cols-5">
+      <div className="mt-3 hidden gap-2 lg:grid lg:grid-cols-5">
         <MiniStat label="正式节点" value={confirmed} />
         <MiniStat label="有文献" value={supported} />
         <MiniStat label="有证据" value={evidenced} />
-        <MiniStat label="关系边" value={relationCount} />
+        <MiniStat label="已核关系" value={`${verifiedRelationCount}/${relationCount}`} />
         <MiniStat label="可写节点" value={complete} />
       </div>
     </div>
@@ -1895,7 +2062,7 @@ function KnowledgeListDetailView({
                 <span className="line-clamp-1 text-sm font-semibold text-[#18212f]">{node.title}</span>
                 <span className={`shrink-0 rounded px-2 py-0.5 text-[11px] font-semibold ${graphNodeClass(node.type)}`}>{nodeTypeLabel(node.type)}</span>
               </span>
-              <span className="mt-1 block text-xs text-[#667085]">{node.paperCount} 文献 · {node.evidenceCount} 证据 · {(node.outgoingEdges?.length ?? 0) + (node.incomingEdges?.length ?? 0)} 关系</span>
+              <span className="mt-1 block text-xs text-[#667085]">{node.paperCount} 文献 · {node.evidenceCount} 证据 · {knowledgeNeighborNodes(node).length} 关系</span>
             </button>
           ))}
         </div>
@@ -1915,8 +2082,8 @@ function KnowledgeListDetailView({
                 <p className="mt-2 text-sm leading-6 text-[#667085]">{role.role}</p>
               </div>
               <div className="grid min-w-[320px] grid-cols-3 gap-2 text-center text-xs text-[#667085] max-lg:min-w-0">
-                <MiniStat label="文献" value={relatedPapers.length || current.paperCount} />
-                <MiniStat label="证据" value={relatedExcerpts.length || current.evidenceCount} />
+                <MiniStat label="文献" value={Math.max(relatedPapers.length, current.paperCount || 0)} />
+                <MiniStat label="证据" value={Math.max(relatedExcerpts.length, current.evidenceCount || 0)} />
                 <MiniStat label="关系" value={neighborNodes.length} />
               </div>
             </div>
@@ -1962,11 +2129,12 @@ function FocusedNodeSummaryPanel({
   const firstPaper = relatedPapers[0];
   const firstExcerpt = relatedExcerpts[0];
   const readerHref = firstExcerpt
-    ? readerNodeHref(firstExcerpt.paper?.id, firstExcerpt.content)
+    ? readerNodeHref(firstExcerpt.paper?.id, firstExcerpt.content, firstExcerpt.pageNumber)
     : firstPaper
       ? `/reader?paperId=${firstPaper.id}&q=${encodeURIComponent(node.title)}`
       : `/library?q=${encodeURIComponent(node.title)}`;
   const relationText = neighborNodes.slice(0, 4).map((item) => `${item.title}（${nodeTypeLabel(item.type)}）`).join("、") || "还没有关系边";
+  const readyForReview = Math.max(relatedPapers.length, node.paperCount || 0) >= 2 && Math.max(relatedExcerpts.length, node.evidenceCount || 0) >= 1;
   const evidenceText = relatedExcerpts[0]?.content
     ? cleanNodeMaterialText(relatedExcerpts[0].content, 220)
     : relatedPapers.length
@@ -1989,70 +2157,71 @@ function FocusedNodeSummaryPanel({
         </div>
         <div className="grid min-w-[360px] grid-cols-4 gap-2 text-center text-xs text-[#667085] max-xl:min-w-0">
           <MiniStat label="成熟度" value={strength.score} />
-          <MiniStat label="文献" value={relatedPapers.length || node.paperCount} />
-          <MiniStat label="证据" value={relatedExcerpts.length || node.evidenceCount} />
+          <MiniStat label="文献" value={Math.max(relatedPapers.length, node.paperCount || 0)} />
+          <MiniStat label="证据" value={Math.max(relatedExcerpts.length, node.evidenceCount || 0)} />
           <MiniStat label="关系" value={neighborNodes.length} />
         </div>
       </div>
 
-      <div className="mt-4 grid gap-3 lg:grid-cols-[1.05fr_0.95fr]">
-        <div className="rounded-md border border-[#d7eee7] bg-white p-4">
-          <div className="text-xs font-semibold text-[#0f766e]">1. AI 学术判断</div>
-          <p className="mt-2 text-sm leading-7 text-[#344054]">{profile.academicJudgment}</p>
-          <div className="mt-3 rounded-md border border-[#e4e7e2] bg-[#fafbf8] p-3 text-sm leading-6 text-[#344054]">
-            <span className="font-semibold text-[#18212f]">可写入位置：</span>
-            {node.writingUse || profile.writingUse}。{profile.writeDecision}
-          </div>
-        </div>
-
-        <div className="rounded-md border border-[#d9ded7] bg-white p-4">
-          <div className="text-xs font-semibold text-[#667085]">2. 证据从哪里来</div>
-          <p className="mt-2 text-sm leading-7 text-[#344054]">{evidenceText}</p>
-          <div className="mt-3 space-y-2">
-            {relatedPapers.slice(0, 3).map((paper) => (
-              <Link key={paper.id} href={`/reader?paperId=${paper.id}&q=${encodeURIComponent(node.title)}`} className="block rounded-md border border-[#e4e7e2] bg-[#fafbf8] px-3 py-2 text-xs leading-5 text-[#475467] hover:bg-[#eef8f5]">
-                <span className="line-clamp-1 font-semibold text-[#18212f]">{paper.title}</span>
-                <span>{paper.authorNames?.join("; ") || "作者待识别"}{paper.year ? ` · ${paper.year}` : ""}</span>
-              </Link>
-            ))}
-          </div>
-        </div>
-
-        <div className="rounded-md border border-[#d9ded7] bg-white p-4">
-          <div className="text-xs font-semibold text-[#667085]">3. 关系网络怎么理解</div>
-          <p className="mt-2 text-sm leading-7 text-[#344054]">
-            {neighborNodes.length
-              ? `它目前连接到：${relationText}。这些关系决定它更适合放在理论机制、方法比较、结论比较还是研究空白中。`
-              : "它还没有连接到理论、方法、变量或结论，所以现在更像一个孤立标签。"}
-          </p>
-          <p className="mt-3 rounded-md border border-[#e4e7e2] bg-[#fafbf8] p-3 text-sm leading-6 text-[#667085]">
-            下一步：{strength.nextAction}
-          </p>
-        </div>
-
-        <div className="rounded-md border border-[#cfe5df] bg-[#f0fbf6] p-4">
-          <div className="text-xs font-semibold text-[#0f766e]">4. 可以怎么用</div>
-          <p className="mt-2 line-clamp-5 text-sm leading-7 text-[#344054]">{material.paragraph}</p>
-          <p className="mt-3 text-xs leading-5 text-[#92400e]">
-            这是可编辑素材草稿，不会替你生成新引用；正式写作前要回原文核对语境、页码和引用格式。
-          </p>
-        </div>
+      <div className="mt-4 border-l-2 border-[#0f766e] bg-white px-4 py-3">
+        <div className="text-xs font-semibold text-[#0f766e]">AI 学术判断</div>
+        <p className="mt-2 text-sm leading-7 text-[#344054]">{profile.academicJudgment}</p>
+        <p className="mt-2 text-sm leading-6 text-[#667085]">
+          <span className="font-semibold text-[#18212f]">可写入位置：</span>
+          {node.writingUse || profile.writingUse}。{profile.writeDecision}
+        </p>
       </div>
+
+      <p className="mt-3 text-sm leading-6 text-[#667085]">
+        <span className="font-semibold text-[#18212f]">下一步：</span>{strength.nextAction}
+      </p>
 
       <div className="mt-4 flex flex-wrap gap-2">
-        <Link href={readerHref} className="inline-flex min-h-10 items-center justify-center rounded-md border border-[#0f766e] bg-[#0f766e] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0b5f59]">
-          {relatedPapers.length || relatedExcerpts.length ? "打开原文核对" : "寻找支撑文献"}
+        <Link href={readyForReview ? `/review?q=${encodeURIComponent(node.title)}` : readerHref} className="inline-flex min-h-10 items-center justify-center rounded-md border border-[#0f766e] bg-[#0f766e] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0b5f59]">
+          {readyForReview ? "进入综述比较" : relatedPapers.length || relatedExcerpts.length ? "打开原文核对" : "寻找支撑文献"}
         </Link>
-        <Link href={`/evidence?topic=${encodeURIComponent(node.title)}`} className="inline-flex min-h-10 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-4 py-2 text-sm font-semibold text-[#344054] hover:bg-[#eef6f3]">
-          整理证据链
+        <Link href={readyForReview ? readerHref : `/review?q=${encodeURIComponent(node.title)}`} className="inline-flex min-h-10 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-4 py-2 text-sm font-semibold text-[#344054] hover:bg-[#eef6f3]">
+          {readyForReview ? "回原文核对" : "查看综述准备度"}
         </Link>
-        <Link href={`/review?q=${encodeURIComponent(node.title)}`} className="inline-flex min-h-10 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-4 py-2 text-sm font-semibold text-[#344054] hover:bg-[#eef6f3]">
-          进入综述矩阵
-        </Link>
-        <a href="#advanced-node-workbench" className="inline-flex min-h-10 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-4 py-2 text-sm font-semibold text-[#344054] hover:bg-[#eef6f3]">
-          打开高级整理
-        </a>
       </div>
+
+      <details className="group mt-4 border-t border-[#d9ded7] pt-3">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-sm font-semibold text-[#344054]">
+          <span>查看完整依据与写作素材</span>
+          <span className="text-xs font-normal text-[#667085]">{Math.max(relatedPapers.length, node.paperCount || 0)} 篇文献 · {Math.max(relatedExcerpts.length, node.evidenceCount || 0)} 条证据 · {neighborNodes.length} 条关系</span>
+        </summary>
+        <div className="mt-3 grid border-y border-[#e4e7e2] bg-white lg:grid-cols-3 lg:divide-x lg:divide-[#e4e7e2]">
+          <section className="p-4">
+            <div className="text-xs font-semibold text-[#667085]">原文依据</div>
+            <p className="mt-2 text-sm leading-7 text-[#344054]">{evidenceText}</p>
+            <div className="mt-3 space-y-2">
+              {relatedPapers.slice(0, 3).map((paper) => (
+                <Link key={paper.id} href={`/reader?paperId=${paper.id}&q=${encodeURIComponent(node.title)}`} className="block border-l-2 border-[#cfe5df] px-3 py-1 text-xs leading-5 text-[#475467] hover:bg-[#eef8f5]">
+                  <span className="line-clamp-1 font-semibold text-[#18212f]">{paper.title}</span>
+                  <span>{paper.authorNames?.join("; ") || "作者待识别"}{paper.year ? ` · ${paper.year}` : ""}</span>
+                </Link>
+              ))}
+            </div>
+          </section>
+          <section className="border-t border-[#e4e7e2] p-4 lg:border-t-0">
+            <div className="text-xs font-semibold text-[#667085]">关系解释</div>
+            <p className="mt-2 text-sm leading-7 text-[#344054]">
+              {neighborNodes.length
+                ? `它目前连接到：${relationText}。这些关系决定它更适合放在理论机制、方法比较、结论比较还是研究空白中。`
+                : "它还没有连接到理论、方法、变量或结论，所以现在更像一个孤立标签。"}
+            </p>
+          </section>
+          <section className="border-t border-[#e4e7e2] p-4 lg:border-t-0">
+            <div className="text-xs font-semibold text-[#0f766e]">可写素材</div>
+            <p className="mt-2 line-clamp-5 text-sm leading-7 text-[#344054]">{material.paragraph}</p>
+            <p className="mt-3 text-xs leading-5 text-[#92400e]">这是可编辑草稿，正式写作前仍需核对原文、页码和引用格式。</p>
+          </section>
+        </div>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <Link href={`/evidence?topic=${encodeURIComponent(node.title)}`} className="inline-flex min-h-9 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-3 py-1.5 text-sm font-semibold text-[#344054] hover:bg-[#eef6f3]">整理证据链</Link>
+          <a href="#advanced-node-workbench" className="inline-flex min-h-9 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-3 py-1.5 text-sm font-semibold text-[#344054] hover:bg-[#eef6f3]">打开高级整理</a>
+        </div>
+      </details>
     </div>
   );
 }
@@ -2084,7 +2253,7 @@ function KnowledgeNodeWorkspace({
   const setMode = (nextMode: NodeWorkspaceMode) => setModeState({ nodeId: node.id, mode: nextMode });
   const modes: Array<{ value: NodeWorkspaceMode; title: string; description: string; badge: string }> = [
     { value: "overview", title: "先看概览", description: "判断这个节点有没有研究价值", badge: `${strength.score} 分` },
-    { value: "evidence", title: "查证据", description: "看支撑文献和原文摘录", badge: `${relatedExcerpts.length || node.evidenceCount} 条` },
+    { value: "evidence", title: "查证据", description: "看支撑文献和原文摘录", badge: `${Math.max(relatedExcerpts.length, node.evidenceCount || 0)} 条` },
     { value: "relation", title: "看关系", description: "理解它连接哪些理论、方法和观点", badge: `${neighborNodes.length} 个` },
     { value: "writing", title: "写作素材", description: "整理成可复核的综述草稿", badge: strength.score >= 82 ? "可写" : "待补" },
   ];
@@ -2104,8 +2273,8 @@ function KnowledgeNodeWorkspace({
           </p>
         </div>
         <div className="grid min-w-[320px] grid-cols-3 gap-2 text-center text-xs text-[#667085] max-xl:min-w-0">
-          <MiniStat label="文献" value={relatedPapers.length || node.paperCount} />
-          <MiniStat label="证据" value={relatedExcerpts.length || node.evidenceCount} />
+          <MiniStat label="文献" value={Math.max(relatedPapers.length, node.paperCount || 0)} />
+          <MiniStat label="证据" value={Math.max(relatedExcerpts.length, node.evidenceCount || 0)} />
           <MiniStat label="关系" value={neighborNodes.length} />
         </div>
       </div>
@@ -2231,13 +2400,13 @@ function NodeCommandStrip({
   const firstPaper = relatedPapers[0];
   const firstExcerpt = relatedExcerpts[0];
   const gateItems = [
-    { label: "文献支撑", ok: relatedPapers.length > 0 || node.paperCount > 0, value: `${relatedPapers.length || node.paperCount} 篇` },
-    { label: "原文证据", ok: relatedExcerpts.length > 0 || node.evidenceCount > 0, value: `${relatedExcerpts.length || node.evidenceCount} 条` },
+    { label: "文献支撑", ok: relatedPapers.length > 0 || node.paperCount > 0, value: `${Math.max(relatedPapers.length, node.paperCount || 0)} 篇` },
+    { label: "原文证据", ok: relatedExcerpts.length > 0 || node.evidenceCount > 0, value: `${Math.max(relatedExcerpts.length, node.evidenceCount || 0)} 条` },
     { label: "网络关系", ok: neighborNodes.length > 0, value: `${neighborNodes.length} 条` },
     { label: "写作位置", ok: Boolean(node.writingUse), value: node.writingUse || "待定" },
   ];
   const readerHref = firstExcerpt
-    ? readerNodeHref(firstExcerpt.paper?.id, firstExcerpt.content)
+    ? readerNodeHref(firstExcerpt.paper?.id, firstExcerpt.content, firstExcerpt.pageNumber)
     : firstPaper
       ? `/reader?paperId=${firstPaper.id}&q=${encodeURIComponent(node.title)}`
       : `/library?q=${encodeURIComponent(node.title)}`;
@@ -2315,6 +2484,7 @@ function GapNodeMissionPanel({
   const hasQuestion = Boolean((node.researchQuestion || node.description || node.title).trim());
   const firstPaper = relatedPapers[0];
   const canWrite = hasQuestion && supportCount >= 2 && evidenceCount >= 1 && relationCount >= 1;
+  const gapProgress = [hasQuestion, supportCount >= 2, evidenceCount >= 1, relationCount >= 1].filter(Boolean).length * 25;
   const question = node.researchQuestion || node.description || node.title;
 
   return (
@@ -2337,6 +2507,14 @@ function GapNodeMissionPanel({
           去综述里比较
         </Link>
       </div>
+
+      <ProgressMeter
+        value={gapProgress}
+        label="研究空白论证完成度"
+        tone={canWrite ? "green" : gapProgress >= 50 ? "amber" : "red"}
+        detail="按问题是否清楚、是否有至少两篇支撑文献、是否有原文证据、是否连接理论或方法四项计算。"
+        className="mt-4"
+      />
 
       <div className="mt-4 grid gap-3 md:grid-cols-4">
         <CompletionGate label="问题是否清楚" ok={hasQuestion} value={hasQuestion ? "已有候选问题" : "需要补问题"} />
@@ -2402,7 +2580,7 @@ function NodeEvidenceVault({
 
       <NetworkColumn title="原文证据与相邻节点" empty="还没有原文证据。去阅读页选中关键句并保存为摘录，证据会自动出现在这里。">
         {relatedExcerpts.slice(0, 4).map((excerpt) => (
-          <Link key={excerpt.id} href={readerNodeHref(excerpt.paper?.id, excerpt.content)} className="block rounded-md border-l-4 border-[#0f766e] bg-[#f8faf7] px-3 py-2 text-sm leading-6 text-[#344054] hover:bg-[#eef8f5]">
+          <Link key={excerpt.id} href={readerNodeHref(excerpt.paper?.id, excerpt.content, excerpt.pageNumber)} className="block rounded-md border-l-4 border-[#0f766e] bg-[#f8faf7] px-3 py-2 text-sm leading-6 text-[#344054] hover:bg-[#eef8f5]">
             <span className="line-clamp-4">{excerpt.content}</span>
             <span className="mt-1 block text-xs text-[#667085]">{excerpt.paper?.title}</span>
           </Link>
@@ -2459,8 +2637,8 @@ function NodeOverviewPanel({
         <div className="rounded-md border border-[#d9ded7] bg-white p-4">
           <div className="text-sm font-semibold text-[#18212f]">证据状态</div>
           <div className="mt-3 grid grid-cols-3 gap-2 text-center text-xs text-[#667085]">
-            <MiniStat label="支撑文献" value={relatedPapers.length || node.paperCount} />
-            <MiniStat label="原文摘录" value={relatedExcerpts.length || node.evidenceCount} />
+            <MiniStat label="支撑文献" value={Math.max(relatedPapers.length, node.paperCount || 0)} />
+            <MiniStat label="原文摘录" value={Math.max(relatedExcerpts.length, node.evidenceCount || 0)} />
             <MiniStat label="相邻关系" value={neighborNodes.length} />
           </div>
           <p className="mt-3 text-sm leading-6 text-[#667085]">{profile.evidenceJudgment}</p>
@@ -2632,7 +2810,8 @@ function NodeWritingStudio({
   const [message, setMessage] = useState("");
   const paperCount = Math.max(relatedPapers.length, node.paperCount || 0);
   const excerptCount = Math.max(relatedExcerpts.length, node.evidenceCount || 0);
-  const canComplete = paperCount > 0 && excerptCount > 0 && neighborNodes.length > 0;
+  const verifiedNeighborCount = neighborNodes.filter(isRelationEvidenceBacked).length;
+  const canComplete = paperCount > 0 && excerptCount > 0 && verifiedNeighborCount > 0;
 
   async function completeNode() {
     if (!canComplete) {
@@ -2698,7 +2877,7 @@ function NodeWritingStudio({
           <div className="mt-3 grid gap-2 md:grid-cols-4">
             <CompletionGate label="支撑文献" ok={paperCount > 0} value={`${paperCount} 篇`} />
             <CompletionGate label="原文证据" ok={excerptCount > 0} value={`${excerptCount} 条`} />
-            <CompletionGate label="网络关系" ok={neighborNodes.length > 0} value={`${neighborNodes.length} 条`} />
+            <CompletionGate label="已核关系" ok={verifiedNeighborCount > 0} value={`${verifiedNeighborCount}/${neighborNodes.length} 条`} />
             <CompletionGate label="写作位置" ok={Boolean(node.writingUse || profile.writingUse)} value={node.writingUse || profile.writingUse} />
           </div>
           {message ? <p className="mt-3 text-sm leading-6 text-[#0f766e]">{message}</p> : null}
@@ -2734,6 +2913,7 @@ function buildCleanNodeProfile(
 ) {
   const paperCount = Math.max(relatedPapers.length, node.paperCount || 0);
   const excerptCount = Math.max(relatedExcerpts.length, node.evidenceCount || 0);
+  const verifiedNeighbors = neighborNodes.filter(isRelationEvidenceBacked);
   const typeMap: Record<string, { roleLabel: string; question: string; use: string; writingUse: string }> = {
     topic: { roleLabel: "研究主题", question: `围绕“${node.title}”，现有文献主要在回答什么问题？`, use: "适合用来组织一个综述小节，承接理论、方法、结论和研究空白。", writingUse: "文献综述/引言" },
     theory: { roleLabel: "理论机制", question: `“${node.title}”如何解释研究现象？`, use: "适合放在理论基础或机制分析中，用来说明为什么会发生、通过什么路径发生。", writingUse: "理论基础/机制分析" },
@@ -2743,7 +2923,7 @@ function buildCleanNodeProfile(
     gap: { roleLabel: "研究空白", question: `“${node.title}”是否能发展成新的研究切口？`, use: "适合用于问题提出和未来方向，但需要明确已有文献没有解决什么。", writingUse: "研究空白/未来方向" },
   };
   const base = typeMap[node.type] ?? { roleLabel: nodeTypeLabel(node.type), question: `“${node.title}”在当前文献网络中承担什么作用？`, use: "适合作为知识线索继续补充证据、文献和相邻关系。", writingUse: node.writingUse || "文献综述" };
-  const enough = paperCount >= 3 && excerptCount >= 1;
+  const enough = paperCount >= 3 && excerptCount >= 1 && verifiedNeighbors.length > 0;
   const writeDecision = enough
     ? `可以作为“${base.writingUse}”的候选素材，但正式写入前仍需核对原文语境。`
     : paperCount && excerptCount
@@ -2752,13 +2932,15 @@ function buildCleanNodeProfile(
   const evidenceJudgment = paperCount
     ? `已有 ${paperCount} 篇支撑文献、${excerptCount} 条原文摘录。${excerptCount ? "证据可以回到原文核对。" : "还缺原文句级证据。"}`
     : "还没有支撑文献，当前节点只是待验证线索。";
-  const academicJudgment = buildNodeAcademicJudgment({ node, roleLabel: base.roleLabel, paperCount, excerptCount, neighborCount: neighborNodes.length, writingUse: base.writingUse });
+  const academicJudgment = buildNodeAcademicJudgment({ node, roleLabel: base.roleLabel, paperCount, excerptCount, neighborCount: verifiedNeighbors.length, writingUse: base.writingUse });
   const nextAction = !paperCount
     ? "先在文献库中查找并关联至少一篇支撑文献。"
     : !excerptCount
       ? "打开支撑文献，选中能证明该节点的关键原文句并保存为摘录。"
-      : neighborNodes.length < 2
-        ? "继续补充它与理论、方法、变量、观点或研究空白之间的关系。"
+      : verifiedNeighbors.length < 1
+        ? neighborNodes.length
+          ? "已有关系标签，但缺少共同文献或共同摘录。先核对关系证据。"
+          : "继续补充它与理论、方法、变量、观点或研究空白之间的关系。"
         : "可以进入综述素材视图，把它整理成可复核段落。";
   return { ...base, academicUse: base.use, academicJudgment, writeDecision, evidenceJudgment, nextAction };
 }
@@ -2788,16 +2970,17 @@ function buildCleanNodeChecklist(
 ): NodeChecklistItem[] {
   const paperCount = Math.max(relatedPapers.length, node.paperCount || 0);
   const excerptCount = Math.max(relatedExcerpts.length, node.evidenceCount || 0);
+  const verifiedNeighborCount = neighborNodes.filter(isRelationEvidenceBacked).length;
   const firstPaper = relatedPapers[0];
   const firstExcerpt = relatedExcerpts[0];
-  const readerHref = firstExcerpt ? readerNodeHref(firstExcerpt.paper?.id, firstExcerpt.content) : firstPaper ? `/reader?paperId=${firstPaper.id}&q=${encodeURIComponent(node.title)}` : `/library?q=${encodeURIComponent(node.title)}`;
+  const readerHref = firstExcerpt ? readerNodeHref(firstExcerpt.paper?.id, firstExcerpt.content, firstExcerpt.pageNumber) : firstPaper ? `/reader?paperId=${firstPaper.id}&q=${encodeURIComponent(node.title)}` : `/library?q=${encodeURIComponent(node.title)}`;
   return [
     { title: "有支撑文献", status: paperCount ? "通过" : "待补", done: paperCount > 0, tone: paperCount ? "green" : "amber", text: paperCount ? `已有 ${paperCount} 篇文献支撑。` : "还没有文献支撑，不能进入正式材料。", href: `/library?q=${encodeURIComponent(node.title)}`, actionLabel: paperCount ? "查看文献" : "找文献" },
     { title: "有原文证据", status: excerptCount ? "通过" : "待补", done: excerptCount > 0, tone: excerptCount ? "green" : "amber", text: excerptCount ? `已有 ${excerptCount} 条摘录可回到原文。` : "缺少句级证据，容易变成空泛概括。", href: readerHref, actionLabel: excerptCount ? "核对证据" : "去摘录" },
-    { title: "有网络关系", status: neighborNodes.length ? "通过" : "待补", done: neighborNodes.length > 0, tone: neighborNodes.length ? "green" : "amber", text: neighborNodes.length ? `已连接 ${neighborNodes.length} 个相邻节点。` : "还没有连接理论、方法、变量或观点。", href: `/knowledge?q=${encodeURIComponent(node.title)}`, actionLabel: "看关系" },
+    { title: "有网络关系", status: verifiedNeighborCount ? "通过" : neighborNodes.length ? "待核" : "待补", done: verifiedNeighborCount > 0, tone: verifiedNeighborCount ? "green" : "amber", text: verifiedNeighborCount ? `${verifiedNeighborCount}/${neighborNodes.length} 条关系有共同文献或共同摘录。` : neighborNodes.length ? `已有 ${neighborNodes.length} 条关系标签，但尚无共同来源。` : "还没有连接理论、方法、变量或观点。", href: `/knowledge?q=${encodeURIComponent(node.title)}`, actionLabel: "看关系" },
     { title: "有交叉验证", status: paperCount >= 3 ? "通过" : "继续补", done: paperCount >= 3, tone: paperCount >= 3 ? "green" : "amber", text: paperCount >= 3 ? "已有多篇文献，可比较共识和分歧。" : "文献数量不足，暂不宜写成领域共识。", href: `/library?q=${encodeURIComponent(node.title)}`, actionLabel: "补文献" },
     { title: "可写入位置明确", status: node.writingUse ? "通过" : "待标注", done: Boolean(node.writingUse), tone: node.writingUse ? "green" : "amber", text: node.writingUse ? `适合放在：${node.writingUse}` : "还未标明适合引言、综述、理论机制还是讨论。", href: `/evidence?topic=${encodeURIComponent(node.title)}`, actionLabel: "去标注" },
-    { title: "可进入综述", status: paperCount >= 3 && excerptCount > 0 && neighborNodes.length > 0 ? "可用" : "候选", done: paperCount >= 3 && excerptCount > 0 && neighborNodes.length > 0, tone: paperCount >= 3 && excerptCount > 0 && neighborNodes.length > 0 ? "green" : "amber", text: "同时满足文献、证据和关系后，才适合进入正式综述素材。", href: "/review", actionLabel: "去综述" },
+    { title: "可进入综述", status: paperCount >= 3 && excerptCount > 0 && verifiedNeighborCount > 0 ? "可用" : "候选", done: paperCount >= 3 && excerptCount > 0 && verifiedNeighborCount > 0, tone: paperCount >= 3 && excerptCount > 0 && verifiedNeighborCount > 0 ? "green" : "amber", text: "同时满足多篇文献、原文证据和至少一条有共同来源的关系后，才适合进入正式综述素材。", href: "/review", actionLabel: "去综述" },
   ];
 }
 
@@ -2825,13 +3008,18 @@ function buildCleanWritingMaterial(
     .slice(0, 2)
     .map((excerpt) => cleanNodeMaterialText(excerpt.content, 160))
     .join("；") || "待从阅读页保存原文摘录";
-  const relationText = neighborNodes.slice(0, 4).map((item) => item.title).join("、") || "待补充相邻理论、方法或观点";
+  const verifiedNeighbors = neighborNodes.filter(isRelationEvidenceBacked);
+  const relationText = verifiedNeighbors.length
+    ? verifiedNeighbors.slice(0, 4).map((item) => `${item.title}（${Number(item.sharedExcerptCount ?? 0) ? `${item.sharedExcerptCount} 条共同摘录` : `${item.sharedPaperCount} 篇共同文献`}）`).join("、")
+    : neighborNodes.length
+      ? `已有 ${neighborNodes.length} 条待核关系，但尚未找到共同文献或共同摘录`
+      : "待补充相邻理论、方法或观点";
   const paragraph = buildNodeReviewParagraph({ node, profile, paperText, evidenceText, relationText, relatedPapers, relatedExcerpts, neighborNodes });
   const cards = [
     { title: "1. 学术判断", badge: profile.roleLabel, tone: "green" as const, text: profile.academicJudgment },
     { title: "2. 证据来源", badge: relatedExcerpts.length ? "可追溯" : "待补证据", tone: relatedExcerpts.length ? ("green" as const) : ("amber" as const), text: evidenceText },
-    { title: "3. 关系解释", badge: neighborNodes.length ? "已连接" : "待连接", tone: neighborNodes.length ? ("green" as const) : ("amber" as const), text: relationText },
-    { title: "4. 写作边界", badge: relatedPapers.length >= 3 && relatedExcerpts.length ? "可写" : "候选", tone: relatedPapers.length >= 3 && relatedExcerpts.length ? ("green" as const) : ("amber" as const), text: profile.writeDecision },
+    { title: "3. 关系解释", badge: verifiedNeighbors.length ? "来源可回溯" : neighborNodes.length ? "关系待核" : "待连接", tone: verifiedNeighbors.length ? ("green" as const) : ("amber" as const), text: relationText },
+    { title: "4. 写作边界", badge: relatedPapers.length >= 3 && relatedExcerpts.length && verifiedNeighbors.length ? "可写" : "候选", tone: relatedPapers.length >= 3 && relatedExcerpts.length && verifiedNeighbors.length ? ("green" as const) : ("amber" as const), text: profile.writeDecision },
   ];
   return {
     cards,
@@ -2859,7 +3047,7 @@ function buildNodeReviewParagraph({
   relatedExcerpts: Array<Excerpt & { paper: Paper }>;
   neighborNodes: KnowledgeEdgeNode[];
 }) {
-  if (relatedPapers.length >= 3 && relatedExcerpts.length > 0 && neighborNodes.length > 0) {
+  if (relatedPapers.length >= 3 && relatedExcerpts.length > 0 && neighborNodes.some(isRelationEvidenceBacked)) {
     return `围绕“${node.title}”，当前文献网络已经可以形成一个可复核的综述单元。首先，${paperText}等文献共同支撑这一${profile.roleLabel}，说明它不是孤立标签；其次，已有原文证据可回到文献核对，例如：${evidenceText}；再次，它还与${relationText}等相邻节点发生关系，适合进一步比较理论解释、方法证据或变量设定。正式写作时，可以把它放入${node.writingUse || profile.writingUse}，但仍需逐条核对页码和语境。`;
   }
   if (relatedPapers.length >= 3) {
@@ -2892,9 +3080,7 @@ function KnowledgeGraphPreview({
   const scopeNodes =
     scope === "related"
       ? [...neighborNodes, ...rankedNodes.filter((node) => node.paperCount || node.evidenceCount)]
-      : scope === "strong"
-        ? rankedNodes.filter((node) => node.paperCount >= 3 || node.evidenceCount > 0)
-        : rankedNodes;
+      : rankedNodes;
   const ringNodes = uniqueGraphNodes(scopeNodes).slice(0, scope === "all" ? 10 : 6) as GraphNodeLike[];
   const selectedNode = ringNodes.find((node) => node.id === selectedNodeId) ?? ringNodes[0];
   const graphStats = buildGraphMapStats(center, ringNodes);
@@ -2915,37 +3101,26 @@ function KnowledgeGraphPreview({
     <div className="mt-4 rounded-md border border-[#d9ded7] bg-[#fbfcf9] p-4">
       <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
         <div>
-          <div className="text-sm font-semibold text-[#18212f]">网络预览</div>
-          <p className="mt-1 text-sm leading-6 text-[#667085]">中间是当前知识点，四周是可继续确认、补证据或合并观点的相邻节点。点击节点可切换查看。</p>
+          <div className="text-sm font-semibold text-[#18212f]">当前节点的核心关联</div>
+          <p className="mt-1 text-sm leading-6 text-[#667085]">点一个相邻节点，右侧只解释关系、依据和下一步。</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <GraphScopeButton active={scope === "related"} onClick={() => setScope("related")}>
-            关联优先
-          </GraphScopeButton>
-          <GraphScopeButton active={scope === "strong"} onClick={() => setScope("strong")}>
-            高频证据
+            核心关系
           </GraphScopeButton>
           <GraphScopeButton active={scope === "all"} onClick={() => setScope("all")}>
-            全部节点
+            显示更多
           </GraphScopeButton>
-          <Badge tone="amber">{ringNodes.length ? `${ringNodes.length} 个节点` : "等待补关联"}</Badge>
         </div>
       </div>
 
-      <div className="mt-3 grid gap-2 md:grid-cols-4">
-        <MiniStat label="强关系" value={graphStats.strong} />
-        <MiniStat label="可写节点" value={graphStats.writable} />
-        <MiniStat label="待补证据" value={graphStats.needEvidence} />
-        <MiniStat label="当前视图" value={ringNodes.length} />
-      </div>
-
       <div className="mt-3 grid gap-3 xl:grid-cols-[minmax(0,1.45fr)_380px]">
-      <div className="relative min-h-[420px] overflow-hidden rounded-md border border-[#e4e7e2] bg-white">
+      <div className="relative min-h-[360px] overflow-hidden rounded-md border border-[#e4e7e2] bg-white sm:min-h-[420px]">
         <svg className="absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden>
           {ringNodes.map((node, index) => {
             const point = points[index] ?? points[0];
-            const strength = graphRelationStrength(node);
-            return <line key={node.id} x1="50" y1="50" x2={point.x} y2={point.y} stroke={strength.stroke} strokeWidth={strength.strokeWidth} strokeDasharray={visibleIds.has(node.id) ? "0" : "2 2"} />;
+            const strength = graphRelationStrength(center, node);
+            return <line key={node.id} x1="50" y1="50" x2={point.x} y2={point.y} stroke={strength.stroke} strokeWidth={strength.strokeWidth} strokeDasharray={strength.level === "strong" || strength.level === "medium" ? "0" : "2 2"} />;
           })}
         </svg>
 
@@ -2964,7 +3139,7 @@ function KnowledgeGraphPreview({
         {ringNodes.map((node, index) => {
           const point = points[index] ?? points[0];
           const clickable = visibleIds.has(node.id);
-          const strength = graphRelationStrength(node);
+          const strength = graphRelationStrength(center, node);
           return (
             <button
               key={node.id}
@@ -3000,11 +3175,21 @@ function KnowledgeGraphPreview({
       </div>
       <GraphMapInsightPanel center={center} selectedNode={selectedNode} onFocus={onFocus} onReload={onReload} />
       </div>
-      <div className="mt-3 grid gap-2 text-xs leading-5 text-[#667085] md:grid-cols-3">
-        <GraphLegend tone="strong" title="强关系" text="多篇文献或多条证据支撑，可优先进入综述结构。" />
-        <GraphLegend tone="medium" title="中关系" text="已有文献或证据，但还需要补页码、摘录或交叉文献。" />
-        <GraphLegend tone="weak" title="待补证据" text="目前更像候选线索，不建议直接写成论文判断。" />
-      </div>
+      <details className="mt-3 rounded-md border border-[#e4e7e2] bg-white px-3 py-2">
+        <summary className="cursor-pointer text-xs font-semibold text-[#344054]">需要时查看关系线规则与网络统计</summary>
+        <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <MiniStat label="强关系" value={graphStats.strong} />
+          <MiniStat label="可写节点" value={graphStats.writable} />
+          <MiniStat label="待补证据" value={graphStats.needEvidence} />
+          <MiniStat label="当前视图" value={ringNodes.length} />
+        </div>
+        <div className="mt-2 grid gap-2 text-xs leading-5 text-[#667085] md:grid-cols-2 xl:grid-cols-4">
+          <GraphLegend tone="strong" title="共同证据强" text="至少 2 条共同原文，或 1 条共同原文加 2 篇共同文献，可优先进入综述比较。" />
+          <GraphLegend tone="medium" title="有共同原文" text="已有 1 条原文同时连接两个节点，但还要补第二来源判断是否稳定。" />
+          <GraphLegend tone="weak" title="仅有共同文献" text="文献同时提到两个节点，不等于已经论证两者关系；需要补关系原句。" />
+          <GraphLegend tone="weak" title="已连待核/候选" text="只有关系标签或相似主题，没有共同来源，不建议直接写成论文判断。" />
+        </div>
+      </details>
     </div>
   );
 }
@@ -3035,6 +3220,17 @@ function GraphMapInsightPanel({
 
   const insight = buildGraphNodeInsight(center, selectedNode);
   const firstPaperId = selectedNode.papers?.[0]?.paper?.id;
+  const selectedPaperCount = Number(selectedNode.paperCount ?? 0);
+  const primaryHref = insight.tone === "green"
+    ? `/review?q=${encodeURIComponent(selectedNode.title)}`
+    : firstPaperId
+      ? `/reader?paperId=${firstPaperId}&q=${encodeURIComponent(selectedNode.title)}`
+      : `/library?q=${encodeURIComponent(selectedNode.title)}`;
+  const primaryLabel = insight.tone === "green"
+    ? "放入综述比较"
+    : selectedPaperCount > 0
+      ? "查看支撑文献"
+      : "寻找支撑文献";
 
   async function adoptRelation(relationType: string) {
     if (!selectedNode) return;
@@ -3065,18 +3261,23 @@ function GraphMapInsightPanel({
         {selectedNode.relationType ? <Badge tone="green">{relationTypeLabel(selectedNode.relationType)}</Badge> : <Badge tone="amber">待确认关系</Badge>}
       </div>
       <h4 className="mt-3 text-lg font-semibold leading-7 text-[#18212f]">{selectedNode.title}</h4>
-      <p className="mt-2 text-sm leading-6 text-[#667085]">{insight.summary}</p>
 
       <div className="mt-4 space-y-3">
-        <InsightBlock title="1. 这条线代表什么" text={insight.relationText} />
-        <InsightBlock title="2. 证据从哪里来" text={insight.evidenceText} />
-        <InsightBlock title="3. 能写到哪里" text={insight.writingText} />
-        <InsightBlock title="4. 下一步" text={insight.nextAction} tone={insight.tone === "green" ? "green" : "amber"} />
+        <InsightBlock title="它是什么" text={insight.summary} />
+        <InsightBlock title="凭什么" text={insight.evidenceText} />
+        <InsightBlock title="下一步" text={insight.nextAction} tone={insight.tone === "green" ? "green" : "amber"} />
       </div>
 
       <div className="mt-4 grid gap-2">
-        <div className="rounded-md border border-[#e4e7e2] bg-[#fbfcf9] p-3">
-          <div className="text-xs font-semibold text-[#18212f]">确认这条关系</div>
+        <Link href={primaryHref} className="inline-flex min-h-10 items-center justify-center rounded-md border border-[#0f766e] bg-[#0f766e] px-3 py-2 text-sm font-semibold text-white hover:bg-[#0b5f59]">
+          {primaryLabel}
+        </Link>
+        <details className="rounded-md border border-[#e4e7e2] bg-[#fbfcf9] p-3">
+          <summary className="cursor-pointer text-xs font-semibold text-[#18212f]">深入整理关系、证据和综述位置</summary>
+          <div className="mt-3">
+          <div className="text-xs font-semibold text-[#18212f]">可写位置</div>
+          <p className="mt-1 text-xs leading-5 text-[#667085]">{insight.writingText}</p>
+          <div className="mt-3 text-xs font-semibold text-[#18212f]">确认这条关系</div>
           <p className="mt-1 text-xs leading-5 text-[#667085]">如果这条线符合你的判断，就把它保存成正式关系。后续综述矩阵会按关系类型组织素材。</p>
           <div className="mt-3 flex flex-wrap gap-2">
             {buildRelationChoices(selectedNode).map((choice) => (
@@ -3086,21 +3287,17 @@ function GraphMapInsightPanel({
             ))}
           </div>
           {message ? <p className="mt-2 text-xs leading-5 text-[#0f766e]">{message}</p> : null}
-        </div>
-        <Button type="button" onClick={() => onFocus(selectedNode.id)}>
-          切换到这个节点
-        </Button>
-        <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-1 2xl:grid-cols-2">
-          <Link href={firstPaperId ? `/reader?paperId=${firstPaperId}&q=${encodeURIComponent(selectedNode.title)}` : `/library?q=${encodeURIComponent(selectedNode.title)}`} className="inline-flex min-h-9 items-center justify-center rounded-md border border-[#d9ded7] bg-[#fafbf8] px-3 py-2 text-sm font-semibold text-[#344054] hover:bg-[#eef6f3]">
-            {firstPaperId ? "核对原文" : "找支撑文献"}
-          </Link>
+          <div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-1 2xl:grid-cols-2">
+          <Button type="button" variant="secondary" onClick={() => onFocus(selectedNode.id)}>切换到这个节点</Button>
           <Link href={`/evidence?topic=${encodeURIComponent(selectedNode.title)}`} className="inline-flex min-h-9 items-center justify-center rounded-md border border-[#d9ded7] bg-[#fafbf8] px-3 py-2 text-sm font-semibold text-[#344054] hover:bg-[#eef6f3]">
             整理证据
           </Link>
           <Link href={`/review?q=${encodeURIComponent(selectedNode.title)}`} className="inline-flex min-h-9 items-center justify-center rounded-md border border-[#d9ded7] bg-[#fafbf8] px-3 py-2 text-sm font-semibold text-[#344054] hover:bg-[#eef6f3] sm:col-span-2 xl:col-span-1 2xl:col-span-2">
             放入综述矩阵
           </Link>
+          </div>
         </div>
+        </details>
       </div>
     </aside>
   );
@@ -3136,6 +3333,7 @@ function GraphScopeButton({ active, onClick, children }: { active: boolean; onCl
     <button
       type="button"
       onClick={onClick}
+      aria-pressed={active}
       className={`rounded-md border px-3 py-1.5 text-xs font-semibold transition ${
         active ? "border-[#0f766e] bg-[#0f766e] text-white" : "border-[#cbd5d1] bg-white text-[#344054] hover:bg-[#f3f5f2]"
       }`}
@@ -3154,24 +3352,54 @@ function uniqueGraphNodes<T extends { id: string; title: string; type: string }>
   });
 }
 
-function graphRelationStrength(node: { paperCount?: number | null; evidenceCount?: number | null; relationType?: string | null }) {
-  const paperCount = Number(node.paperCount ?? 0);
-  const evidenceCount = Number(node.evidenceCount ?? 0);
-  const score = paperCount * 2 + evidenceCount * 3;
-  if (paperCount >= 3 || evidenceCount >= 2 || score >= 6) {
-    return { label: "强关系", stroke: "#0f766e", strokeWidth: "1.2", badgeClass: "bg-[#dff2ed] text-[#0f766e]" };
+function graphRelationStrength(center: GraphNodeLike, node: GraphNodeLike) {
+  const support = graphSharedSupport(center, node);
+  if (support.sharedExcerptCount >= 2 || (support.sharedExcerptCount >= 1 && support.sharedPaperCount >= 2)) {
+    return { level: "strong" as const, label: "共同证据强", stroke: "#0f766e", strokeWidth: "1.2", badgeClass: "bg-[#dff2ed] text-[#0f766e]", ...support };
   }
-  if (paperCount >= 1 || evidenceCount >= 1 || node.relationType) {
-    return { label: "中关系", stroke: "#d6a536", strokeWidth: "0.85", badgeClass: "bg-[#fff1c2] text-[#92400e]" };
+  if (support.sharedExcerptCount >= 1) {
+    return { level: "medium" as const, label: "有共同原文", stroke: "#d6a536", strokeWidth: "0.85", badgeClass: "bg-[#fff1c2] text-[#92400e]", ...support };
   }
-  return { label: "待补", stroke: "#cbd5d1", strokeWidth: "0.6", badgeClass: "bg-[#eef2f1] text-[#667085]" };
+  if (support.sharedPaperCount >= 1) {
+    return { level: "weak" as const, label: "仅有共同文献", stroke: "#cbd5d1", strokeWidth: "0.65", badgeClass: "bg-[#f3f5f2] text-[#667085]", ...support };
+  }
+  if (node.relationType) {
+    return { level: "pending" as const, label: "已连待核", stroke: "#94a3b8", strokeWidth: "0.7", badgeClass: "bg-[#eef2f1] text-[#475467]", ...support };
+  }
+  return { level: "weak" as const, label: "候选关系", stroke: "#cbd5d1", strokeWidth: "0.55", badgeClass: "bg-[#f3f5f2] text-[#667085]", ...support };
+}
+
+function graphSharedSupport(center: GraphNodeLike, node: GraphNodeLike) {
+  if (typeof node.sharedPaperCount === "number" || typeof node.sharedExcerptCount === "number") {
+    return {
+      sharedPaperCount: Number(node.sharedPaperCount ?? 0),
+      sharedExcerptCount: Number(node.sharedExcerptCount ?? 0),
+    };
+  }
+  const centerPaperIds = new Set((center.papers ?? []).map((item) => item.paper?.id).filter(Boolean));
+  const nodePaperIds = new Set((node.papers ?? []).map((item) => item.paper?.id).filter(Boolean));
+  const centerExcerptIds = new Set((center.excerpts ?? []).map((item) => item.excerpt?.id).filter(Boolean));
+  const nodeExcerptIds = new Set((node.excerpts ?? []).map((item) => item.excerpt?.id).filter(Boolean));
+  return {
+    sharedPaperCount: setIntersectionSize(centerPaperIds, nodePaperIds),
+    sharedExcerptCount: setIntersectionSize(centerExcerptIds, nodeExcerptIds),
+  };
+}
+
+function setIntersectionSize(left: Set<string>, right: Set<string>) {
+  let count = 0;
+  const [smaller, larger] = left.size <= right.size ? [left, right] : [right, left];
+  for (const value of smaller) {
+    if (larger.has(value)) count += 1;
+  }
+  return count;
 }
 
 function buildGraphMapStats(center: KnowledgeNode, nodes: GraphNodeLike[]) {
   return {
-    strong: nodes.filter((node) => graphRelationStrength(node).label.includes("强")).length,
-    writable: nodes.filter((node) => Number(node.paperCount ?? 0) >= 3 || Number(node.evidenceCount ?? 0) >= 2).length + (center.paperCount >= 3 || center.evidenceCount >= 2 ? 1 : 0),
-    needEvidence: nodes.filter((node) => Number(node.evidenceCount ?? 0) === 0).length,
+    strong: nodes.filter((node) => graphRelationStrength(center, node).level === "strong").length,
+    writable: nodes.filter((node) => ["strong", "medium"].includes(graphRelationStrength(center, node).level)).length,
+    needEvidence: nodes.filter((node) => ["pending", "weak"].includes(graphRelationStrength(center, node).level)).length,
   };
 }
 
@@ -3186,24 +3414,28 @@ function buildGraphNodeInsight(center: KnowledgeNode, node: GraphNodeLike): {
 } {
   const paperCount = Number(node.paperCount ?? 0);
   const evidenceCount = Number(node.evidenceCount ?? 0);
-  const strength = graphRelationStrength(node);
-  const tone: "green" | "amber" | "neutral" = paperCount >= 3 || evidenceCount >= 2 ? "green" : paperCount || evidenceCount || node.relationType ? "amber" : "neutral";
+  const strength = graphRelationStrength(center, node);
+  const tone: "green" | "amber" | "neutral" = strength.level === "strong" ? "green" : strength.level === "medium" || strength.level === "pending" ? "amber" : "neutral";
   const relationText = buildGraphRelationMeaning(center, node);
-  const evidenceText = evidenceCount
-    ? `已有 ${evidenceCount} 条原文摘录，适合先核对语境和页码，再决定是否写入综述。${paperCount ? `同时关联 ${paperCount} 篇文献，可以继续补交叉证据。` : ""}`
-    : paperCount
-      ? `已有 ${paperCount} 篇相关文献，但还缺句级原文证据。建议打开文献，把能支撑该节点的原句保存为摘录。`
-      : "目前还没有稳定证据，只能作为候选线索，不建议直接写成学术判断。";
+  const evidenceText = strength.sharedExcerptCount
+    ? `这条关系已有 ${strength.sharedExcerptCount} 条共同原文摘录、${strength.sharedPaperCount} 篇共同文献直接支撑。相邻节点自身共有 ${paperCount} 篇文献、${evidenceCount} 条摘录；正式写作前仍要核对共同摘录的语境和页码。`
+    : strength.sharedPaperCount
+      ? `这条关系由 ${strength.sharedPaperCount} 篇共同文献连接，但还没有同一条原文摘录同时关联两个节点。请从共同文献中保存能直接说明两者关系的原句。`
+      : node.relationType
+        ? `系统中已有“${relationTypeLabel(node.relationType)}”关系边，但尚未找到共同文献或共同原文摘录。它只能算待核关系，不能因为相邻节点自身文献多就判为强关系。`
+        : "目前没有共同文献、共同摘录或已确认关系边，只能作为候选连接。";
   const writingText =
-    tone === "green"
+    strength.level === "strong" || strength.level === "medium"
       ? `可以作为“${node.writingUse || inferWritingUseFromNode(node)}”的候选材料，但正式写作前仍需回到原文确认页码、语境和引用格式。`
       : `暂时更适合放在待整理清单中。先补原文摘录和支撑文献，再进入“${inferWritingUseFromNode(node)}”。`;
   const nextAction =
-    evidenceCount === 0
-      ? "去阅读页保存一条能支撑这个节点的原文句。"
-      : paperCount < 3
-        ? "再找 2 篇左右相关文献，判断它是共识、分歧还是个案。"
-        : "可以进入综述矩阵，把它和相邻理论、方法、结论放在一起比较。";
+    strength.sharedPaperCount === 0
+      ? "先找一篇同时讨论两个节点的文献，再保存能说明二者关系的原文句。"
+      : strength.sharedExcerptCount === 0
+        ? "打开共同文献，保存一条直接说明两个节点关系的原文句，并同时关联到两个节点。"
+        : strength.sharedPaperCount < 2
+          ? "再补一篇共同支撑文献，判断这条关系是稳定机制还是单篇个案。"
+          : "可以进入综述矩阵，把这条关系与相邻理论、方法和相反证据一起比较。";
   return {
     tone,
     strengthLabel: strength.label,
@@ -3343,13 +3575,14 @@ function buildKnowledgeNodeRole(
   node: KnowledgeNode,
   relatedPapers: Paper[],
   relatedExcerpts: Array<Excerpt & { paper: Paper }>,
-  neighborNodes: Array<{ id: string; title: string; type: string }>,
+  neighborNodes: KnowledgeEdgeNode[],
 ) {
   const paperCount = Math.max(relatedPapers.length, node.paperCount || 0);
   const excerptCount = Math.max(relatedExcerpts.length, node.evidenceCount || 0);
-  const hasTheory = neighborNodes.some((item) => item.type === "theory" || item.type === "concept");
-  const hasMethod = neighborNodes.some((item) => item.type === "method" || item.type === "data" || item.type === "variable");
-  const hasIdea = neighborNodes.some((item) => ["finding", "gap", "debate", "topic", "subtopic"].includes(item.type));
+  const verifiedNeighbors = neighborNodes.filter(isRelationEvidenceBacked);
+  const hasTheory = verifiedNeighbors.some((item) => item.type === "theory" || item.type === "concept");
+  const hasMethod = verifiedNeighbors.some((item) => item.type === "method" || item.type === "data" || item.type === "variable");
+  const hasIdea = verifiedNeighbors.some((item) => ["finding", "gap", "debate", "topic", "subtopic"].includes(item.type));
   const typeLabel = nodeTypeLabel(node.type);
 
   const roleMap: Record<string, { shortRole: string; role: string; writingUse: string; writing: string }> = {
@@ -3446,7 +3679,9 @@ function buildKnowledgeNodeRole(
       ? "理论、方法和观点关系已经较完整，可以进入综述比较。"
       : hasTheory || hasMethod || hasIdea
         ? "已有部分关系边，下一步补齐理论、方法或观点连接。"
-        : "还没有关系边，下一步要把它连到相关理论、方法、变量、结论或空白。";
+        : neighborNodes.length
+          ? `已有 ${neighborNodes.length} 条关系标签，但尚无共同文献或共同摘录，下一步先核对关系证据。`
+          : "还没有关系边，下一步要把它连到相关理论、方法、变量、结论或空白。";
   const nextAction =
     !paperCount
       ? "先搜索并关联至少一篇支撑文献。"
@@ -3469,21 +3704,26 @@ function buildNodeNetworkStrength(
   node: KnowledgeNode,
   relatedPapers: Paper[],
   relatedExcerpts: Array<Excerpt & { paper: Paper }>,
-  neighborNodes: Array<{ id: string; title: string; type: string }>,
+  neighborNodes: KnowledgeEdgeNode[],
 ) {
   const paperCount = Math.max(relatedPapers.length, node.paperCount || 0);
   const excerptCount = Math.max(relatedExcerpts.length, node.evidenceCount || 0);
-  const theoryCount = neighborNodes.filter((item) => item.type === "theory" || item.type === "concept").length;
-  const methodCount = neighborNodes.filter((item) => item.type === "method" || item.type === "data" || item.type === "variable").length;
-  const ideaCount = neighborNodes.filter((item) => ["finding", "gap", "debate", "claim", "topic"].includes(item.type)).length;
-  const paperScore = Math.min(30, paperCount * 10);
-  const evidenceScore = Math.min(30, excerptCount * 15);
-  const relationScore = Math.min(24, (theoryCount ? 8 : 0) + (methodCount ? 8 : 0) + Math.min(8, ideaCount * 4));
-  const noteScore = node.userNote || node.description ? 8 : 0;
+  const verifiedNeighbors = neighborNodes.filter(isRelationEvidenceBacked);
+  const excerptBackedRelations = verifiedNeighbors.filter((item) => Number(item.sharedExcerptCount ?? 0) > 0).length;
+  const paperBackedRelations = verifiedNeighbors.filter((item) => Number(item.sharedPaperCount ?? 0) > 0).length;
+  const theoryCount = verifiedNeighbors.filter((item) => item.type === "theory" || item.type === "concept").length;
+  const methodCount = verifiedNeighbors.filter((item) => item.type === "method" || item.type === "data" || item.type === "variable").length;
+  const ideaCount = verifiedNeighbors.filter((item) => ["finding", "gap", "debate", "claim", "topic"].includes(item.type)).length;
+  const paperScore = Math.min(22, paperCount * 8);
+  const evidenceScore = excerptCount >= 3 ? 24 : excerptCount === 2 ? 19 : excerptCount === 1 ? 12 : 0;
+  const relationScore = Math.min(12, excerptBackedRelations * 6) + Math.min(6, Math.max(0, paperBackedRelations - excerptBackedRelations) * 2);
+  const confirmationScore = node.confirmedByUser ? 10 : 0;
+  const noteScore = node.description || (node.userNote && !/^系统整理状态：/.test(node.userNote)) ? 4 : 0;
   const writingScore = node.writingUse ? 8 : 0;
-  const score = Math.min(100, paperScore + evidenceScore + relationScore + noteScore + writingScore);
-  const tone: "green" | "amber" | "neutral" = score >= 82 ? "green" : score >= 55 ? "amber" : "neutral";
-  const label = score >= 82 ? "可写入综述" : score >= 55 ? "可作为候选节点" : "还只是线索";
+  const crossValidationScore = paperCount >= 3 && excerptCount >= 2 ? (excerptBackedRelations ? 10 : 6) : paperCount >= 2 && excerptCount >= 1 ? 4 : 0;
+  const score = Math.min(96, paperScore + evidenceScore + relationScore + confirmationScore + noteScore + writingScore + crossValidationScore);
+  const tone: "green" | "amber" | "neutral" = score >= 88 ? "green" : score >= 62 ? "amber" : "neutral";
+  const label = score >= 88 ? "可进入综述核验" : score >= 62 ? "可作为候选节点" : "还只是线索";
   const relationLabel = [
     theoryCount ? `${theoryCount} 个理论/概念` : "",
     methodCount ? `${methodCount} 个方法/变量` : "",
@@ -3492,19 +3732,49 @@ function buildNodeNetworkStrength(
     .filter(Boolean)
     .join("，") || "关系待补";
   const missingLabel =
-    !paperCount ? "支撑文献" : !excerptCount ? "原文摘录" : !theoryCount && !methodCount && !ideaCount ? "关系边" : !node.writingUse ? "写作位置" : "交叉验证";
+    !paperCount
+      ? "支撑文献"
+      : paperCount < 3
+        ? "交叉文献"
+        : excerptCount < 2
+          ? "原文摘录"
+          : !verifiedNeighbors.length
+            ? "关系边"
+            : !excerptBackedRelations
+              ? "关系证据"
+              : !node.writingUse
+                ? "写作位置"
+                : "反向证据";
   const nextAction =
     missingLabel === "支撑文献"
       ? "先从文献库搜索相关文献并关联到这个节点。"
+      : missingLabel === "交叉文献"
+        ? "再补至少两篇同主题文献，避免把单篇发现误写成领域共识。"
       : missingLabel === "原文摘录"
         ? "打开支撑文献，在阅读页选中关键原文句并保存为摘录。"
         : missingLabel === "关系边"
           ? "把它连接到相关理论、方法、变量、结论或研究空白。"
+          : missingLabel === "关系证据"
+            ? "从共同文献中保存能直接说明两个节点关系的原文句。"
           : missingLabel === "写作位置"
             ? "标注它适合放在引言、文献综述、理论机制、方法或讨论。"
-            : "继续补第二、第三篇文献，形成更稳的交叉证据。";
-  const explanation = `${paperCount} 篇文献、${excerptCount} 条摘录、${neighborNodes.length} 个相邻节点。${score >= 82 ? "证据和关系已比较完整。" : "还需要补证据或关系，避免把节点当成孤立标签。"}`;
+            : "补一条反向、边界条件或不显著证据，再决定能否写成稳定判断。";
+  const explanation = `${paperCount} 篇有效支撑文献、${excerptCount} 条可读摘录、${verifiedNeighbors.length}/${neighborNodes.length} 条关系有共同来源，其中 ${excerptBackedRelations} 条有共同原文。自动成熟度最高为 96 分；正式写作仍需人工核对语境、页码和反向证据。`;
   return { score, tone, label, relationLabel, missingLabel, nextAction, explanation };
+}
+
+function buildNodeSystemSummary(
+  node: KnowledgeNode,
+  maturity: ReturnType<typeof buildNodeNetworkStrength>,
+  neighborNodes: KnowledgeEdgeNode[],
+) {
+  const validRelations = neighborNodes.filter(isRelationEvidenceBacked).length;
+  if (!node.paperCount) return "尚无通过语义核验的支撑文献，当前只是一条知识线索。";
+  if (!node.evidenceCount) return `已有 ${node.paperCount} 篇有效支撑文献，但缺少可回原文的句级证据，暂不进入正式综述。`;
+  if (maturity.score >= 88) {
+    return `已有 ${node.paperCount} 篇有效支撑文献、${node.evidenceCount} 条可读摘录和 ${validRelations} 条可回溯关系，可进入综述核验；写入正文前仍要核对代表性原文、页码与反向证据。`;
+  }
+  return `已有 ${node.paperCount} 篇有效支撑文献、${node.evidenceCount} 条可读摘录和 ${validRelations} 条可回溯关系。当前仍是候选综述单元，下一步：${maturity.nextAction}`;
 }
 
 function NetworkColumn({ title, empty, children }: { title: string; empty: string; children: ReactNode }) {
@@ -3540,9 +3810,15 @@ function SuggestionNodeCard({ node, onConfirm, onDelete }: { node: KnowledgeNode
 }
 
 function NodeCard({ node, onFocus, onDelete }: { node: KnowledgeNode; onFocus: () => void; onDelete: () => void }) {
-  const strength = Math.min(100, Math.max(node.paperCount, node.evidenceCount) * 34);
   const relatedPapers = (node.papers ?? []).map((item) => item.paper).filter(Boolean);
   const relatedExcerpts = (node.excerpts ?? []).map((item) => item.excerpt).filter(Boolean);
+  const neighborNodes = uniqueEdgeNodes([
+    ...(node.outgoingEdges ?? []).map((edge) => ({ ...edge.targetNode, relationType: edge.relationType, description: edge.description })),
+    ...(node.incomingEdges ?? []).map((edge) => ({ ...edge.sourceNode, relationType: edge.relationType, description: edge.description })),
+  ]);
+  const maturity = buildNodeNetworkStrength(node, relatedPapers, relatedExcerpts, neighborNodes);
+  const systemSummary = buildNodeSystemSummary(node, maturity, neighborNodes);
+  const userNote = node.userNote && !/^系统整理状态：/.test(node.userNote) ? node.userNote : "";
   const firstPaper = relatedPapers[0];
   return (
     <div id={`node-${node.id}`} className="scroll-mt-6 rounded-md border border-[#e4e7e2] bg-white p-4">
@@ -3554,10 +3830,13 @@ function NodeCard({ node, onFocus, onDelete }: { node: KnowledgeNode; onFocus: (
       <h2 className="text-lg font-semibold text-[#18212f]">{node.title}</h2>
       <p className="mt-2 text-sm leading-6 text-[#667085]">已确认这是可用知识点。先看文献数和摘录数，再决定补证据还是进入综述。</p>
       {node.description ? <p className="mt-2 line-clamp-3 text-sm leading-6 text-[#667085]">{node.description}</p> : null}
-      {node.userNote ? (
+      <div className="mt-3 rounded-md border border-[#d7eee7] bg-[#f3fbf8] p-3 text-sm leading-6 text-[#315c59]">
+        <span className="font-semibold">当前判断：</span>{systemSummary}
+      </div>
+      {userNote ? (
         <div className="mt-3 rounded-md bg-[#fafbf8] p-3 text-sm leading-6 text-[#344054]">
           <Lightbulb className="mr-1 inline h-4 w-4 text-[#b45309]" aria-hidden />
-          {node.userNote}
+          {userNote}
         </div>
       ) : null}
       <div className="mt-4 grid grid-cols-3 gap-2 text-center text-xs text-[#667085]">
@@ -3637,12 +3916,13 @@ function NodeCard({ node, onFocus, onDelete }: { node: KnowledgeNode; onFocus: (
 
       <div className="mt-4">
         <div className="mb-1 flex justify-between text-xs text-[#667085]">
-          <span>证据充分程度</span>
-          <span>{strength}%</span>
+          <span>可追溯成熟度</span>
+          <span>{maturity.score}%</span>
         </div>
         <div className="h-2 rounded-full bg-[#e4e7e2]">
-          <div className="h-2 rounded-full bg-[#0f766e]" style={{ width: `${strength}%` }} />
+          <div className="h-2 rounded-full bg-[#0f766e]" style={{ width: `${maturity.score}%` }} />
         </div>
+        <p className="mt-2 text-xs leading-5 text-[#667085]">{maturity.explanation}</p>
       </div>
       <div className="mt-3 flex items-center justify-between gap-3 text-xs text-[#98a2b3]">
         <span>最近更新：{new Date(node.updatedAt).toLocaleString()}</span>
@@ -3699,10 +3979,13 @@ async function copyText(text: string) {
   }
 }
 
-function readerNodeHref(paperId?: string | null, query?: string | null) {
+function readerNodeHref(paperId?: string | null, query?: string | null, pageNumber?: number | null) {
   if (!paperId) return "/library";
   const cleaned = cleanNodeMaterialText(query, 80);
-  return cleaned ? `/reader?paperId=${paperId}&q=${encodeURIComponent(cleaned)}` : `/reader?paperId=${paperId}`;
+  const params = new URLSearchParams({ paperId });
+  if (pageNumber) params.set("page", String(pageNumber));
+  if (cleaned) params.set("q", cleaned);
+  return `/reader?${params.toString()}`;
 }
 
 function cleanNodeMaterialText(value?: string | null, max = 180) {
@@ -3769,10 +4052,11 @@ function statusTone(status: string): "neutral" | "green" | "amber" | "red" | "vi
 }
 
 function isDisplayableKnowledgeNode(node: KnowledgeNode) {
-  return isDisplayableKnowledgeTitle(node.title, node.type);
+  return assessKnowledgeNodeQuality(node).displayable;
 }
 
 function isDisplayableKnowledgeTitle(value?: string | null, type = "") {
+  if (!assessKnowledgeNodeQuality({ title: value, type }).displayable) return false;
   const rawTitle = String(value || "").replace(/\s+/g, "").trim();
   if (/^(?:19|20)\d{2}[A-Za-z]/.test(rawTitle)) return false;
   const title = normalizeKnowledgeTitleForDisplay(value);

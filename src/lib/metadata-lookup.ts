@@ -1,6 +1,7 @@
 import { safeCleanValue } from "@/lib/text-quality";
+import { shouldAcceptOpenMetadataCandidate, verifyMetadataCandidates } from "@/lib/metadata-verification.mjs";
 
-export type MetadataField = "title" | "authors" | "journal" | "year" | "doi" | "keywords" | "abstract" | "openAccessUrl";
+export type MetadataField = "title" | "authors" | "journal" | "year" | "doi" | "keywords" | "abstract" | "volume" | "issue" | "pages" | "openAccessUrl";
 
 export type OpenMetadataSource = {
   label: string;
@@ -20,10 +21,14 @@ export type OpenMetadataCandidate = {
   doi?: string;
   keywords?: string;
   abstract?: string;
+  volume?: string;
+  issue?: string;
+  pages?: string;
   openAccessUrl?: string;
   url?: string;
   confidence: number;
   sources: Partial<Record<MetadataField, OpenMetadataSource>>;
+  verification?: ReturnType<typeof verifyMetadataCandidates>;
 };
 
 type CrossrefWork = {
@@ -34,6 +39,9 @@ type CrossrefWork = {
   "container-title"?: string[];
   subject?: string[];
   abstract?: string;
+  volume?: string;
+  issue?: string;
+  page?: string;
   published?: { "date-parts"?: number[][] };
   "published-print"?: { "date-parts"?: number[][] };
   "published-online"?: { "date-parts"?: number[][] };
@@ -44,17 +52,38 @@ export async function lookupOpenMetadata(input: { title?: string | null; doi?: s
   const doi = normalizeDoi(input.doi);
   const title = safeCleanValue(input.title, "", 260);
   const doiCandidate = inferCnkiDoiMetadata(doi);
-  if (!doi && title.length < 8) return doiCandidate;
+  if (!doi && title.length < 8) {
+    return doiCandidate
+      ? {
+          ...doiCandidate,
+          verification: verifyMetadataCandidates(input, [doiCandidate], doiCandidate),
+        }
+      : null;
+  }
 
-  const [crossrefResult, semanticResult] = await Promise.allSettled([
+  let [crossrefResult, semanticResult] = await Promise.allSettled([
     lookupCrossrefCandidate({ doi, title, authors: input.authors }),
     lookupSemanticScholarCandidate({ doi, title }),
   ]);
-  const candidates = [crossrefResult, semanticResult]
+  let candidates = [crossrefResult, semanticResult]
     .map((result) => (result.status === "fulfilled" ? result.value : null))
     .filter(Boolean) as OpenMetadataCandidate[];
+  if (doi && title && !candidates.length) {
+    [crossrefResult, semanticResult] = await Promise.allSettled([
+      lookupCrossrefCandidate({ title, authors: input.authors }),
+      lookupSemanticScholarCandidate({ title }),
+    ]);
+    candidates = [crossrefResult, semanticResult]
+      .map((result) => (result.status === "fulfilled" ? result.value : null))
+      .filter(Boolean) as OpenMetadataCandidate[];
+  }
   const merged = candidates.reduce<OpenMetadataCandidate | null>((current, candidate) => (current ? mergeOpenMetadataCandidates(candidate, current) : candidate), doiCandidate);
-  return merged;
+  if (!merged) return null;
+  const verificationCandidates = [...candidates, ...(doiCandidate ? [doiCandidate] : [])];
+  return {
+    ...merged,
+    verification: verifyMetadataCandidates(input, verificationCandidates, merged),
+  };
 }
 
 async function lookupCrossrefCandidate(input: { doi?: string; title: string; authors?: string | null }) {
@@ -62,6 +91,7 @@ async function lookupCrossrefCandidate(input: { doi?: string; title: string; aut
   if (!work) return null;
   const candidate = mapCrossrefWork(work, input.title);
   if (!candidate.title && !candidate.doi) return null;
+  if (!shouldAcceptOpenMetadataCandidate(input, candidate)) return null;
   return candidate;
 }
 
@@ -77,6 +107,9 @@ function mapCrossrefWork(work: CrossrefWork, queryTitle?: string): OpenMetadataC
   const year = firstYear(work);
   const keywords = (work.subject ?? []).slice(0, 10).join("; ");
   const abstract = cleanCrossrefText(stripHtml(work.abstract));
+  const volume = safeCleanValue(work.volume, "", 80);
+  const issue = safeCleanValue(work.issue, "", 80);
+  const pages = safeCleanValue(work.page, "", 120);
   const titleScore = queryTitle && title ? titleSimilarity(queryTitle, title) : doi ? 0.95 : 0.65;
   const confidence = Math.max(0.45, Math.min(0.98, doi ? Math.max(0.86, titleScore) : titleScore));
   const url = work.URL || (doi ? `https://doi.org/${doi}` : undefined);
@@ -89,6 +122,9 @@ function mapCrossrefWork(work: CrossrefWork, queryTitle?: string): OpenMetadataC
   addSource(sources, "doi", doi, confidence, "Crossref 开放元数据", "根据公开 DOI 记录补全。", url);
   addSource(sources, "keywords", keywords, Math.min(0.72, confidence - 0.12), "Crossref 开放元数据", "根据公开主题词补全，需人工确认是否适合作为论文关键词。", url);
   addSource(sources, "abstract", abstract, Math.min(0.7, confidence - 0.1), "Crossref 开放元数据", "根据公开摘要补全；若为空则说明 Crossref 未提供摘要。", url);
+  addSource(sources, "volume", volume, confidence - 0.06, "Crossref 开放元数据", "根据公开期刊卷号补全。", url);
+  addSource(sources, "issue", issue, confidence - 0.08, "Crossref 开放元数据", "根据公开期刊期号补全。", url);
+  addSource(sources, "pages", pages, confidence - 0.08, "Crossref 开放元数据", "根据公开文章页码范围补全。", url);
 
   return {
     provider: "Crossref",
@@ -100,6 +136,9 @@ function mapCrossrefWork(work: CrossrefWork, queryTitle?: string): OpenMetadataC
     doi,
     keywords,
     abstract,
+    volume,
+    issue,
+    pages,
     url,
     confidence,
     sources,
@@ -173,7 +212,22 @@ type SemanticScholarPaper = {
 async function lookupSemanticScholarCandidate(input: { doi?: string; title?: string | null }) {
   const paper = input.doi ? await fetchSemanticScholarByDoi(input.doi) : await fetchSemanticScholarByTitle(input.title || "");
   if (!paper) return null;
-  return mapSemanticScholarPaper(paper, input.title || input.doi || "");
+  const candidate = mapSemanticScholarPaper(paper, input.title || input.doi || "");
+  if (!shouldAcceptOpenMetadataCandidate(input, candidate)) return null;
+  return candidate;
+}
+
+export function isOpenMetadataTitleCompatible(queryTitle?: string | null, candidateTitle?: string | null) {
+  const query = safeCleanValue(queryTitle, "", 260);
+  const candidate = safeCleanValue(candidateTitle, "", 260);
+  if (!query || !candidate) return false;
+  const queryCompact = compactComparableTitle(query);
+  const candidateCompact = compactComparableTitle(candidate);
+  if (queryCompact === candidateCompact) return true;
+  const shorter = queryCompact.length <= candidateCompact.length ? queryCompact : candidateCompact;
+  const longer = queryCompact.length > candidateCompact.length ? queryCompact : candidateCompact;
+  if (shorter.length >= 18 && longer.includes(shorter) && shorter.length / longer.length >= 0.72) return true;
+  return titleSimilarity(query, candidate) >= 0.62;
 }
 
 function mapSemanticScholarPaper(paper: SemanticScholarPaper, query?: string): OpenMetadataCandidate {
@@ -262,7 +316,7 @@ function mergeOpenMetadataCandidates(primary: OpenMetadataCandidate, fallback: O
     ]),
   );
 
-  for (const field of ["journal", "year", "doi", "keywords", "abstract", "title", "authors", "openAccessUrl"] as MetadataField[]) {
+  for (const field of ["journal", "year", "doi", "keywords", "abstract", "volume", "issue", "pages", "title", "authors", "openAccessUrl"] as MetadataField[]) {
     const primarySource = primary.sources[field];
     const fallbackSource = fallback.sources[field];
     if (!primarySource || (fallbackSource && fallbackSource.confidence > primarySource.confidence + 0.08)) {
@@ -282,6 +336,9 @@ function mergeOpenMetadataCandidates(primary: OpenMetadataCandidate, fallback: O
     doi: primary.doi || fallback.doi,
     keywords: primary.keywords || fallback.keywords,
     abstract: primary.abstract || fallback.abstract,
+    volume: primary.volume || fallback.volume,
+    issue: primary.issue || fallback.issue,
+    pages: primary.pages || fallback.pages,
     openAccessUrl: primary.openAccessUrl || fallback.openAccessUrl,
     url: primary.url || fallback.url,
     confidence: Number(Math.max(primary.confidence, fallback.confidence).toFixed(2)),
@@ -406,7 +463,17 @@ function tokenizeTitle(value?: string | null) {
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\u4e00-\u9fff]+/gu, " ")
     .split(/\s+/)
-    .filter((token) => token.length >= 2 && !/^(the|and|for|with|from|into|based|study|research|paper)$/.test(token));
+    .filter(
+      (token) =>
+        token.length >= 2 &&
+        !/^(the|and|for|with|from|into|based|study|research|paper|of|in|on|to|or|its|using|case)$/.test(token),
+    );
+}
+
+function compactComparableTitle(value?: string | null) {
+  return safeCleanValue(value, "", 260)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\u4e00-\u9fff]+/gu, "");
 }
 
 function fieldLabel(field: MetadataField) {
@@ -419,6 +486,9 @@ function fieldLabel(field: MetadataField) {
       doi: "DOI",
       keywords: "关键词",
       abstract: "摘要",
+      volume: "卷号",
+      issue: "期号",
+      pages: "页码",
       openAccessUrl: "开放全文链接",
     }[field] || field
   );

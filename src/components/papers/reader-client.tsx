@@ -3,18 +3,43 @@
 import Link from "next/link";
 import type { FormEvent, MouseEvent } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { BookOpen, Clipboard, GitBranch, Languages, Network, RefreshCw, Save, Search, TextSelect, Wand2, X } from "lucide-react";
-import { Badge, Button, Field, Input, Panel, PanelHeader, Select, Textarea } from "@/components/ui";
+import { BookOpen, CheckCircle2, Clipboard, GitBranch, Languages, Network, RefreshCw, Save, Search, TextSelect, Wand2, X } from "lucide-react";
+import { Badge, Button, Field, Input, PageHeader, Panel, PanelHeader, ProgressMeter, Select, Textarea } from "@/components/ui";
 import type { Paper } from "@/components/papers/types";
 import { PdfPageViewer } from "@/components/papers/pdf-page-viewer";
+import { refreshBackgroundTasks, startBackgroundTask } from "@/lib/background-task-client";
+import {
+  findReaderArticleBodyStart,
+  looksLikeLeadingYearProseContinuation,
+  looksLikeReaderModelTableFragment,
+  mergeReaderContinuationBlocks,
+  mergeReaderCrossPageContinuations,
+  stripInlineReaderChromeText,
+  stripReaderFootnoteTailText,
+} from "@/lib/reader-block-refinement.mjs";
+import { duplicatePaperInfoById } from "@/lib/paper-identity.mjs";
+import { isUsableReaderAssist, normalizeReaderAssistText } from "@/lib/reader-assist";
+import { cleanReadablePageText } from "@/lib/text-quality";
 
 type NodeItem = { id: string; title: string; type: string };
 type ClaimItem = { id: string; title: string; statement: string; topic: string };
 type SearchResult = {
   papers?: { id: string; title: string; score: number; context: string; reason: string }[];
-  excerpts?: { id: string; paperTitle: string; context: string; score: number }[];
+  excerpts?: { id: string; paperTitle: string; context: string; score: number; readerUrl?: string }[];
   knowledgeNodes?: { id: string; title: string; type: string; context: string; score: number }[];
   claims?: { id: string; title: string; topic: string; context: string; score: number }[];
+  sources?: Array<{
+    id: string;
+    kind: "page" | "excerpt" | "evidence" | "paper_field";
+    sourceLabel: string;
+    paperId: string;
+    paperTitle: string;
+    pageNumber?: number | null;
+    context: string;
+    explanation?: string | null;
+    isOriginal: boolean;
+    readerUrl: string;
+  }>;
 };
 
 type SelectedSourceContext = {
@@ -38,11 +63,28 @@ type AiSource = {
 
 type ReaderAiApiResponse = {
   error?: string;
-  translation?: { translatedText?: string };
+  translation?: { translatedText?: string } | string;
   rewrite?: { rewrittenText?: string; reason?: string };
+  type?: string;
+  provider?: string;
+  fallback?: boolean;
+  fallbackReason?: string;
+  sourceText?: string;
+  conciseMeaning?: string;
+  academicMeaning?: string;
+  mechanism?: string;
+  writingUse?: string;
+  boundary?: string;
   ai?: { provider?: string; fallback?: boolean; message?: string };
   reviewReminder?: string;
   source?: AiSource;
+};
+
+type ReaderAssistApiResponse = {
+  error?: string;
+  items?: Array<{ id: string; sourceText: string; translatedText: string; pageNumber?: number | null }>;
+  ai?: { provider?: string; fallback?: boolean; message?: string };
+  reviewReminder?: string;
 };
 
 type KeyInfoSource = {
@@ -66,6 +108,7 @@ type ReadableBlock = {
   label?: string;
   level?: number;
   pageNumber?: number;
+  endPageNumber?: number;
 };
 
 type ReaderFlowState = {
@@ -92,10 +135,13 @@ type CandidateEvidence = {
   pageNumber?: string;
   sourceLabel: string;
   reason: string;
+  provider?: string;
+  fallback?: boolean;
+  reviewReminder?: string;
 };
 
 type ReaderAiResult = {
-  kind: "translation" | "rewrite";
+  kind: "explanation" | "rewrite";
   title: string;
   sourceText: string;
   content: string;
@@ -108,21 +154,43 @@ type ReaderAiResult = {
   quality?: string;
   confidence?: number;
   note?: string;
+  sections?: Array<{ label: string; value: string }>;
 };
 
 type VerificationContext = {
   gapTitle?: string;
+  claimTitle?: string;
   source?: string;
   writingUse?: string;
 };
 
-export function ReaderClient({ initialPaperId, initialQuery, initialVerification }: { initialPaperId?: string; initialQuery?: string; initialVerification?: VerificationContext }) {
+type DuplicatePaperInfo = {
+  count: number;
+  preferredId: string;
+  isPreferred: boolean;
+  reason: "same_doi" | "same_title";
+  key: string;
+};
+
+export function ReaderClient({
+  initialPaperId,
+  initialQuery,
+  initialPageNumber,
+  initialVerification,
+  initialReturnTo,
+}: {
+  initialPaperId?: string;
+  initialQuery?: string;
+  initialPageNumber?: number;
+  initialVerification?: VerificationContext;
+  initialReturnTo?: string;
+}) {
   const [papers, setPapers] = useState<Paper[]>([]);
   const [nodes, setNodes] = useState<NodeItem[]>([]);
   const [claims, setClaims] = useState<ClaimItem[]>([]);
   const [paperId, setPaperId] = useState(initialPaperId ?? "");
   const [paper, setPaper] = useState<Paper | null>(null);
-  const [selectedText, setSelectedText] = useState("");
+  const [selectedText, setSelectedText] = useState(() => initialEvidenceQuery(initialQuery));
   const [evidenceQuery, setEvidenceQuery] = useState(() => initialEvidenceQuery(initialQuery));
   const [pendingEvidenceQuery, setPendingEvidenceQuery] = useState(() => initialEvidenceQuery(initialQuery));
   const [result, setResult] = useState("");
@@ -130,24 +198,39 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
   const [searchResult, setSearchResult] = useState<SearchResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [view, setView] = useState<"pdf" | "text" | "compare">("compare");
-  const [textMode, setTextMode] = useState<"reader" | "page" | "raw">("page");
+  const [textMode, setTextMode] = useState<"reader" | "page" | "raw">("reader");
   const [paragraphMode, setParagraphMode] = useState<"standard" | "compact">("standard");
   const [focusMode, setFocusMode] = useState(true);
   const [showParagraphNumbers, setShowParagraphNumbers] = useState(false);
   const [selectedBlockId, setSelectedBlockId] = useState("");
-  const [selectedPageNumber, setSelectedPageNumber] = useState<number | null>(null);
-  const [activePdfPage, setActivePdfPage] = useState<number | null>(null);
+  const [selectedPageNumber, setSelectedPageNumber] = useState<number | null>(initialPageNumber ?? null);
+  const [activePdfPage, setActivePdfPage] = useState<number | null>(initialPageNumber ?? null);
   const [flowState, setFlowState] = useState<ReaderFlowState>({});
   const [candidateEvidence, setCandidateEvidence] = useState<CandidateEvidence | null>(null);
   const [aiResult, setAiResult] = useState<ReaderAiResult | null>(null);
+  const [abstractTranslationState, setAbstractTranslationState] = useState<{ paperId: string; text: string; busy: boolean; error: string } | null>(null);
+  const [generatedReaderAssists, setGeneratedReaderAssists] = useState<Record<string, string>>({});
+  const [readerAssistStatus, setReaderAssistStatus] = useState<{ paperId: string; pageNumber: number; busy: boolean; error: string; provider: string } | null>(null);
   const [reviewGapBackfill, setReviewGapBackfill] = useState<{ claimTitle: string; excerptId: string } | null>(null);
+  const [showReviewChecklist, setShowReviewChecklist] = useState(false);
+  const [reviewSaving, setReviewSaving] = useState(false);
+  const [reviewNoEvidence, setReviewNoEvidence] = useState(false);
   const textPanelRef = useRef<HTMLDivElement | null>(null);
+  const handledInitialEvidenceRef = useRef("");
+  const requestedReaderAssistRef = useRef(new Set<string>());
+  const coreVerificationMode = initialVerification?.source === "review-core" || Boolean(initialReturnTo?.startsWith("/review"));
+  const returnsToCoreQueue = Boolean(initialReturnTo?.startsWith("/review"));
+  const duplicateInfo = useMemo(() => duplicatePaperInfoById(papers) as Record<string, DuplicatePaperInfo>, [papers]);
+  const currentDuplicateInfo = paper ? duplicateInfo[paper.id] : undefined;
 
   const textBlocks = useMemo(() => formatPaperTextBlocks(paper, paragraphMode), [paper, paragraphMode]);
   const pageReviewBlocks = useMemo(() => formatPaperPageReviewBlocks(paper), [paper]);
   const activeTextBlocks = textMode === "page" ? pageReviewBlocks : textBlocks;
   const pageCoverage = useMemo(() => buildPageCoverage(paper, pageReviewBlocks), [paper, pageReviewBlocks]);
-  const currentPdfPage = activePdfPage || selectedPageNumber || pageCoverage[0]?.pageNumber || 1;
+  const firstPdfPage = pageCoverage[0]?.pageNumber || 1;
+  const firstReadablePage = pageCoverage.find((page) => page.blocks > 0)?.pageNumber || firstPdfPage;
+  const currentPdfPage = activePdfPage || selectedPageNumber || firstReadablePage;
+  const autoSkippedUnreadableCover = !activePdfPage && !selectedPageNumber && firstReadablePage > firstPdfPage;
   const compareBlocks = useMemo(() => pageReviewBlocks.filter((block) => block.kind !== "page" && block.pageNumber === currentPdfPage), [pageReviewBlocks, currentPdfPage]);
   const selectedBlock = useMemo(() => [...textBlocks, ...pageReviewBlocks].find((block) => block.id === selectedBlockId), [textBlocks, pageReviewBlocks, selectedBlockId]);
   const selectedSourceContext = useMemo(() => buildSelectedSourceContext(paper, selectedText, selectedPageNumber, selectedBlock), [paper, selectedText, selectedPageNumber, selectedBlock]);
@@ -156,11 +239,37 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
     () => buildReaderQuality(textBlocks, pageReviewBlocks, rawReadableText, paper?.ocrStatus, paper?.pageTexts?.length ?? 0),
     [textBlocks, pageReviewBlocks, rawReadableText, paper?.ocrStatus, paper?.pageTexts?.length],
   );
+  const pendingKeyInfoReview = useMemo(() => hasPendingStructuredKeyInfo(paper), [paper]);
+  const reviewChecklist = useMemo(
+    () => buildReaderReviewChecklist(paper, readerQuality, rawReadableText, reviewNoEvidence, pendingKeyInfoReview, !coreVerificationMode),
+    [paper, readerQuality, rawReadableText, reviewNoEvidence, pendingKeyInfoReview, coreVerificationMode],
+  );
   const keyInfoSuggestion = useMemo(() => parseLatestKeyInfoSuggestion(paper), [paper]);
   const hasSelectedText = selectedText.trim().length > 0;
   const selectedPreview = useMemo(() => selectedText.trim().replace(/\s+/g, " ").slice(0, 260), [selectedText]);
   const selectedInsight = useMemo(() => classifySelectedEvidence(selectedText), [selectedText]);
   const verificationContext = useMemo(() => normalizeVerificationContext(initialVerification), [initialVerification]);
+  const verificationTarget = verificationContext.gapTitle || verificationContext.claimTitle;
+  const storedAbstractTranslation = useMemo(() => {
+    const abstract = normalizeSelection(paper?.abstract || "");
+    return paper?.translations?.find((item) => normalizeSelection(item.sourceText) === abstract && containsChinese(item.translatedText))?.translatedText || "";
+  }, [paper]);
+  const currentAbstractTranslation = abstractTranslationState?.paperId === paper?.id ? abstractTranslationState : null;
+  const abstractTranslation = storedAbstractTranslation || currentAbstractTranslation?.text || "";
+  const abstractTranslationBusy = Boolean(currentAbstractTranslation?.busy);
+  const abstractTranslationError = currentAbstractTranslation?.error || "";
+  const storedReaderAssists = useMemo(
+    () =>
+      Object.fromEntries(
+        (paper?.translations || [])
+          .filter((item) => isUsableReaderAssist(item.translatedText))
+          .map((item) => [normalizeReaderAssistText(item.sourceText), item.translatedText] as const)
+          .filter(([source]) => Boolean(source)),
+      ),
+    [paper],
+  );
+  const readerAssists = useMemo(() => ({ ...storedReaderAssists, ...generatedReaderAssists }), [storedReaderAssists, generatedReaderAssists]);
+  const readerAssistBusy = Boolean(readerAssistStatus?.paperId === paper?.id && readerAssistStatus?.pageNumber === currentPdfPage && readerAssistStatus?.busy);
 
   useEffect(() => {
     void Promise.all([fetch("/api/papers"), fetch("/api/knowledge-nodes"), fetch("/api/claims")]).then(async ([paperRes, nodeRes, claimRes]) => {
@@ -174,22 +283,33 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
 
   useEffect(() => {
     if (!paperId) return;
+    let cancelled = false;
     void fetch(`/api/papers/${paperId}`)
       .then((res) => res.json())
       .then((data) => {
+        if (cancelled) return;
         const nextPaper = data.paper as Paper | null;
+        const incomingEvidence = paperId === initialPaperId ? initialEvidenceQuery(initialQuery) : "";
         setPaper(nextPaper);
-        setSelectedText("");
+        setSelectedText(incomingEvidence);
+        setEvidenceQuery(incomingEvidence);
+        setPendingEvidenceQuery(incomingEvidence);
         setSelectedBlockId("");
-        setSelectedPageNumber(null);
-        setActivePdfPage(null);
-        setResult("");
+        const incomingPage = paperId === initialPaperId ? initialPageNumber ?? null : null;
+        setSelectedPageNumber(incomingPage);
+        setActivePdfPage(incomingPage);
+        const incomingTarget = initialVerification?.gapTitle || initialVerification?.claimTitle;
+        setResult(incomingEvidence ? `已带入证据句，正在当前文献中定位${incomingTarget ? `，用于核对“${incomingTarget}”` : ""}。` : "");
         setSearchResult(null);
         setCandidateEvidence(null);
         setAiResult(null);
+        setGeneratedReaderAssists({});
+        setReaderAssistStatus(null);
         setReviewGapBackfill(null);
+        setShowReviewChecklist(false);
+        setReviewNoEvidence(false);
         setParagraphMode("standard");
-        setFocusMode(true);
+        setFocusMode(!incomingEvidence);
         setFlowState({});
         if (nextPaper?.storageKey && (nextPaper?.extractedText || nextPaper?.pdfText || nextPaper?.pageTexts?.length)) setView("compare");
         else if (nextPaper?.extractedText || nextPaper?.pdfText || nextPaper?.pageTexts?.length) setView("text");
@@ -202,7 +322,90 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
           });
         }
       });
-  }, [paperId]);
+    return () => {
+      cancelled = true;
+    };
+  }, [paperId, initialPaperId, initialQuery, initialPageNumber, initialVerification?.gapTitle, initialVerification?.claimTitle]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const abstract = normalizeSelection(paper?.abstract || "");
+    if (!paper || !isPredominantlyEnglishText(abstract) || storedAbstractTranslation) return;
+
+    void Promise.resolve().then(async () => {
+      if (cancelled) return;
+      setAbstractTranslationState({ paperId: paper.id, text: "", busy: true, error: "" });
+      try {
+        const translatedText = await requestPaperAbstractTranslation(paper);
+        if (!cancelled) setAbstractTranslationState({ paperId: paper.id, text: translatedText, busy: false, error: "" });
+      } catch (error) {
+        if (!cancelled) {
+          setAbstractTranslationState({
+            paperId: paper.id,
+            text: "",
+            busy: false,
+            error: error instanceof Error ? error.message : "英文摘要中文解释生成失败。",
+          });
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [paper, storedAbstractTranslation]);
+
+  useEffect(() => {
+    if (!paper || !compareBlocks.length) return;
+    const candidates = compareBlocks
+      .filter((block) => block.kind === "paragraph" && isMostlyEnglishReadableText(block.text))
+      .map((block) => ({ id: block.id, text: normalizeReaderAssistText(block.text), pageNumber: block.pageNumber || currentPdfPage }))
+      .filter((block) => block.text && !readerAssists[block.text] && !requestedReaderAssistRef.current.has(`${paper.id}:${block.text}`))
+      .slice(0, 4);
+    if (!candidates.length) return;
+
+    let cancelled = false;
+    candidates.forEach((block) => requestedReaderAssistRef.current.add(`${paper.id}:${block.text}`));
+    setReaderAssistStatus({ paperId: paper.id, pageNumber: currentPdfPage, busy: true, error: "", provider: "" });
+
+    void fetch(`/api/papers/${paper.id}/reader-assist`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ blocks: candidates }),
+    })
+      .then(async (response) => {
+        const data = (await response.json().catch(() => ({}))) as ReaderAssistApiResponse;
+        if (!response.ok) throw new Error(data.error || "当前页中文助读生成失败。");
+        if (cancelled) return;
+        const validItems = (data.items || []).filter((item) => isUsableReaderAssist(item.translatedText));
+        if (validItems.length) {
+          setGeneratedReaderAssists((current) => ({
+            ...current,
+            ...Object.fromEntries(validItems.map((item) => [normalizeReaderAssistText(item.sourceText), item.translatedText])),
+          }));
+        }
+        setReaderAssistStatus({
+          paperId: paper.id,
+          pageNumber: currentPdfPage,
+          busy: false,
+          error: validItems.length ? "" : data.ai?.message || "当前页没有生成可靠的中文助读，仍可阅读原文并稍后重试。",
+          provider: data.ai?.provider || "",
+        });
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        setReaderAssistStatus({
+          paperId: paper.id,
+          pageNumber: currentPdfPage,
+          busy: false,
+          error: error instanceof Error ? error.message : "当前页中文助读生成失败。",
+          provider: "",
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [paper, compareBlocks, currentPdfPage, readerAssists]);
 
   useEffect(() => {
     const query = initialEvidenceQuery(initialQuery);
@@ -215,10 +418,13 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
   }, [initialQuery, evidenceQuery]);
 
   useEffect(() => {
-    if (!pendingEvidenceQuery || !paper || !activeTextBlocks.length) return;
-    const matched = findEvidenceQueryBlock(pendingEvidenceQuery, activeTextBlocks);
-    const query = pendingEvidenceQuery;
+    const query = pendingEvidenceQuery || initialEvidenceQuery(initialQuery);
+    if (!query || !paper || !activeTextBlocks.length) return;
+    const queryKey = `${paper.id}:${normalizeReaderSearchText(query).slice(0, 160)}`;
+    if (handledInitialEvidenceRef.current === queryKey) return;
+    const matched = findEvidenceQueryBlock(query, activeTextBlocks);
     const timer = window.setTimeout(() => {
+      handledInitialEvidenceRef.current = queryKey;
       setView("text");
       setTextMode("reader");
       setSelectedText(query);
@@ -233,11 +439,15 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
         setResult(
           matched.pageNumber
             ? verificationContext.gapTitle
-              ? `已从综述工作台带入证据句，并定位到第 ${matched.pageNumber} 页附近。正在验证“${verificationContext.gapTitle}”。核对无误后请保存为证据句或加入证据链。`
-              : `已从详情页带入证据句，并定位到第 ${matched.pageNumber} 页附近。现在可以保存摘录、加入证据链，或打开 PDF 原文核对。`
+              ? `已从综述工作台带入证据句，并定位到第 ${matched.pageNumber} 页附近。正在验证研究空白“${verificationContext.gapTitle}”。核对无误后请保存为证据句。`
+              : verificationContext.claimTitle
+                ? `已从证据链带入原句，并定位到第 ${matched.pageNumber} 页附近。正在核对观点“${verificationContext.claimTitle}”；语境无误后请返回证据链确认。`
+                : `已从详情页带入证据句，并定位到第 ${matched.pageNumber} 页附近。现在可以保存摘录、加入证据链，或打开 PDF 原文核对。`
             : verificationContext.gapTitle
-              ? `已从综述工作台带入证据句，并定位到最接近的可读段落。正在验证“${verificationContext.gapTitle}”。`
-              : "已从详情页带入证据句，并定位到最接近的可读段落。现在可以保存摘录或加入证据链。",
+              ? `已从综述工作台带入证据句，并定位到最接近的可读段落。正在验证研究空白“${verificationContext.gapTitle}”。`
+              : verificationContext.claimTitle
+                ? `已从证据链带入原句，并定位到最接近的可读段落。正在核对观点“${verificationContext.claimTitle}”。`
+                : "已从详情页带入证据句，并定位到最接近的可读段落。现在可以保存摘录或加入证据链。",
         );
         window.setTimeout(() => {
           document.querySelector(readerBlockSelector(matched.id))?.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -245,11 +455,17 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
       } else {
         setSelectedBlockId("");
         setSelectedPageNumber(null);
-        setResult(verificationContext.gapTitle ? `已从综述工作台带入证据句，但没有在可读文本中精准匹配。请切到 PDF 原文核对它是否能支撑“${verificationContext.gapTitle}”。` : "已从详情页带入证据句，但没有在可读文本中精准匹配。建议切到“原文对照”或 PDF 原文，用页面搜索核对。");
+        setResult(
+          verificationContext.gapTitle
+            ? `已从综述工作台带入证据句，但没有在可读文本中精准匹配。请切到 PDF 原文核对它是否能支撑研究空白“${verificationContext.gapTitle}”。`
+            : verificationContext.claimTitle
+              ? `已从证据链带入原句，但没有在可读文本中精准匹配。请切到 PDF 原文核对它是否能支撑观点“${verificationContext.claimTitle}”。`
+              : "已从详情页带入证据句，但没有在可读文本中精准匹配。建议切到“原文对照”或 PDF 原文，用页面搜索核对。",
+        );
       }
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [pendingEvidenceQuery, activeTextBlocks, paper, verificationContext.gapTitle]);
+  }, [pendingEvidenceQuery, initialQuery, activeTextBlocks, paper, verificationContext.gapTitle, verificationContext.claimTitle]);
 
   function captureSelection(options: { allowAny?: boolean; silent?: boolean } = {}) {
     const selection = window.getSelection();
@@ -371,7 +587,6 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
     const autoBackfill = excerptId && !claimId && verificationContext.gapTitle
       ? await backfillReviewGapEvidence({ excerptId, pageNumber, writingUse, comment })
       : null;
-    setBusy(false);
     formElement.reset();
     if (excerptId) {
       const selectedNodeTitle = nodeId ? nodes.find((node) => node.id === nodeId)?.title : "";
@@ -392,12 +607,20 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
           : `摘录已保存，并已回填到研究空白证据链“${autoBackfill.claimTitle}”。回到综述工作台重新生成后，会看到这条空白的证据数量增加。`,
       );
     } else if (excerptId && !claimId) {
-      prepareCandidateEvidence(excerptId, pageNumber, writingUse);
-      setResult(pageNumber ? `摘录已保存，已记录第 ${pageNumber} 页。系统已生成“候选证据”，确认后才会进入观点证据链。` : "摘录已保存。系统已生成“候选证据”，确认后才会进入观点证据链。");
+      setResult(pageNumber ? `摘录已保存，已记录第 ${pageNumber} 页。正在让 AI 把原文概括成候选观点...` : "摘录已保存。正在让 AI 把原文概括成候选观点...");
+      const candidate = await prepareCandidateEvidence(excerptId, pageNumber, writingUse);
+      setResult(
+        candidate.fallback
+          ? "摘录已保存，但真实 AI 没有返回合格的学术判断。系统保留了原文和人工命名入口，不会把截断原句伪装成 AI 总结。"
+          : pageNumber
+            ? `摘录已保存并记录第 ${pageNumber} 页。真实 AI 已生成候选观点，确认后才会进入证据链。`
+            : "摘录已保存。真实 AI 已生成候选观点，确认后才会进入证据链。",
+      );
     } else {
       setCandidateEvidence(null);
       setResult(pageNumber ? `摘录已保存，已自动记录来源第 ${pageNumber} 页。若选择了知识网络节点或观点证据链，也已同步建立关联。` : "摘录已保存。若选择了知识网络节点或观点证据链，也已同步建立关联。");
     }
+    setBusy(false);
   }
 
   async function createExcerpt(payload: Record<string, unknown>) {
@@ -545,14 +768,15 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
           comment: buildReviewGapComment(),
         })
       : null;
-    setBusy(false);
     if (autoBackfill) {
       setResult(`已保存为证据句，并自动回填到研究空白证据链“${autoBackfill.claimTitle}”。下一步：回综述工作台重新生成材料，或继续补第二条证据。`);
     } else if (excerptId) {
-      prepareCandidateEvidence(excerptId, selectedPageNumber ? String(selectedPageNumber) : "", writingUse);
-      setResult("已保存为证据句，并生成候选观点。确认后才会进入证据链，避免把半成品观点写入正式材料。");
+      setResult("原文证据已保存，正在生成可确认的中文学术判断...");
+      const candidate = await prepareCandidateEvidence(excerptId, selectedPageNumber ? String(selectedPageNumber) : "", writingUse);
+      setResult(candidate.fallback ? "原文证据已保存；真实 AI 没有返回合格判断，请在候选卡中人工命名。" : "原文证据已保存，真实 AI 已生成候选观点；确认后才会进入正式证据链。");
     }
     else setResult("保存摘录失败，请稍后重试。");
+    setBusy(false);
   }
 
   async function quickCreateEvidenceChain() {
@@ -578,34 +802,77 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
           comment: buildReviewGapComment(),
         })
       : null;
-    setBusy(false);
     if (autoBackfill) {
       setResult(`已把这句话加入“${autoBackfill.claimTitle}”研究空白证据链。它现在会作为综述材料的可追溯来源，而不是孤立摘录。`);
     } else if (excerptId) {
-      prepareCandidateEvidence(excerptId, selectedPageNumber ? String(selectedPageNumber) : "", writingUse);
-      setResult("已生成候选观点。请先检查观点表述和中文解释，再确认加入证据链。");
+      setResult("原文证据已保存，正在生成可确认的中文学术判断...");
+      const candidate = await prepareCandidateEvidence(excerptId, selectedPageNumber ? String(selectedPageNumber) : "", writingUse);
+      setResult(candidate.fallback ? "原文证据已保存；真实 AI 没有返回合格判断，请先人工命名再确认。" : "真实 AI 已生成候选观点。请检查学术判断、中文解释和原文页码，再确认加入证据链。");
     } else {
       setResult("生成候选观点失败，请稍后重试。");
     }
+    setBusy(false);
   }
 
-  function prepareCandidateEvidence(excerptId?: string, pageNumber?: string, writingUse?: string) {
+  async function prepareCandidateEvidence(excerptId?: string, pageNumber?: string, writingUse?: string) {
     const insight = classifySelectedEvidence(selectedText);
     const use = writingUse || insight.writingUse || "文献综述";
-    setCandidateEvidence({
+    const fallbackCandidate: CandidateEvidence = {
       excerptId,
-      claimTitle: claimTitleFromSelection(selectedText),
+      claimTitle: containsChinese(selectedText) ? claimTitleFromSelection(selectedText) : "请为这条英文证据命名",
       originalText: selectedText,
       explanationZh: buildCandidateEvidenceExplanation(insight, use),
       writingUse: use,
       pageNumber: pageNumber || (selectedPageNumber ? String(selectedPageNumber) : ""),
       sourceLabel: selectedSourceContext.sourceLabel,
       reason: insight.nextAction,
-    });
+      provider: "local",
+      fallback: true,
+      reviewReminder: "真实 AI 未返回合格判断。原文已经保存，但观点名称需要人工补充后才能进入证据链。",
+    };
+
+    let candidate = fallbackCandidate;
+    try {
+      const response = await fetch("/api/evidence/interpret", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          paperId: paper?.id,
+          originalText: selectedText,
+          contextBefore: selectedSourceContext.before,
+          contextAfter: selectedSourceContext.after,
+          writingUse: use,
+          pageNumber: pageNumber || selectedPageNumber || undefined,
+        }),
+      });
+      const data = await response.json().catch(() => null);
+      if (response.ok && data?.suggestion?.title && data?.suggestion?.explanationZh) {
+        candidate = {
+          ...fallbackCandidate,
+          claimTitle: data.suggestion.title,
+          explanationZh: data.suggestion.explanationZh,
+          writingUse: data.suggestion.writingUse || use,
+          reason: data.suggestion.credibilityNote || insight.nextAction,
+          provider: data.provider,
+          fallback: Boolean(data.fallback),
+          reviewReminder: data.reviewReminder,
+        };
+      } else if (data?.reviewReminder) {
+        candidate = { ...fallbackCandidate, provider: data.provider || "local", fallback: true, reviewReminder: data.reviewReminder };
+      }
+    } catch {
+      candidate = fallbackCandidate;
+    }
+    setCandidateEvidence(candidate);
+    return candidate;
   }
 
   async function confirmCandidateEvidence() {
     if (!paper || !selectedText.trim() || !candidateEvidence) return;
+    if (!candidateEvidence.claimTitle.trim() || /^请为这条.*证据命名$/.test(candidateEvidence.claimTitle.trim())) {
+      setResult("请先把候选观点改成一条明确的中文学术判断，再确认加入证据链。");
+      return;
+    }
     setBusy(true);
     const excerptId =
       candidateEvidence.excerptId ||
@@ -642,6 +909,7 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
             explanationZh: candidateEvidence.explanationZh,
             pageNumber: candidateEvidence.pageNumber || selectedPageNumber || undefined,
             writingUse: candidateEvidence.writingUse,
+            credibilityNote: candidateEvidence.reason,
           },
         ],
       }),
@@ -711,16 +979,18 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
     setBusy(false);
   }
 
-  async function run(action: "translate" | "rewrite") {
+  async function run(action: "explain" | "rewrite") {
     if (!paper || !selectedText.trim()) {
       setResult("请先在左侧可读文本或 PDF 原文里选中一句，再进行翻译或改写。");
       return;
     }
     setBusy(true);
     setAiResult(null);
-    setResult(action === "translate" ? "正在翻译选中文本，并保留原文来源..." : `正在按“${mode}”生成学术改写草稿...`);
-    const url = action === "translate" ? `/api/papers/${paper.id}/translations` : `/api/papers/${paper.id}/rewrites`;
-    const body = action === "translate" ? { sourceText: selectedText, sourceLang: "en", targetLang: "zh" } : { sourceText: selectedText, mode, language: "zh" };
+    setResult(action === "explain" ? "正在区分原句含义、学术判断、机制和适用边界..." : `正在按“${mode}”生成学术改写草稿...`);
+    const url = action === "explain" ? "/api/ai" : `/api/papers/${paper.id}/rewrites`;
+    const body = action === "explain"
+      ? { action: "explain", text: selectedText, language: "zh", context: `题名：${paper.title}\n摘要：${paper.abstract || ""}` }
+      : { sourceText: selectedText, mode, language: "zh" };
     let data: ReaderAiApiResponse | null = null;
     try {
       const response = await fetch(url, {
@@ -746,21 +1016,32 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
       setAiResult(null);
       return;
     }
+    const explanationTranslation = typeof data.translation === "string" ? data.translation : "";
+    const explanationSections = action === "explain"
+      ? [
+          explanationTranslation ? { label: "中文翻译", value: explanationTranslation } : null,
+          data.academicMeaning ? { label: "学术含义", value: data.academicMeaning } : null,
+          data.mechanism ? { label: "机制判断", value: data.mechanism } : null,
+          data.writingUse ? { label: "可写入位置", value: data.writingUse } : null,
+          data.boundary ? { label: "证据边界", value: data.boundary } : null,
+        ].filter(Boolean) as Array<{ label: string; value: string }>
+      : [];
     const nextAiResult =
-      action === "translate"
+      action === "explain"
         ? {
-            kind: "translation" as const,
-            title: "中文解释 / 翻译结果",
+            kind: "explanation" as const,
+            title: "中文学术解释",
             sourceText: selectedText,
-            content: data.translation?.translatedText ?? "翻译失败，请稍后重试。",
-            provider: data.ai?.provider,
-            fallback: data.ai?.fallback,
-            reminder: [data.ai?.message, data.reviewReminder ?? "请人工复核译文。", "下一步：如果这句话能支撑观点，请保存为摘录或加入证据链；不要只保留译文。"].filter(Boolean).join("\n"),
-            nextAction: "译文只帮助理解。真正进入论文素材库的是原文证据、页码和中文解释，所以建议先保存原文，再决定是否加入证据链。",
-            citation: data.source?.citation,
-            quality: data.source?.quality,
-            confidence: data.source?.confidence,
-            note: data.source?.note,
+            content: data.conciseMeaning ?? "本次没有形成可靠的中文学术解释。",
+            provider: data.provider,
+            fallback: data.fallback,
+            reminder: data.reviewReminder ?? "解释只帮助理解；正式写作必须回到原文核对上下文和页码。",
+            nextAction: "如果这句话确实支撑一个观点，先保存原文证据，再把“AI 概括”和“原文来源”分开加入证据链。",
+            citation: `${paper.authors?.map((item) => item.author.name).filter(Boolean).join("、") || "作者待识别"}, ${paper.year || "n.d."}《${paper.title}》`,
+            quality: data.fallback ? "未通过解释质量门" : "结构化学术解释",
+            confidence: data.fallback ? 0.2 : 0.76,
+            note: data.fallbackReason || "没有把 AI 解释标记为论文原文。",
+            sections: explanationSections,
           }
         : {
             kind: "rewrite" as const,
@@ -779,14 +1060,22 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
           };
     setAiResult(nextAiResult);
     setResult(
-      action === "translate"
+      action === "explain"
         ? formatAiResult({
-            title: "翻译结果",
-            content: data.translation?.translatedText ?? "翻译失败，请稍后重试。",
-            provider: data.ai?.provider,
-            fallback: data.ai?.fallback,
-            reminder: [data.ai?.message, data.reviewReminder ?? "请人工复核译文。", "下一步：如果这句话能支撑观点，请保存为摘录或加入证据链；不要只保留译文。"].filter(Boolean).join("\n"),
-            source: data.source,
+            title: "中文学术解释",
+            content: [
+              data.conciseMeaning ? `一句话理解：${data.conciseMeaning}` : "",
+              ...explanationSections.map((item) => `${item.label}：${item.value}`),
+            ].filter(Boolean).join("\n") || "本次没有形成可靠解释。",
+            provider: data.provider,
+            fallback: data.fallback,
+            reminder: data.reviewReminder,
+            source: {
+              citation: `${paper.authors?.map((item) => item.author.name).filter(Boolean).join("、") || "作者待识别"}, ${paper.year || "n.d."}《${paper.title}》`,
+              quality: data.fallback ? "未通过解释质量门" : "结构化学术解释",
+              confidence: data.fallback ? 0.2 : 0.76,
+              note: data.fallbackReason,
+            },
           })
         : formatAiResult({
             title: "改写草稿",
@@ -816,12 +1105,20 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
     if (!paper) return;
     setBusy(true);
     setResult("正在运行 OCR，完成后会自动切回可读文本。");
+    const backgroundTaskId = await startBackgroundTask({
+      kind: "ocr",
+      title: `OCR 与全文修复《${paper.title}》`,
+      paperId: paper.id,
+      totalItems: 1,
+      resultUrl: `/reader?paperId=${paper.id}`,
+    });
     const response = await fetch(`/api/papers/${paper.id}/ocr`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...(backgroundTaskId ? { "x-background-task-id": backgroundTaskId } : {}) },
       body: JSON.stringify({ maxPages: 20 }),
     });
     const data = await response.json().catch(() => null);
+    refreshBackgroundTasks();
     if (response.ok) {
       const fresh = await fetch(`/api/papers/${paper.id}`).then((res) => res.json());
       setPaper(fresh.paper);
@@ -868,23 +1165,97 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
     jumpToPage(currentPdfPage + delta, view === "pdf" ? "pdf" : "compare");
   }
 
+  async function retryAbstractTranslation() {
+    if (!paper || !isPredominantlyEnglishText(paper.abstract || "") || abstractTranslationBusy) return;
+    const targetPaper = paper;
+    setAbstractTranslationState({ paperId: targetPaper.id, text: abstractTranslation, busy: true, error: "" });
+    try {
+      const translatedText = await requestPaperAbstractTranslation(targetPaper);
+      setAbstractTranslationState({ paperId: targetPaper.id, text: translatedText, busy: false, error: "" });
+    } catch (error) {
+      setAbstractTranslationState({
+        paperId: targetPaper.id,
+        text: abstractTranslation,
+        busy: false,
+        error: error instanceof Error ? error.message : "英文摘要中文解释生成失败。",
+      });
+    }
+  }
+
+  async function completePaperReview() {
+    if (!paper || reviewSaving) return;
+    setShowReviewChecklist(true);
+    if (!reviewChecklist.ready) {
+      const missing = reviewChecklist.items.filter((item) => item.required && !item.ok).map((item) => item.label);
+      setResult(`还不能完成本篇复核：请先完成${missing.join("、")}。系统不会把未读完或缺少判断依据的文献计入已复核材料。`);
+      return;
+    }
+
+    setReviewSaving(true);
+    try {
+      const response = await fetch(`/api/papers/${paper.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ status: "read", readingStatus: "reviewed", isCore: coreVerificationMode ? true : paper.isCore }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.paper) throw new Error(data?.error || "完成复核失败。");
+      const reviewedPaper = data.paper as Paper;
+      setPaper(reviewedPaper);
+      setPapers((current) => current.map((item) => (item.id === reviewedPaper.id ? { ...item, ...reviewedPaper } : item)));
+      setResult(
+        reviewNoEvidence && !reviewChecklist.hasEvidence
+          ? "本篇已完成复核，并记录为“当前没有可用证据”。它会计入已读文献，但不会被误用于正式观点或综述。"
+          : coreVerificationMode
+            ? "本篇阅读与证据核验已完成。正在返回本篇核验流程。"
+            : "本篇已完成复核。已确认的关键卡片和证据可以进入证据链、知识网络与综述材料。",
+      );
+      if (coreVerificationMode && initialReturnTo) {
+        window.setTimeout(() => window.location.assign(initialReturnTo), 650);
+      }
+    } catch (error) {
+      setResult(error instanceof Error ? error.message : "完成复核失败，请稍后重试。");
+    } finally {
+      setReviewSaving(false);
+    }
+  }
+
   return (
-    <div className="mx-auto max-w-7xl space-y-5 pb-10">
-      <header className="grid gap-3 border-b border-[#d9ded7] pb-4 lg:grid-cols-[minmax(0,1fr)_360px] lg:items-end">
-        <div>
-          <div className="mb-1 text-xs font-medium uppercase tracking-wide text-[#0f766e]">PDF 阅读</div>
-          <h1 className="text-3xl font-semibold tracking-normal text-[#18212f]">阅读这一篇文献</h1>
-          <p className="mt-2 text-sm leading-6 text-[#667085]">先读原文或可读文本，选中一句话后再摘录、翻译或改写。</p>
+    <div className="mx-auto max-w-[1540px] space-y-4 pb-10">
+      <PageHeader
+        eyebrow="02 · 阅读摘录"
+        title="阅读与取证"
+        description="左侧理解文章，右侧留下证据。先选句和核对页码，再做翻译、观点与知识关联。"
+        actions={
+          <div className="flex max-w-full flex-col gap-2 sm:flex-row sm:items-center">
+            <div className="w-[360px] max-w-full">
+              <Select value={paperId} onChange={(event) => setPaperId(event.target.value)} className="h-11">
+                <option value="">选择一篇文献</option>
+                {papers.map((item) => (
+                  <option key={item.id} value={item.id}>{readerPaperOptionLabel(item, duplicateInfo[item.id])}</option>
+                ))}
+              </Select>
+            </div>
+            {initialReturnTo ? (
+              <Link href={initialReturnTo} className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-md border border-[#0f766e] bg-white px-4 text-sm font-semibold text-[#0f766e] hover:bg-[#f0fbf6]">
+                {returnsToCoreQueue ? "返回核心队列" : "返回本篇核验"}
+              </Link>
+            ) : null}
+          </div>
+        }
+      />
+
+      {paper && currentDuplicateInfo ? (
+        <div className="flex flex-col gap-2 rounded-md border border-[#efc17a] bg-[#fff8e8] px-4 py-3 text-sm leading-6 text-[#7a4515] sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <span className="font-semibold">发现 {currentDuplicateInfo.count} 条疑似同一文献记录。</span>
+            当前文件为“{paper.fileName || paper.title}”{currentDuplicateInfo.isPreferred ? "，信息相对更完整。" : "，另有一条信息更完整的主记录候选。"}
+          </div>
+          <Link href={`/library?tab=advanced&q=${encodeURIComponent(paper.title)}`} className="shrink-0 font-semibold text-[#0f766e] hover:underline">
+            比较并处理
+          </Link>
         </div>
-        <Select value={paperId} onChange={(event) => setPaperId(event.target.value)} className="h-11">
-          <option value="">选择文献</option>
-          {papers.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.title}
-            </option>
-          ))}
-        </Select>
-      </header>
+      ) : null}
 
       <ReaderCurrentStepPanel
         paper={paper}
@@ -898,16 +1269,60 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
         onQuickNode={quickLightKnowledgeNode}
       />
 
-      <Panel className="p-4">
+      {paper && isPredominantlyEnglishText(paper.abstract || "") ? (
+        <Panel className="p-4">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge tone="green">英文文献双语快读</Badge>
+                {abstractTranslation ? <Badge tone="neutral">中文解释已保存</Badge> : null}
+              </div>
+              <h2 className="mt-2 text-base font-semibold text-[#18212f]">摘要原文与中文解释</h2>
+              <p className="mt-1 text-xs leading-5 text-[#667085]">中文解释用于快速理解，不替代原文；保存证据和正式引用时仍以英文原文与页码为准。</p>
+            </div>
+            <Button type="button" variant="secondary" onClick={() => void retryAbstractTranslation()} disabled={abstractTranslationBusy}>
+              <Languages className="h-4 w-4" aria-hidden />
+              {abstractTranslationBusy ? "正在生成" : abstractTranslation ? "重新生成" : "生成中文解释"}
+            </Button>
+          </div>
+          <div className="mt-3 grid gap-3 lg:grid-cols-2">
+            <div className="rounded-md border border-[#d9ded7] bg-[#fafbf8] p-3">
+              <div className="text-xs font-semibold text-[#667085]">英文摘要</div>
+              <p className="mt-2 whitespace-pre-wrap text-sm leading-7 text-[#344054]">{paper.abstract}</p>
+            </div>
+            <div className="rounded-md border border-[#bfe8d8] bg-[#f0fbf6] p-3">
+              <div className="text-xs font-semibold text-[#0f766e]">中文解释</div>
+              {abstractTranslationBusy ? (
+                <ProgressMeter indeterminate label="正在生成中文解释" compact className="mt-3" />
+              ) : abstractTranslation ? (
+                <p className="mt-2 whitespace-pre-wrap text-sm leading-7 text-[#315c59]">{abstractTranslation}</p>
+              ) : (
+                <p className="mt-2 text-sm leading-6 text-[#92400e]">{abstractTranslationError || "暂未生成。可以继续阅读原文，或点击右上角重试。"}</p>
+              )}
+            </div>
+          </div>
+        </Panel>
+      ) : null}
+
+      <Panel className="lw-toolbar-sticky p-3">
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div className="min-w-0">
             <div className="mb-2 flex flex-wrap gap-2">
               <Badge tone={paper?.ocrStatus === "needs_ocr" ? "amber" : "green"}>{paper?.ocrStatus === "needs_ocr" ? "需要 OCR" : "文本可用"}</Badge>
               {paper?.tagNames?.slice(0, 3).map((tag) => <Badge key={tag}>{tag}</Badge>)}
             </div>
-            <p className="text-sm leading-6 text-[#667085]">推荐流程：在可读文本里拖选一句话，右侧会自动出现；PDF 原生预览选区不稳定时，可以复制后点“从剪贴板读取”。</p>
+            <p className="text-xs leading-5 text-[var(--muted)]">在可读文本里拖选一句，右侧会自动出现。PDF 选区不稳定时，可复制后从剪贴板读取。</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant={reviewChecklist.isReviewed ? "secondary" : "primary"}
+              onClick={() => setShowReviewChecklist((value) => !value)}
+              disabled={!paper}
+              title="检查正文、关键判断和证据是否已完成，再把文献标记为已复核"
+            >
+              <CheckCircle2 className="h-4 w-4" aria-hidden />
+              {reviewChecklist.isReviewed ? "已完成复核" : `复核 ${reviewChecklist.completedRequired}/${reviewChecklist.requiredCount}`}
+            </Button>
             <Button variant="secondary" onClick={runOcr} disabled={busy || !paper?.storageKey}>
               <RefreshCw className="h-4 w-4" aria-hidden />
               OCR
@@ -916,14 +1331,14 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
               <TextSelect className="h-4 w-4" aria-hidden />
               重提全文
             </Button>
-            <div className="flex shrink-0 rounded-md border border-[#cbd5d1] bg-white p-1">
-              <button type="button" className={`rounded px-4 py-2 text-sm ${view === "text" ? "bg-[#0f766e] text-white" : "text-[#344054]"}`} onClick={() => setView("text")}>
+            <div className="lw-segmented shrink-0">
+              <button type="button" className={`lw-segmented-item ${view === "text" ? "lw-segmented-item-active" : ""}`} onClick={() => setView("text")}>
                 可读文本
               </button>
-              <button type="button" className={`rounded px-4 py-2 text-sm ${view === "compare" ? "bg-[#0f766e] text-white" : "text-[#344054]"}`} onClick={() => jumpToPage(currentPdfPage, "compare")}>
+              <button type="button" className={`lw-segmented-item ${view === "compare" ? "lw-segmented-item-active" : ""}`} onClick={() => jumpToPage(currentPdfPage, "compare")}>
                 原文对照
               </button>
-              <button type="button" className={`rounded px-4 py-2 text-sm ${view === "pdf" ? "bg-[#0f766e] text-white" : "text-[#344054]"}`} onClick={() => setView("pdf")}>
+              <button type="button" className={`lw-segmented-item ${view === "pdf" ? "lw-segmented-item-active" : ""}`} onClick={() => setView("pdf")}>
                 PDF 原文
               </button>
             </div>
@@ -931,8 +1346,21 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
         </div>
       </Panel>
 
-      <div className={`grid gap-5 ${focusMode ? "xl:grid-cols-1" : "xl:grid-cols-[minmax(0,1fr)_390px]"}`}>
-        <main className="space-y-4">
+      {showReviewChecklist && paper ? (
+        <ReaderReviewCompletionPanel
+          paper={paper}
+          checklist={reviewChecklist}
+          noEvidence={reviewNoEvidence}
+          allowNoEvidence={!coreVerificationMode}
+          saving={reviewSaving}
+          onNoEvidenceChange={setReviewNoEvidence}
+          onComplete={completePaperReview}
+          onClose={() => setShowReviewChecklist(false)}
+        />
+      ) : null}
+
+      <div className={`grid min-w-0 gap-4 ${focusMode ? "xl:grid-cols-1" : "xl:grid-cols-[minmax(0,1fr)_380px]"}`}>
+        <main className="min-w-0 space-y-4">
           <Panel className="overflow-hidden">
             <PanelHeader
               title={paper?.title ?? "请选择文献"}
@@ -951,7 +1379,7 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
             />
             {view === "pdf" ? (
               paper?.storageKey ? (
-                <div className="space-y-3 bg-[#f3f6f1] p-4">
+                <div className="lw-reading-canvas space-y-3 p-4">
                   <ReaderPageToolbar currentPage={currentPdfPage} pages={pageCoverage} onPrev={() => shiftPage(-1)} onNext={() => shiftPage(1)} onSelect={(page) => jumpToPage(page, "pdf")} />
                   <PdfPageViewer key={`${paper.id}-${currentPdfPage}`} title={paper.title} sourceUrl={`/api/papers/${paper.id}/file`} pageNumber={currentPdfPage} onTextSelection={capturePdfTextSelection} />
                 </div>
@@ -960,7 +1388,7 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
               )
             ) : view === "compare" ? (
               paper?.storageKey ? (
-                <div className="grid gap-4 bg-[#f3f6f1] p-4 xl:grid-cols-[minmax(0,1fr)_minmax(360px,520px)]">
+                <div className="lw-reading-canvas grid gap-4 p-4 xl:grid-cols-[minmax(0,1fr)_minmax(360px,520px)]">
                   <div className="space-y-3">
                     <ReaderPageToolbar currentPage={currentPdfPage} pages={pageCoverage} onPrev={() => shiftPage(-1)} onNext={() => shiftPage(1)} onSelect={(page) => jumpToPage(page, "compare")} />
                     <PdfPageViewer key={`${paper.id}-compare-${currentPdfPage}`} title={paper.title} sourceUrl={`/api/papers/${paper.id}/file`} pageNumber={currentPdfPage} onTextSelection={capturePdfTextSelection} />
@@ -979,9 +1407,16 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
                         <ReaderPageQualityBadge page={pageCoverage.find((item) => item.pageNumber === currentPdfPage)} />
                       </div>
                       <p className="mt-1">左侧核对原文版面，右侧选句保存证据；如果右侧为空或明显乱序，先点“重提全文”或 OCR。</p>
+                      {autoSkippedUnreadableCover ? (
+                        <p className="mt-1 font-medium text-[#0f766e]">已跳过无可读文字的封面页，自动定位到第 {firstReadablePage} 页；仍可点击第 {firstPdfPage} 页查看 PDF 原版。</p>
+                      ) : null}
+                      {readerAssistBusy ? <p className="mt-1 font-medium text-[#0f766e]">正在为本页英文正文生成中文助读，不影响继续阅读。</p> : null}
+                      {!readerAssistBusy && readerAssistStatus?.paperId === paper.id && readerAssistStatus.pageNumber === currentPdfPage && readerAssistStatus.error ? (
+                        <p className="mt-1 text-[#92400e]">中文助读暂未生成：{readerAssistStatus.error}</p>
+                      ) : null}
                     </div>
                     {compareBlocks.length ? (
-                      compareBlocks.map((block, index) => renderReadableBlock(block, index, selectedBlockId, showParagraphNumbers, evidenceQuery))
+                      compareBlocks.map((block, index) => renderReadableBlock(block, index, selectedBlockId, showParagraphNumbers, evidenceQuery, readerAssists, readerAssistBusy))
                     ) : (
                       <EmptyReaderState>这一页暂未形成可读文本。请核对 PDF 原文，必要时运行 OCR 或重新提取。</EmptyReaderState>
                     )}
@@ -993,7 +1428,7 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
             ) : (
               <div
                 ref={textPanelRef}
-                className="thin-scrollbar h-[720px] select-text overflow-auto bg-[#f3f6f1] p-4 sm:p-6"
+                className="lw-reading-canvas thin-scrollbar h-[720px] select-text overflow-auto p-4 sm:p-6"
                 onClick={captureBlock}
                 onMouseUp={() => captureSelection({ silent: true })}
                 onKeyUp={() => captureSelection({ silent: true })}
@@ -1001,7 +1436,7 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
                 title="单击段落可选中整段；拖选一句话会自动发送到右侧。"
               >
                 {rawReadableText || pageReviewBlocks.length ? (
-                  <article className="mx-auto max-w-[760px] rounded-md border border-[#d9ded7] bg-white px-5 py-6 shadow-sm sm:px-10 sm:py-8">
+                  <article className="lw-reading-sheet px-5 py-6 sm:px-10 sm:py-8">
                     <div className="mb-5 space-y-3 rounded-md border border-[#d9ded7] bg-[#f8faf7] px-3 py-3 text-sm leading-6 text-[#667085]">
                       <div className="flex flex-wrap items-center gap-2">
                         <div className="flex rounded-md border border-[#cbd5d1] bg-white p-1">
@@ -1097,14 +1532,18 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
                           </div>
                         </div>
                       ) : null}
-                      {focusMode && result ? <div className="rounded-md border border-[#d9ded7] bg-white px-3 py-2 text-sm leading-6 text-[#475467]">{result}</div> : null}
+                      {result && (focusMode || verificationTarget) ? (
+                        <div role="status" className="rounded-md border border-[#b9dcd4] bg-[#f3fbf8] px-3 py-2 text-sm leading-6 text-[#315c59]">
+                          {result}
+                        </div>
+                      ) : null}
                     </div>
                     {textMode === "raw" && rawReadableText ? (
                       <pre className="whitespace-pre-wrap font-mono text-sm leading-7 text-[#344054]">{rawReadableText}</pre>
                     ) : textMode === "raw" ? (
                       <EmptyReaderState>暂无原始提取文本。可以切换到“逐页核对”，或点击“重提全文 / OCR”。</EmptyReaderState>
                     ) : activeTextBlocks.length ? (
-                      activeTextBlocks.map((block, index) => renderReadableBlock(block, index, selectedBlockId, showParagraphNumbers, evidenceQuery))
+                      activeTextBlocks.map((block, index) => renderReadableBlock(block, index, selectedBlockId, showParagraphNumbers, evidenceQuery, readerAssists, readerAssistBusy))
                     ) : (
                       <EmptyReaderState>暂无可读段落。可以切换到原始提取查看 PDF 文本。</EmptyReaderState>
                     )}
@@ -1120,8 +1559,8 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
         </main>
 
         {!focusMode ? (
-          <aside className="space-y-4 lg:self-start xl:sticky xl:top-4 xl:max-h-[calc(100vh-2rem)] xl:overflow-auto">
-            <Panel className="overflow-hidden">
+          <aside className="thin-scrollbar space-y-4 lg:self-start xl:sticky xl:top-[76px] xl:max-h-[calc(100vh-88px)] xl:overflow-auto xl:pr-1">
+            <Panel className="overflow-hidden border-[var(--line-strong)]">
               <PanelHeader
                 title="选句工作台"
                 action={
@@ -1143,7 +1582,7 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
                 }
               />
               <div className="space-y-4 p-4">
-                {verificationContext.gapTitle ? (
+                {verificationTarget ? (
                   <VerificationContextCard
                     context={verificationContext}
                     backfill={reviewGapBackfill}
@@ -1228,8 +1667,17 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
                       </div>
                       {busy ? <Badge tone="amber">处理中</Badge> : null}
                     </div>
+                    {busy ? (
+                      <ProgressMeter
+                        indeterminate
+                        label="后台任务处理中"
+                        detail="正在保存证据、调用 AI、检索文献或处理全文；完成后结果会显示在当前工作区。"
+                        compact
+                        className="mt-3"
+                      />
+                    ) : null}
                     <div className="mt-3 grid grid-cols-2 gap-2">
-                      <Button type="button" disabled={busy || !hasSelectedText} variant="secondary" onClick={() => run("translate")} title="生成中文解释，保留来源提醒">
+                      <Button type="button" disabled={busy || !hasSelectedText} variant="secondary" onClick={() => run("explain")} title="区分原句翻译、学术含义、机制和证据边界">
                         <Languages className="h-4 w-4" aria-hidden />
                         中文解释
                       </Button>
@@ -1361,6 +1809,215 @@ export function ReaderClient({ initialPaperId, initialQuery, initialVerification
   );
 }
 
+async function requestPaperAbstractTranslation(paper: Paper) {
+  const sourceText = normalizeSelection(paper.abstract || "");
+  if (!sourceText) throw new Error("这篇文献没有可翻译的摘要。");
+  const response = await fetch(`/api/papers/${paper.id}/translations`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sourceText, sourceLang: "en", targetLang: "zh" }),
+  });
+  const data = (await response.json().catch(() => null)) as ReaderAiApiResponse | null;
+  if (!response.ok) throw new Error(data?.error || "AI 翻译接口暂时不可用，请检查设置中的模型连接。");
+  const translatedText = normalizeSelection(typeof data?.translation === "object" ? data.translation?.translatedText || "" : data?.translation || "");
+  if (!translatedText || !containsChinese(translatedText)) throw new Error("接口没有返回有效中文解释，请稍后重试。");
+  return translatedText;
+}
+
+function isPredominantlyEnglishText(value: string) {
+  const text = normalizeSelection(value);
+  if (text.length < 80) return false;
+  const latin = text.match(/[A-Za-z]/g)?.length ?? 0;
+  const chinese = text.match(/[\u3400-\u9fff]/g)?.length ?? 0;
+  return latin >= 60 && latin > chinese * 4;
+}
+
+function containsChinese(value: string) {
+  return /[\u3400-\u9fff]/.test(value);
+}
+
+type ReaderReviewChecklist = {
+  isReviewed: boolean;
+  ready: boolean;
+  hasEvidence: boolean;
+  completedRequired: number;
+  requiredCount: number;
+  items: Array<{
+    key: "text" | "keyInfo" | "evidence" | "metadata";
+    label: string;
+    detail: string;
+    ok: boolean;
+    required: boolean;
+    href?: string;
+    actionLabel?: string;
+  }>;
+};
+
+function buildReaderReviewChecklist(
+  paper: Paper | null,
+  readerQuality: ReaderQuality,
+  rawText: string,
+  noEvidence: boolean,
+  pendingKeyInfoReview: boolean,
+  allowNoEvidence = true,
+): ReaderReviewChecklist {
+  const isReviewed = Boolean(paper && /^(?:read|done|completed|reviewed|已读|已完成)$/i.test(String(paper.readingStatus || paper.status || "")));
+  const readableChars = rawText.replace(/\s/g, "").length;
+  const textReady = Boolean(paper && readableChars >= 300 && readerQuality.score >= 50);
+  const topicReady = Boolean(cleanReviewValue(paper?.researchTopic || paper?.researchArea));
+  const judgmentReady = Boolean(
+    cleanReviewValue(paper?.mainFindings) ||
+      cleanReviewValue(paper?.mainArguments) ||
+      cleanReviewValue(paper?.researchMethod) ||
+      cleanReviewValue(paper?.theoreticalBases),
+  );
+  const keyInfoReady = topicReady && judgmentReady && !pendingKeyInfoReview;
+  const evidenceCount = Math.max(
+    paper?.excerpts?.length ?? 0,
+    paper?._count?.excerpts ?? 0,
+    (paper?._count?.evidenceLinks ?? 0) + (paper?._count?.evidences ?? 0),
+  );
+  const hasEvidence = evidenceCount > 0;
+  const evidenceDecisionReady = hasEvidence || (allowNoEvidence && noEvidence);
+  const metadataReady = Boolean(paper?.title && paper.authorNames?.length && (paper.journal || paper.year));
+  const items: ReaderReviewChecklist["items"] = [
+    {
+      key: "text",
+      label: "正文可核对",
+      detail: textReady ? `可读质量 ${readerQuality.score} 分，已覆盖 ${readerQuality.coveredPages || "可读"} 页。` : "正文过短、覆盖不足或质量偏低，请先 OCR 或重新提取全文。",
+      ok: textReady,
+      required: true,
+      href: `/papers/${paper?.id || ""}#ocr-action-panel`,
+      actionLabel: "处理全文",
+    },
+    {
+      key: "keyInfo",
+      label: "关键判断已确认",
+      detail: keyInfoReady
+        ? "已有研究主题，以及结论、观点、方法或理论中的至少一项正式判断。"
+        : pendingKeyInfoReview
+          ? "还有新的 AI 精读建议或字段冲突待处理，请先到详情页确认、修改或忽略。"
+          : "还缺研究主题或关键判断，请到详情页确认 AI 精读卡片。",
+      ok: keyInfoReady,
+      required: true,
+      href: `/papers/${paper?.id || ""}#key-info-review`,
+      actionLabel: "确认关键卡片",
+    },
+    {
+      key: "evidence",
+      label: "证据已取舍",
+      detail: hasEvidence
+        ? `已保存 ${evidenceCount} 条摘录或证据，可以回到原文复核。`
+        : noEvidence && allowNoEvidence
+          ? "已明确记录：本篇当前没有可用于研究主题的证据。"
+          : allowNoEvidence
+            ? "至少保存一句关键原文；若本篇无关，也可以明确标记“无可用证据”。"
+            : "核心文献至少保存一句关键原文；若本篇与主题无关，请返回核心队列更换候选。",
+      ok: evidenceDecisionReady,
+      required: true,
+    },
+    {
+      key: "metadata",
+      label: "题录可引用",
+      detail: metadataReady ? "题名、作者，以及期刊或年份已具备。" : "题录仍不完整；不阻止阅读完成，但引用导出前需要补齐。",
+      ok: metadataReady,
+      required: false,
+      href: `/papers/${paper?.id || ""}#metadata-review`,
+      actionLabel: "补题录",
+    },
+  ];
+  const requiredItems = items.filter((item) => item.required);
+  const completedRequired = isReviewed ? requiredItems.length : requiredItems.filter((item) => item.ok).length;
+  return {
+    isReviewed,
+    ready: isReviewed || completedRequired === requiredItems.length,
+    hasEvidence,
+    completedRequired,
+    requiredCount: requiredItems.length,
+    items,
+  };
+}
+
+function cleanReviewValue(value?: string | null) {
+  const text = String(value || "").replace(/\s+/g, " ").trim();
+  if (!text || /^(?:未识别|暂无|待补充|不适用|N\/?A)$/i.test(text)) return "";
+  return text;
+}
+
+function ReaderReviewCompletionPanel({
+  paper,
+  checklist,
+  noEvidence,
+  allowNoEvidence,
+  saving,
+  onNoEvidenceChange,
+  onComplete,
+  onClose,
+}: {
+  paper: Paper;
+  checklist: ReaderReviewChecklist;
+  noEvidence: boolean;
+  allowNoEvidence: boolean;
+  saving: boolean;
+  onNoEvidenceChange: (value: boolean) => void;
+  onComplete: () => void;
+  onClose: () => void;
+}) {
+  const progress = Math.round((checklist.completedRequired / Math.max(checklist.requiredCount, 1)) * 100);
+  return (
+    <section className="rounded-md border border-[#b9ded6] bg-white px-4 py-4 shadow-[var(--shadow-xs)]" aria-label="本篇复核进度">
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge tone={checklist.isReviewed ? "green" : checklist.ready ? "blue" : "amber"}>
+              {checklist.isReviewed ? "已复核" : checklist.ready ? "可以完成" : "还需处理"}
+            </Badge>
+            <h2 className="text-base font-semibold text-[#18212f]">完成《{paper.title}》的本轮复核</h2>
+          </div>
+          <p className="mt-1 text-sm leading-6 text-[#667085]">完成后，这篇文献才会计入已复核材料；未确认卡片不会自动进入综述。</p>
+        </div>
+        <button type="button" onClick={onClose} className="inline-flex h-9 w-9 items-center justify-center rounded-md text-[#667085] hover:bg-[#f3f5f2]" aria-label="收起复核进度">
+          <X className="h-4 w-4" aria-hidden />
+        </button>
+      </div>
+      <ProgressMeter value={progress} label={`必做项 ${checklist.completedRequired}/${checklist.requiredCount}`} tone={checklist.ready ? "green" : "amber"} compact className="mt-4" />
+      <div className="mt-4 grid gap-2 lg:grid-cols-2">
+        {checklist.items.map((item) => (
+          <div key={item.key} className={`flex min-h-24 items-start gap-3 rounded-md border px-3 py-3 ${item.ok ? "border-[#bfe8d8] bg-[#f0fbf6]" : item.required ? "border-[#f0d698] bg-[#fffaf0]" : "border-[#d9ded7] bg-[#fafbf8]"}`}>
+            <CheckCircle2 className={`mt-0.5 h-5 w-5 shrink-0 ${item.ok ? "text-[#0f766e]" : "text-[#b54708]"}`} aria-hidden />
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-semibold text-[#18212f]">{item.label}</span>
+                <Badge tone={item.ok ? "green" : item.required ? "amber" : "neutral"}>{item.ok ? "完成" : item.required ? "必做" : "引用前补"}</Badge>
+              </div>
+              <p className="mt-1 text-xs leading-5 text-[#667085]">{item.detail}</p>
+              {!item.ok && item.href ? <Link href={item.href} className="mt-2 inline-flex text-xs font-semibold text-[#0f766e] hover:underline">{item.actionLabel}</Link> : null}
+            </div>
+          </div>
+        ))}
+      </div>
+      {!checklist.hasEvidence && !checklist.isReviewed && allowNoEvidence ? (
+        <label className="mt-3 flex cursor-pointer items-start gap-3 rounded-md border border-[#d9ded7] bg-[#fafbf8] px-3 py-3 text-sm leading-6 text-[#475467]">
+          <input type="checkbox" checked={noEvidence} onChange={(event) => onNoEvidenceChange(event.target.checked)} className="mt-1 h-4 w-4 accent-[#0f766e]" />
+          <span><strong className="text-[#18212f]">本篇当前没有可用证据</strong><br />选择后仍可完成复核，但系统不会把这篇文献自动写入观点、知识网络或综述。</span>
+        </label>
+      ) : null}
+      {!checklist.hasEvidence && !checklist.isReviewed && !allowNoEvidence ? (
+        <div className="mt-3 rounded-md border border-[#f0d698] bg-[#fffaf0] px-3 py-3 text-sm leading-6 text-[#92400e]">
+          核心文献必须至少保存一条可回到原文的证据，不能用“无可用证据”通过综述核验。若这篇与研究主题无关，请返回核心队列并更换候选文献。
+        </div>
+      ) : null}
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[#e4e7e2] pt-4">
+        <p className="text-xs leading-5 text-[#667085]">题录缺失不阻止阅读完成，但会在引用导出前继续提醒。</p>
+        <Button type="button" onClick={onComplete} disabled={saving || checklist.isReviewed}>
+          <CheckCircle2 className="h-4 w-4" aria-hidden />
+          {saving ? "正在保存" : checklist.isReviewed ? "本篇已复核" : checklist.ready ? "完成本篇复核" : "检查未完成项"}
+        </Button>
+      </div>
+    </section>
+  );
+}
+
 function ReaderCurrentStepPanel({
   paper,
   hasSelectedText,
@@ -1413,7 +2070,7 @@ function ReaderCurrentStepPanel({
   ];
 
   return (
-    <Panel className="border-[#b9dcd4] bg-[#f7fcfa] p-4">
+    <Panel className="border-[#b9ded6] bg-[var(--accent-soft)] p-4">
       <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1456,18 +2113,23 @@ function ReaderCurrentStepPanel({
           )}
         </div>
       </div>
-      <div className="mt-4 grid gap-2 md:grid-cols-4">
+      <div className="mt-4 flex flex-wrap border-t border-[#c5e3dc] pt-3">
         {steps.map((step, index) => (
-          <div key={step.label} className={`rounded-md border px-3 py-2 text-sm ${step.active ? "border-[#0f766e] bg-white text-[#0f766e]" : step.ok ? "border-[#cfe5df] bg-white text-[#315c59]" : "border-[#e4e7e2] bg-white text-[#667085]"}`}>
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold">{index + 1}. {step.label}</span>
-              <Badge tone={step.ok ? "green" : step.active ? "amber" : "neutral"}>{step.ok ? "完成" : step.active ? "当前" : "待做"}</Badge>
-            </div>
+          <div key={step.label} className="flex items-center text-xs">
+            {index ? <ChevronFlow /> : null}
+            <span className={`inline-flex items-center gap-2 rounded-md px-2.5 py-1.5 font-semibold ${step.active ? "bg-white text-[var(--accent)] shadow-[var(--shadow-xs)]" : step.ok ? "text-[var(--accent-hover)]" : "text-[var(--muted)]"}`}>
+              <span className={`flex h-5 w-5 items-center justify-center rounded text-[10px] ${step.ok ? "bg-[var(--accent)] text-white" : "border border-current"}`}>{index + 1}</span>
+              {step.label}
+            </span>
           </div>
         ))}
       </div>
     </Panel>
   );
+}
+
+function ChevronFlow() {
+  return <span className="mx-1 text-[var(--line-strong)]" aria-hidden>›</span>;
 }
 
 function VerificationContextCard({
@@ -1483,15 +2145,19 @@ function VerificationContextCard({
   selectedPageNumber: number | null;
   onOpenSource: () => void;
 }) {
+  const isGapReview = Boolean(context.gapTitle);
+  const target = context.gapTitle || context.claimTitle;
   return (
     <div className="rounded-md border border-[#f0d698] bg-[#fffaf0] p-3 text-sm leading-6 text-[#92400e]">
       <div className="flex flex-wrap items-center gap-2">
-        <Badge tone="amber">综述证据验证</Badge>
+        <Badge tone="amber">{isGapReview ? "研究空白验证" : "观点证据核对"}</Badge>
         <Badge>{context.writingUse || "文献综述"}</Badge>
       </div>
-      <div className="mt-2 font-semibold text-[#18212f]">正在验证：{context.gapTitle}</div>
+      <div className="mt-2 font-semibold text-[#18212f]">正在核对：{target}</div>
       <p className="mt-1">
-        目标：确认左侧高亮句是否真的能支撑这个研究空白。核对无误后，先保存为证据句，再加入证据链或知识网络。
+        {isGapReview
+          ? "目标：确认左侧高亮句是否真的能支撑这个研究空白。核对无误后，保存为证据句并回填空白证据链。"
+          : "目标：确认左侧高亮句是否真的能支撑当前观点。核对语境与页码后，返回证据链确认；这里不会重复创建观点。"}
       </p>
       <div className="mt-3 grid gap-2">
         <div className="rounded-md border border-[#f0d698] bg-white px-3 py-2 text-xs leading-5 text-[#667085]">
@@ -1509,18 +2175,31 @@ function VerificationContextCard({
           <Link href="/evidence" className="inline-flex min-h-8 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-3 py-1 text-xs font-semibold text-[#344054] hover:bg-[#f8faf7]">
             看证据链
           </Link>
-          <Link href="/review" className="inline-flex min-h-8 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-3 py-1 text-xs font-semibold text-[#344054] hover:bg-[#f8faf7]">
-            回综述工作台
-          </Link>
+          {isGapReview ? (
+            <Link href="/review" className="inline-flex min-h-8 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-3 py-1 text-xs font-semibold text-[#344054] hover:bg-[#f8faf7]">
+              回综述工作台
+            </Link>
+          ) : null}
         </div>
       </div>
     </div>
   );
 }
 
+function readerPaperOptionLabel(paper: Paper, duplicate?: DuplicatePaperInfo) {
+  const author = (paper.authorNames ?? []).slice(0, 2).join("、");
+  const identity = [author, paper.year].filter(Boolean).join(" · ");
+  const base = identity ? `${paper.title} · ${identity}` : paper.title;
+  if (!duplicate) return base;
+  const fileHint = String(paper.fileName || "").replace(/\.pdf$/i, "").slice(-30);
+  const role = duplicate.isPreferred ? "主记录候选" : "重复记录";
+  return `${base}〔疑似重复 ${duplicate.count} 条 · ${role}${fileHint ? ` · ${fileHint}` : ""}〕`;
+}
+
 function normalizeVerificationContext(value?: VerificationContext): Required<VerificationContext> {
   return {
     gapTitle: normalizeSelection(value?.gapTitle || ""),
+    claimTitle: normalizeSelection(value?.claimTitle || ""),
     source: normalizeSelection(value?.source || ""),
     writingUse: normalizeSelection(value?.writingUse || "文献综述"),
   };
@@ -1837,12 +2516,16 @@ function CandidateEvidenceCard({
   onConfirm: () => void | Promise<void>;
   onDismiss: () => void;
 }) {
+  const hasNamedClaim = Boolean(candidate.claimTitle.trim() && !/^请为这条.*证据命名$/.test(candidate.claimTitle.trim()));
   return (
     <div className="rounded-md border border-[#bfe8d8] bg-[#f0fbf6] p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <div className="text-sm font-semibold text-[#0f766e]">候选证据，等待你确认</div>
-          <p className="mt-1 text-xs leading-5 text-[#315c59]">系统只先提出观点，不会自动写入正式证据链。确认前你可以改标题、解释和用途。</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="text-sm font-semibold text-[#0f766e]">候选证据，等待你确认</div>
+            {candidate.fallback ? <Badge tone="amber">AI 未形成合格判断</Badge> : candidate.provider ? <Badge tone="green">真实 AI 学术判断</Badge> : <Badge tone="neutral">人工草稿</Badge>}
+          </div>
+          <p className="mt-1 text-xs leading-5 text-[#315c59]">这一步把零散摘录整理成“观点 + 原文 + 来源”。检查表述无误后再确认，避免把背景句或方法句误当成研究结论。</p>
         </div>
         <div className="flex flex-wrap gap-1">
           <Badge tone="green">{candidate.writingUse}</Badge>
@@ -1856,13 +2539,26 @@ function CandidateEvidenceCard({
         <Field label="中文解释">
           <Textarea value={candidate.explanationZh} onChange={(event) => onChange({ ...candidate, explanationZh: event.target.value })} rows={3} placeholder="说明这句原文如何支撑观点，以及能写到论文哪里" />
         </Field>
+        {candidate.reviewReminder ? (
+          <div className={`rounded-md border px-3 py-2 text-xs leading-5 ${candidate.fallback ? "border-[#fedf89] bg-[#fffbeb] text-[#92400e]" : "border-[#d7eee7] bg-white text-[#315c59]"}`}>
+            {candidate.reviewReminder}
+          </div>
+        ) : null}
         <div className="rounded-md border border-[#d7eee7] bg-white px-3 py-2 text-xs leading-5 text-[#315c59]">
           <div className="font-semibold">原文来源</div>
           <p className="mt-1 line-clamp-3">{candidate.originalText}</p>
           <p className="mt-1 text-[#667085]">定位：{candidate.sourceLabel || "来源位置待核对"}。建议：{candidate.reason}</p>
         </div>
+        <details className="rounded-md border border-[#d7eee7] bg-white px-3 py-2 text-xs leading-5 text-[#475467]">
+          <summary className="cursor-pointer font-semibold text-[#315c59]">为什么还要确认？</summary>
+          <div className="mt-2 space-y-1">
+            <p><span className="font-semibold">确认后：</span>观点会保留原文、文献和页码，可进入知识网络、跨文献比较和综述材料。</p>
+            <p><span className="font-semibold">不确认：</span>原文仍作为摘录保存，但不会被系统当成可靠论据。</p>
+            <p><span className="font-semibold">需要检查：</span>这句话是否真的支持上方观点，以及页码、研究对象和上下文是否准确。</p>
+          </div>
+        </details>
         <div className="grid gap-2 sm:grid-cols-2">
-          <Button type="button" onClick={onConfirm} disabled={busy || !candidate.claimTitle.trim()}>
+          <Button type="button" onClick={onConfirm} disabled={busy || !hasNamedClaim}>
             <GitBranch className="h-4 w-4" aria-hidden />
             确认加入证据链
           </Button>
@@ -1884,18 +2580,18 @@ function ReaderAiResultCard({
   onSaveExcerpt: () => void;
   disabled: boolean;
 }) {
-  const isTranslation = result.kind === "translation";
+  const isExplanation = result.kind === "explanation";
   return (
     <div className="rounded-md border border-[#b9dcd4] bg-[#f4fbf8] p-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={isTranslation ? "green" : "violet"}>{isTranslation ? "中文解释" : "改写草稿"}</Badge>
+            <Badge tone={isExplanation ? "green" : "violet"}>{isExplanation ? "中文学术解释" : "改写草稿"}</Badge>
             {result.fallback ? <Badge tone="amber">真实 AI 未完成</Badge> : result.provider ? <Badge tone="green">真实 AI</Badge> : <Badge tone="neutral">本地草稿</Badge>}
           </div>
           <h3 className="mt-2 text-sm font-semibold text-[#18212f]">{result.title}</h3>
           <p className="mt-1 text-xs leading-5 text-[#667085]">
-            {isTranslation ? "用于帮助理解原文，不替代原文证据。" : "用于润色表达，不会自动写入论文。"}
+            {isExplanation ? "把翻译、AI 概括、机制和证据边界分开；不会替代原文证据。" : "用于润色表达，不会自动写入论文。"}
           </p>
         </div>
         <Button type="button" variant="secondary" onClick={onSaveExcerpt} disabled={disabled} title="先保存原文证据，再决定是否使用译文或改写">
@@ -1913,10 +2609,20 @@ function ReaderAiResultCard({
         </div>
       ) : null}
       <div className="mt-3 rounded-md border border-[#d9ded7] bg-white px-3 py-3">
-        <div className="mb-1 text-xs font-semibold text-[#667085]">{result.kind === "translation" ? "中文解释" : "改写草稿"}</div>
+        <div className="mb-1 text-xs font-semibold text-[#667085]">{result.kind === "explanation" ? "一句话理解" : "改写草稿"}</div>
         <p className="whitespace-pre-wrap text-sm leading-6 text-[#18212f]">{result.content}</p>
         {result.reason ? <p className="mt-2 text-xs leading-5 text-[#667085]">改写理由：{result.reason}</p> : null}
       </div>
+      {result.sections?.length ? (
+        <div className="mt-3 grid gap-2">
+          {result.sections.map((section) => (
+            <div key={section.label} className="rounded-md border border-[#d9ded7] bg-white px-3 py-2">
+              <div className="text-xs font-semibold text-[#0f766e]">{section.label}</div>
+              <p className="mt-1 whitespace-pre-wrap text-sm leading-6 text-[#344054]">{section.value}</p>
+            </div>
+          ))}
+        </div>
+      ) : null}
       {result.nextAction ? (
         <div className="mt-3 rounded-md border border-[#bfe8d8] bg-white px-3 py-2 text-xs leading-5 text-[#0f766e]">
           下一步：{result.nextAction}
@@ -1966,6 +2672,12 @@ function parseLatestKeyInfoSuggestion(paper?: Paper | null) {
   } catch {
     return null;
   }
+}
+
+function hasPendingStructuredKeyInfo(paper?: Paper | null) {
+  return (paper?.keyInfoExtractions ?? []).some(
+    (item) => (item.status === "pending" || item.status === "needs_review") && hasStructuredKeyInfoResult(item.resultJson),
+  );
 }
 
 function hasStructuredKeyInfoResult(resultJson?: string | null) {
@@ -2064,8 +2776,8 @@ function formatAiResult(input: { title: string; content: string; reason?: string
   return lines.join("\n");
 }
 
-function formatAiOperationFailure(action: "translate" | "rewrite", message?: string) {
-  const actionText = action === "translate" ? "翻译" : "改写";
+function formatAiOperationFailure(action: "explain" | "rewrite", message?: string) {
+  const actionText = action === "explain" ? "中文学术解释" : "改写";
   return [
     `${actionText}没有完成。`,
     message ? `原因：${message}` : "原因：接口没有返回可用结果。",
@@ -2081,29 +2793,45 @@ function qualityToneClass(quality: string) {
 }
 
 function SearchResults({ result }: { result: SearchResult }) {
-  const hasAny = Boolean(result.papers?.length || result.excerpts?.length || result.knowledgeNodes?.length || result.claims?.length);
+  const traceableSources = result.sources ?? [];
+  const hasAny = Boolean(traceableSources.length || result.papers?.length || result.excerpts?.length || result.knowledgeNodes?.length || result.claims?.length);
   return (
     <Panel>
-      <PanelHeader title="本地搜索结果" />
+      <PanelHeader title="本地搜索结果" description={traceableSources.length ? "优先显示能回到原文页或已保存证据的位置。" : "匹配题名、精读字段、摘录和知识节点。"} />
       <div className="thin-scrollbar max-h-[360px] overflow-auto divide-y divide-[#e4e7e2]">
         {!hasAny ? <div className="p-4 text-sm text-[#667085]">没有找到明显相似内容。</div> : null}
-        {(result.papers ?? []).slice(0, 5).map((item) => (
+        {traceableSources.slice(0, 7).map((item) => (
+          <Link key={item.id} href={item.readerUrl} className="block px-4 py-3 text-sm hover:bg-[#fafbf8]">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="truncate font-medium text-[#18212f]">{item.paperTitle}</div>
+                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-[#667085]">
+                  <Badge tone={item.isOriginal ? "green" : "amber"}>{item.sourceLabel}</Badge>
+                  <span>{item.pageNumber ? `第 ${item.pageNumber} 页` : item.isOriginal ? "页码待核" : "精读字段"}</span>
+                </div>
+              </div>
+              <span className="shrink-0 text-xs font-semibold text-[#0f766e]">回原文</span>
+            </div>
+            <p className="mt-2 line-clamp-3 leading-6 text-[#667085]">{item.context}</p>
+          </Link>
+        ))}
+        {!traceableSources.length ? (result.papers ?? []).slice(0, 5).map((item) => (
           <Link key={item.id} href={`/papers/${item.id}`} className="block px-4 py-3 text-sm hover:bg-[#fafbf8]">
             <div className="font-medium text-[#18212f]">{item.title}</div>
             <div className="mt-1 text-xs text-[#667085]">
-              {item.reason} · score {item.score}
+              {item.reason}
             </div>
             <p className="mt-1 line-clamp-2 text-[#667085]">{item.context}</p>
           </Link>
-        ))}
-        {(result.excerpts ?? []).slice(0, 4).map((item) => (
-          <div key={item.id} className="px-4 py-3 text-sm">
+        )) : null}
+        {!traceableSources.length ? (result.excerpts ?? []).slice(0, 4).map((item) => (
+          <Link key={item.id} href={item.readerUrl || "#"} className="block px-4 py-3 text-sm hover:bg-[#fafbf8]">
             <div className="font-medium text-[#18212f]">{item.paperTitle}</div>
             <p className="mt-1 line-clamp-2 text-[#667085]">{item.context}</p>
-          </div>
-        ))}
+          </Link>
+        )) : null}
         {(result.knowledgeNodes ?? []).slice(0, 4).map((item) => (
-          <Link key={item.id} href="/knowledge" className="block px-4 py-3 text-sm hover:bg-[#fafbf8]">
+          <Link key={item.id} href={`/knowledge?q=${encodeURIComponent(item.title)}`} className="block px-4 py-3 text-sm hover:bg-[#fafbf8]">
             <div className="font-medium text-[#18212f]">{item.title}</div>
             <div className="text-xs text-[#667085]">{item.type}</div>
           </Link>
@@ -2385,7 +3113,15 @@ function readerBlockSelector(id: string) {
   return `[data-reader-block="${id.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"]`;
 }
 
-function renderReadableBlock(block: ReadableBlock, index: number, selectedBlockId: string, showIndex: boolean, evidenceQuery = "") {
+function renderReadableBlock(
+  block: ReadableBlock,
+  index: number,
+  selectedBlockId: string,
+  showIndex: boolean,
+  evidenceQuery = "",
+  readerAssists: Record<string, string> = {},
+  readerAssistBusy = false,
+) {
   const selected = selectedBlockId === block.id;
   const evidenceMatched = !selected && blockMatchesEvidenceQuery(block.text, evidenceQuery);
   const baseBlockAttrs = {
@@ -2417,7 +3153,7 @@ function renderReadableBlock(block: ReadableBlock, index: number, selectedBlockI
         <div className="mb-2 flex items-center gap-2 text-sm font-semibold text-[#0f766e]">
           {showIndex ? <ReaderIndex value={blockNo} /> : null}
           {block.label || "摘要"}
-          <ReaderPageBadge pageNumber={block.pageNumber} />
+          <ReaderPageBadge pageNumber={block.pageNumber} endPageNumber={block.endPageNumber} />
         </div>
         <p className="whitespace-pre-line text-[16px] leading-8 text-[#344054]">{block.text}</p>
       </section>
@@ -2439,7 +3175,7 @@ function renderReadableBlock(block: ReadableBlock, index: number, selectedBlockI
         <div className="mb-2 flex items-center gap-2 text-sm font-semibold text-[#526071]">
           {showIndex ? <ReaderIndex value={blockNo} /> : null}
           {block.label || "关键词"}
-          <ReaderPageBadge pageNumber={block.pageNumber} />
+          <ReaderPageBadge pageNumber={block.pageNumber} endPageNumber={block.endPageNumber} />
         </div>
         <div className="flex flex-wrap gap-2">
           {keywords.length ? (
@@ -2462,7 +3198,7 @@ function renderReadableBlock(block: ReadableBlock, index: number, selectedBlockI
       <h2 key={block.id} {...baseBlockAttrs} className={`${headingClass} cursor-pointer rounded px-2 py-1 transition hover:bg-[#eef6f3] ${selectedClass} ${evidenceClass}`}>
         <span className="inline-flex flex-wrap items-center gap-2">
           <span>{block.text}</span>
-          <ReaderPageBadge pageNumber={block.pageNumber} />
+          <ReaderPageBadge pageNumber={block.pageNumber} endPageNumber={block.endPageNumber} />
         </span>
       </h2>
     );
@@ -2478,7 +3214,7 @@ function renderReadableBlock(block: ReadableBlock, index: number, selectedBlockI
         {showIndex ? <ReaderIndex value={blockNo} /> : null}
         <p className="whitespace-pre-line">
           {block.text}
-          <ReaderPageBadge pageNumber={block.pageNumber} inline />
+          <ReaderPageBadge pageNumber={block.pageNumber} endPageNumber={block.endPageNumber} inline />
         </p>
       </div>
     );
@@ -2486,8 +3222,9 @@ function renderReadableBlock(block: ReadableBlock, index: number, selectedBlockI
 
   const suspicious = isSuspiciousReadableText(block.text);
   const action = readerBlockAction(block, suspicious);
-  const chineseAssist = readerBlockChineseAssist(block.text);
   const mostlyEnglish = isMostlyEnglishReadableText(block.text);
+  const aiChineseAssist = mostlyEnglish ? readerAssists[normalizeReaderAssistText(block.text)] || "" : "";
+  const chineseAssist = aiChineseAssist || readerBlockChineseAssist(block.text);
 
   return (
     <div
@@ -2499,16 +3236,26 @@ function renderReadableBlock(block: ReadableBlock, index: number, selectedBlockI
       <div>
         <p lang={mostlyEnglish ? "en" : "zh-CN"} className={`whitespace-pre-line text-[16px] leading-8 text-[#263447] ${mostlyEnglish ? "break-normal" : "break-words"}`}>
           {block.text}
-          <ReaderPageBadge pageNumber={block.pageNumber} inline />
+          <ReaderPageBadge pageNumber={block.pageNumber} endPageNumber={block.endPageNumber} inline />
         </p>
-        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs leading-5">
-          {evidenceMatched ? <span className="rounded bg-[#fff4d6] px-2 py-1 font-semibold text-[#92400e]">综述证据匹配</span> : null}
-          <span className={`rounded px-2 py-1 font-semibold ${readerActionToneClass(action.tone)}`}>{action.label}</span>
-          <span className="text-[#667085]">{action.next}</span>
-        </div>
-        {chineseAssist ? (
+        {evidenceMatched || action ? (
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs leading-5">
+            {evidenceMatched ? <span className="rounded bg-[#fff4d6] px-2 py-1 font-semibold text-[#92400e]">综述证据匹配</span> : null}
+            {action ? <span className={`rounded px-2 py-1 font-semibold ${readerActionToneClass(action.tone)}`}>{action.label}</span> : null}
+            {action?.next ? <span className="text-[#667085]">{action.next}</span> : null}
+          </div>
+        ) : null}
+        {mostlyEnglish && readerAssistBusy && !aiChineseAssist ? (
           <div className="mt-2 rounded-md border border-[#d7eee7] bg-[#f3fbf8] px-3 py-2 text-xs leading-5 text-[#315c59]">
-            <div className="font-semibold text-[#0f766e]">中文助读</div>
+            <div className="font-semibold text-[#0f766e]">正在生成 AI 中文对照</div>
+            <p className="mt-1">你可以先读原文或继续选句；本页结果生成后会自动显示并缓存。</p>
+          </div>
+        ) : chineseAssist ? (
+          <div className="mt-2 rounded-md border border-[#d7eee7] bg-[#f3fbf8] px-3 py-2 text-xs leading-5 text-[#315c59]">
+            <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-[#0f766e]">
+              <span>{aiChineseAssist ? "AI 中文对照" : "中文助读提示"}</span>
+              {aiChineseAssist ? <span className="font-normal text-[#667085]">已缓存 · 引用以英文原文为准</span> : null}
+            </div>
             <p className="mt-1">{chineseAssist}</p>
           </div>
         ) : null}
@@ -2526,36 +3273,34 @@ function ReaderIndex({ value }: { value: number }) {
   );
 }
 
-function ReaderPageBadge({ pageNumber, inline = false }: { pageNumber?: number; inline?: boolean }) {
+function ReaderPageBadge({ pageNumber, endPageNumber, inline = false }: { pageNumber?: number; endPageNumber?: number; inline?: boolean }) {
   if (!pageNumber) return null;
   return (
     <span className={`${inline ? "ml-2 align-middle" : ""} inline-flex rounded border border-[#d9ded7] bg-white px-2 py-0.5 text-xs font-medium text-[#667085]`}>
-      第 {pageNumber} 页
+      第 {pageNumber}{endPageNumber && endPageNumber !== pageNumber ? `–${endPageNumber}` : ""} 页
     </span>
   );
 }
 
-function readerBlockAction(block: ReadableBlock, suspicious: boolean): { label: string; next: string; tone: "green" | "amber" | "neutral" } {
+function readerBlockAction(block: ReadableBlock, suspicious: boolean): { label: string; next: string; tone: "green" | "amber" | "neutral" } | null {
   const text = block.text;
   if (suspicious) {
     return { label: "先核对", next: "这段可能混入页眉、表格或跨栏文字，先对照 PDF 原文再摘录。", tone: "amber" };
   }
-  if (isMostlyEnglishReadableText(text)) {
-    return { label: "先翻译", next: "适合先点“翻译”，确认中文意思后再保存为证据句。", tone: "amber" };
-  }
-  if (/(研究方法|模型|变量|样本|数据|DID|PSM|DEA|SEM|IV|RDD|回归|问卷|调查|case study|method|model|data)/i.test(text)) {
-    return { label: "方法证据", next: "可保存为“方法说明”摘录，后面进入文献矩阵的方法对比。", tone: "green" };
-  }
-  if (/(结果表明|研究发现|结果显示|实证结果|结论|表明|发现|显示|significant|results? show|findings?)/i.test(text)) {
+  if (isMostlyEnglishReadableText(text)) return null;
+  if (/(结果表明|研究发现|结果显示|实证结果|回归结果|研究结论|分析表明|分析发现|显著(?:促进|抑制|提高|降低|影响)|results?\s+(?:show|suggest|indicate)|findings?\s+(?:show|suggest|indicate)|statistically significant)/i.test(text)) {
     return { label: "结果证据", next: "可保存为“研究结果”证据，后面支撑观点证据链。", tone: "green" };
+  }
+  if (/(研究方法|采用.{0,36}(?:模型|方法|数据|样本|问卷|访谈)|运用.{0,36}(?:模型|方法|数据)|使用.{0,36}(?:模型|方法|数据)|基于.{0,60}(?:数据|样本|调查|模型)|构建.{0,36}(?:模型|指标|变量)|样本(?:来自|包括|数量|选取)|数据来源|DID|PSM|DEA|SEM|RDD|固定效应|工具变量|空间计量|回归模型|问卷调查|案例研究|case study|research method|data source|sample of|regression model)/i.test(text)) {
+    return { label: "方法证据", next: "可保存为“方法说明”摘录，后面进入文献矩阵的方法对比。", tone: "green" };
   }
   if (/(不足|局限|未来研究|研究空白|有待|缺乏|future research|limitation|gap)/i.test(text)) {
     return { label: "空白线索", next: "可保存为“研究空白/未来方向”，用于综述和选题。", tone: "green" };
   }
-  if (/(理论|机制|框架|假设|hypothesis|theory|mechanism|framework)/i.test(text)) {
+  if (/(理论基础|理论机制|作用机制|影响机制|分析框架|理论框架|研究假设|作用路径|传导路径|hypothesis|theory|mechanism|framework)/i.test(text)) {
     return { label: "理论线索", next: "可保存为“理论机制”摘录，并关联到知识网络节点。", tone: "green" };
   }
-  return { label: "可摘录", next: "选中一句能证明观点的话，保存为证据后再整理。", tone: "neutral" };
+  return null;
 }
 
 function readerActionToneClass(tone: "green" | "amber" | "neutral") {
@@ -2602,6 +3347,7 @@ type PageCoverageItem = {
   chars: number;
   blocks: number;
   status: "good" | "weak" | "empty";
+  reason?: string;
 };
 
 function buildReaderQuality(blocks: ReadableBlock[], pageReviewBlocks: ReadableBlock[], rawText: string, ocrStatus?: string | null, totalTextPages = 0): ReaderQuality {
@@ -2650,7 +3396,8 @@ function buildPageCoverage(paper?: Paper | null, blocks: ReadableBlock[] = []): 
       pageNumber: page.pageNumber,
       chars: semantic,
       blocks: 0,
-      status: semantic >= 420 ? "good" : semantic >= 80 ? "weak" : "empty",
+      status: semantic >= 80 ? "weak" : "empty",
+      reason: semantic >= 80 ? "已提取文字，但尚未整理为可读段落。" : "这一页没有足够的可读文字。",
     });
   }
 
@@ -2666,6 +3413,19 @@ function buildPageCoverage(paper?: Paper | null, blocks: ReadableBlock[] = []): 
       blocks: blocksForPage,
       status: chars >= 420 && blocksForPage >= 2 ? "good" : chars >= 80 ? "weak" : "empty",
     });
+  }
+
+  for (const [pageNumber, item] of pageMap.entries()) {
+    const pageBlocks = blocks.filter((block) => block.pageNumber === pageNumber && (block.kind === "paragraph" || block.kind === "abstract"));
+    const lastBlock = pageBlocks.at(-1);
+    const continuesOnNextPage = Boolean(lastBlock && /[，,、：:]\s*$/.test(lastBlock.text) && pageMap.has(pageNumber + 1));
+    if (continuesOnNextPage) {
+      pageMap.set(pageNumber, {
+        ...item,
+        status: item.status === "empty" ? "empty" : "weak",
+        reason: "页尾句子可能延续到下一页，请对照原文核对。",
+      });
+    }
   }
 
   return Array.from(pageMap.values()).sort((left, right) => left.pageNumber - right.pageNumber);
@@ -2774,7 +3534,7 @@ function ReaderPageQualityText({ page }: { page?: PageCoverageItem }) {
   if (!page) return <>这一页还没有可读文本记录。</>;
   return (
     <>
-      {pageCoverageLabel(page)} · 约 {page.chars} 个有效字符 · {page.blocks} 个可读块
+      {pageCoverageLabel(page)} · 约 {page.chars} 个有效字符 · {page.blocks} 个可读块{page.reason ? ` · ${page.reason}` : ""}
     </>
   );
 }
@@ -2932,7 +3692,7 @@ function stripReaderPageChrome(text: string, pageNumber: number, paper?: Paper |
   let value = text.replace(/\r/g, "\n");
   if (pageNumber === 1 && !options?.preserveFrontMatter) value = stripReaderFrontMatter(value, paper);
   value = stripReaderFootnoteTail(value);
-  return value
+  const filtered = value
     .split("\n")
     .map((line) => cleanReaderSentence(line))
     .filter((line) => line && !isReaderHeaderFooterLine(line))
@@ -2940,12 +3700,15 @@ function stripReaderPageChrome(text: string, pageNumber: number, paper?: Paper |
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+  return cleanReadablePageText(filtered);
 }
 
 function stripReaderFrontMatter(text: string, paper?: Paper | null) {
   const normalized = text
     .replace(/([一二三四五六七八九十]+[、.．])\s*\n\s*(引言|绪论|概述|Introduction)/i, "$1$2")
     .replace(/(\d+(?:\.\d+)*[.．、]?)\s*\n\s*(Introduction|Background|Methods?|Results?|Discussion|Conclusion)/i, "$1 $2");
+  const articleBodyStart = findReaderArticleBodyStart(normalized);
+  if (articleBodyStart >= 0 && articleBodyStart < 5000) return normalized.slice(articleBodyStart).trim();
   const abstractIndex = normalized.search(/(?:^|\n)\s*(摘要|Abstract)\s*[:：]?/i);
   const introMatch =
     normalized.match(/(?:^|\n)\s*((?:[一二三四五六七八九十]+[、.．]\s*)?(?:引言|绪论|概述)|(?:\d+(?:\.\d+)*[.．、]?\s*)?(?:Introduction|Background))\b/i) ||
@@ -2970,13 +3733,14 @@ function stripReaderFrontMatter(text: string, paper?: Paper | null) {
 }
 
 function stripReaderFootnoteTail(text: string) {
-  const lines = text.split("\n");
+  const lines = stripReaderFootnoteTailText(text).split("\n");
   const output: string[] = [];
   for (const rawLine of lines) {
     const line = cleanReaderSentence(rawLine);
     if (!line) continue;
     if (/^(?:[*＊]|注[:：]|基金项目[:：]|项目来源[:：]|作者简介[:：]|通讯作者[:：]|收稿日期[:：])/.test(line)) continue;
     if (/^(?:\*|＊)\s*(?:项目来源|本研究|基金项目|作者简介)/.test(line)) continue;
+    if (looksLikeReaderAuthorOrFundingMetadata(line)) continue;
     output.push(rawLine);
   }
   return output.join("\n");
@@ -2994,6 +3758,18 @@ function looksLikeReaderStandaloneMetadata(line: string, paper?: Paper | null) {
   if (/^(内容提要|摘要|Abstract)\s*[:：]?\s*$/.test(value)) return true;
   if (/^(关键词|关键字|Keywords?|Key words?)\s*[:：]?\s*$/.test(value)) return true;
   if (/^(中图分类号|文献标识码|文章编号|DOI|收稿日期|基金项目|项目来源|作者简介|通讯作者)\s*[:：]/.test(value)) return true;
+  if (looksLikeReaderAuthorOrFundingMetadata(value)) return true;
+  return false;
+}
+
+function looksLikeReaderAuthorOrFundingMetadata(text: string) {
+  const value = cleanReaderSentence(text);
+  if (!value || value.length > 240) return false;
+  if (/(?:社会科学成果评审委员会|自然科学基金|社会科学基金|人文社会科学|重点研发计划|软科学研究计划|中央高校基本科研业务费).{0,80}(?:项目|课题|资助|编号)/.test(value)) return true;
+  if (/(?:重点|重大|一般|青年|规划|委托)项目\s*[（(]?[A-Za-z\u4e00-\u9fff-]*\s*\d[\w.-]*[）)]?\s*$/.test(value)) return true;
+  if (/^[\u4e00-\u9fff]{2,4}\s*[,，]\s*(?:男|女)\s*[,，；;].{0,100}(?:博士|硕士|教授|讲师|导师|研究员)/.test(value)) return true;
+  if (/(?:大学|学院|研究所|研究中心).{0,80}(?:教授|副教授|讲师|博士生导师|硕士生导师|研究员)\s*[。.]?$/.test(value)) return true;
+  if (/^(?:教授|副教授|讲师|博士生导师|硕士生导师|研究员)\s*[。.]?$/.test(value)) return true;
   return false;
 }
 
@@ -3012,7 +3788,26 @@ function dedupeReadableBlocks(blocks: ReadableBlock[]) {
     output.push(block);
   }
 
-  return mergeAdjacentEnglishReaderBlocks(output);
+  return markUncertainReaderBoundaries(
+    mergeAdjacentEnglishReaderBlocks(mergeReaderContinuationBlocks(mergeReaderCrossPageContinuations(output))),
+  );
+}
+
+function markUncertainReaderBoundaries(blocks: ReadableBlock[]) {
+  const output = blocks.map((block) => ({ ...block }));
+  for (let index = 1; index < output.length; index += 1) {
+    const previous = output[index - 1];
+    const current = output[index];
+    if (!isMergeableReaderParagraph(previous) || !isMergeableReaderParagraph(current)) continue;
+    if (!/[。！？!?]\s*\d{1,3}$/.test(previous.text) || !/^年(?=我国|中国|农业|农村|农民|基本|实现|开始|以来)/.test(current.text)) continue;
+    previous.text = previous.text.replace(/([。！？!?])\s*\d{1,3}$/, "$1");
+    current.text = `〔原文字层年份缺损，请对照 PDF〕${current.text}`;
+  }
+  return output;
+}
+
+function isMergeableReaderParagraph(block: ReadableBlock) {
+  return block.kind === "paragraph" || block.kind === "abstract";
 }
 
 function mergeAdjacentEnglishReaderBlocks(blocks: ReadableBlock[]) {
@@ -3117,8 +3912,19 @@ function formatPaperPageReviewBlocks(paper?: Paper | null): ReadableBlock[] {
 
   if (pageTexts.length) {
     const blocks: ReadableBlock[] = [];
+    let reachedBackMatter = false;
     for (const page of pageTexts) {
-      const cleanedPageContent = trimReaderBackMatter(stripReaderPageChrome(page.content, page.pageNumber, paper)).content;
+      if (reachedBackMatter) continue;
+      const canStopForBackMatter = shouldStopReaderAtBackMatter(page.pageNumber, blocks.length, blocks.length > 0);
+      if (canStopForBackMatter && looksLikeSecondaryArticleOrReferencePage(page.content, page.pageNumber)) {
+        reachedBackMatter = true;
+        continue;
+      }
+      const trimmedPage = trimReaderBackMatter(
+        stripReaderPageChrome(page.content, page.pageNumber, paper, { preserveFrontMatter: page.pageNumber === 1 }),
+      );
+      if (trimmedPage.reached && canStopForBackMatter) reachedBackMatter = true;
+      const cleanedPageContent = trimmedPage.content;
       if (!cleanedPageContent.trim()) continue;
       const pageBlocks = formatTextBlocks(cleanedPageContent, "standard", {
         keepLeadingMeta: page.pageNumber === pageTexts[0].pageNumber,
@@ -3192,7 +3998,7 @@ function cleanPageReviewBlocksForDisplay(blocks: ReadableBlock[], pageNumber: nu
     output.push({ ...block, kind, text });
   }
 
-  return mergeAdjacentEnglishReaderBlocks(output);
+  return markUncertainReaderBoundaries(mergeAdjacentEnglishReaderBlocks(mergeReaderContinuationBlocks(output)));
 }
 
 function looksLikeFirstPageReadableStart(text: string, kind: ReadableBlock["kind"]) {
@@ -3207,7 +4013,12 @@ function looksLikeReaderPageChromeBlock(text: string, paper?: Paper | null) {
   const value = cleanReaderSentence(text);
   if (!value) return true;
   if (isReaderHeaderFooterLine(value)) return true;
+  const journal = cleanReaderSentence(paper?.journal || "");
+  const normalizedJournal = normalizeReaderJournalLabel(journal);
+  const normalizedValue = normalizeReaderJournalLabel(value);
+  if (normalizedJournal && value.length <= journal.length + 36 && (normalizedValue === normalizedJournal || normalizedValue.includes(normalizedJournal))) return true;
   if (looksLikeReaderStandaloneMetadata(value, paper)) return true;
+  if (looksLikeReaderAuthorOrFundingMetadata(value)) return true;
   if (/(?:文献标识码|中图分类号|文章编号|收稿日期|基金项目|作者简介|通讯作者)\s*[:：]/.test(value) && value.length <= 180) return true;
   if (/^(?:男|女)\s*[,，；;].{0,80}(?:研究方向|出生|硕士|博士|教授|讲师)/.test(value) && value.length <= 140) return true;
   if (/^(?:第?\s*\d+\s*卷\s*第?\s*\d+\s*期|社会科学版\)|[A-Za-z]*\s*Vol\.?|No\.?|Journal\s+of)/i.test(value) && value.length <= 160) return true;
@@ -3217,12 +4028,22 @@ function looksLikeReaderPageChromeBlock(text: string, paper?: Paper | null) {
   return false;
 }
 
-function stripReaderInlineFootnoteNoise(text: string) {
-  return cleanReaderSentence(text)
-    .replace(/\s*(?:⒇|\*)?\s*(?:收稿日期|基金项目|项目来源|作者简介|通讯作者)\s*[:：].*$/i, "")
-    .replace(/\s*(?:国家社会科学基金|教育部人文社会科学|重庆市社科规划|西南大学中央高校|中央高校基本科研业务费|国家自然科学基金).{0,240}$/i, "")
-    .replace(/\s*\((?:World Bank|USAID|CGIAR|IDRC|[A-Z][A-Za-z.&\s-]{2,60})$/i, "")
+function normalizeReaderJournalLabel(value: string) {
+  return value
+    .toLowerCase()
+    .replace(/&/g, "and")
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, "")
     .trim();
+}
+
+function stripReaderInlineFootnoteNoise(text: string) {
+  return stripInlineReaderChromeText(
+    cleanReaderSentence(text)
+      .replace(/\s*(?:⒇|\*)?\s*(?:收稿日期|基金项目|项目来源|作者简介|通讯作者)\s*[:：].*$/i, "")
+      .replace(/\s*(?:国家社会科学基金|教育部人文社会科学|重庆市社科规划|西南大学中央高校|中央高校基本科研业务费|国家自然科学基金).{0,240}$/i, "")
+      .replace(/\s*\((?:World Bank|USAID|CGIAR|IDRC|[A-Z][A-Za-z.&\s-]{2,60})$/i, "")
+      .trim(),
+  );
 }
 
 function reindexReadableBlocks(blocks: ReadableBlock[]) {
@@ -3457,6 +4278,7 @@ function isLowSignalReaderFragment(text: string) {
 
 function isSuspiciousReadableText(text: string) {
   const signal = readerTextSignal(text);
+  if (/原文字层.{0,12}(?:缺损|缺失|不完整)/.test(text)) return true;
   if (signal.compact.length < 24) return false;
   if (looksLikeMixedReaderTableFragment(text)) return true;
   if (isSevereInterleavedReadableText(text)) return true;
@@ -3468,7 +4290,7 @@ function isSuspiciousReadableText(text: string) {
   if (/[\u4e00-\u9fff][a-z]{3,}[\u4e00-\u9fff]|[\u4e00-\u9fff][a-z]{3,}\s|[a-z]{3,}[\u4e00-\u9fff]/.test(text) && !/\b(?:http|doi|cnki)\b/i.test(text)) return true;
   if (/(?:\d{4}\s*年的?\s*){2,}|(?:\d+\.\d+%?\s*){3,}|(?:\[\d+\]\s*){4,}/.test(text)) return true;
   if (/(RERB|RERWD|BCR|HERR|URGE|Sop|EFORM|REFORM>|pPB|CGIAR|IDRC|gmon|film|het\s*a1|WRITTEN|pues|HAE|Doo|Diy|RAKES)/i.test(text) && signal.semanticRatio < 0.9) return true;
-  if (/(Variables|Coefficient|Indentation processing|Delay a leg processing|Std\.?|Mean|Min|Max|GLS|OLS|DID|TFP|SAR|SEM|SDM).{0,220}\d/i.test(text) && !/[。！？!?；;]/.test(text)) return true;
+  if (looksLikeReaderModelTableFragment(text, 220)) return true;
   return false;
 }
 
@@ -3563,7 +4385,7 @@ function cleanKeywordReadableText(text: string) {
 }
 
 const readerNumberedSectionLeadPattern =
-  "(?:\\d+(?:\\.\\d+){0,2}[.．、]?\\s*|[一二三四五六七八九十]+[、.．]\\s*)(?:引言|绪论|概述|文献综述|理论|方法与数据|研究方法|总结与讨论|方法|数据|变量|模型|实证|结果|讨论|结论|参考文献|Introduction|Methods?|Results?|Discussion|Conclusions?|References)";
+  "(?:\\d{1,2}(?:\\.\\d{1,2}){0,2}[.．、]?\\s*|[一二三四五六七八九十]+[、.．]\\s*)(?:引言|绪论|概述|文献综述|理论|方法与数据|研究方法|总结与讨论|方法|数据|变量|模型|实证|结果|讨论|结论|参考文献|Introduction|Methods?|Results?|Discussion|Conclusions?|References)";
 
 function prepareReadableText(text: string) {
   return text
@@ -3599,8 +4421,8 @@ function prepareReadableText(text: string) {
     .replace(/(中图分类号[^。\n]{0,140}?(?:文献标[志识]码|文献标志码)[^。\n]{0,140}?)(?=\s*(?:文章编号|Abstract\b))/gi, "$1\n")
     .replace(/(文章编号\s*[:：]?\s*[\d\s‐\-—–()（）A-Za-z]+)(?=\s*Abstract\b)/gi, "$1\n")
     .replace(/([\u4e00-\u9fffA-Za-z0-9）)])(?=(参考文献|References)\s*[:：]?\s*(?:\[\d|[0-9一]))/gi, "$1\n")
-    .replace(/([。！？；;])(?=((?:\d+[.．、]|\d+(?:\.\d+)+|[一二三四五六七八九十]+[、.．])\s*[^。！？\n]{2,54}))/g, "$1\n")
-    .replace(/\s+(?=((?:\d+[.．、]|\d+(?:\.\d+)+|[一二三四五六七八九十]+[、.．])\s*[^。！？\n]{2,54}))/g, "\n")
+    .replace(/([。！？；;])(?=((?:\d{1,2}[.．、]|\d{1,2}(?:\.\d{1,2})+|[一二三四五六七八九十]+[、.．])\s*[^。！？\n]{2,54}))/g, "$1\n")
+    .replace(/\s+(?=((?:\d{1,2}[.．、]|\d{1,2}(?:\.\d{1,2})+|[一二三四五六七八九十]+[、.．])\s*[^。！？\n]{2,54}))/g, "\n")
     .replace(/\s+(?=(参考文献|References)\b)/gi, "\n");
 }
 
@@ -3870,7 +4692,8 @@ function isSectionHeading(line: string) {
   if (looksLikeReaderBibliographyOrTableFragment(line)) return false;
   if (/^[一二三四五六七八九十]+[、.．]\s*/.test(line) && looksLikeReaderBodySentence(line)) return false;
   return (
-    /^(?:\d+[.．、]\s*|\d+(?:\.\d+)+\s*|[一二三四五六七八九十]+[、.．]\s*)[\u4e00-\u9fffA-Za-z]/.test(line) ||
+    /^[（(](?:\d+(?:\.\d+)*|[一二三四五六七八九十]+)[）)]\s*[\u4e00-\u9fffA-Za-z]/.test(line) ||
+    /^(?:\d{1,2}[.．、]\s*|\d{1,2}(?:\.\d{1,2})+\s*|[一二三四五六七八九十]+[、.．]\s*)[\u4e00-\u9fffA-Za-z]/.test(line) ||
     /^(引言|绪论|研究设计|研究方法|方法与数据|总结与讨论|研究目的与方法|农业职业经理人的定义与职责|提高农业生产效率|优化农产品质量安全|促进产业融合发展|数据来源|变量与数据|实证结果|结果分析|讨论|结论|结论与建议|参考文献|References|Introduction|Methods?|Results?|Discussion|Conclusions?)$/i.test(line)
   );
 }
@@ -4000,6 +4823,7 @@ function isReaderHeaderFooterLine(line: string) {
   if (/^(?:改\s*\d+|改革\s*REFORM|REFORM|E-GOVERNMENT|Total\s+No\.?\s*\d+|No\.?\s*\d+)\s*$/i.test(value)) return true;
   if (/^(?:Agricultural Economics and Management|The World Bank Research Observer|China Economic Review|中国农机装备|中国农村经济|电子政务)\b/i.test(value) && value.length <= 90) return true;
   if (/^(?:收稿日期|基金项目|作者简介|中图分类号|文献标识码)\s*[:：]/.test(value) && value.length <= 140) return true;
+  if (looksLikeReaderAuthorOrFundingMetadata(value)) return true;
   if (/责任编辑|Main\s+Abstracts/i.test(value) && value.length <= 220) return true;
   if (/^(?:第\s*)?\d+\s*(?:期|卷|页)\s*$/.test(value)) return true;
   return false;
@@ -4115,12 +4939,14 @@ function looksLikeReaderBodySentence(line: string) {
 function looksLikeReaderBibliographyOrTableFragment(line: string) {
   const value = cleanReaderSentence(line);
   const compact = value.replace(/\s+/g, "");
+  const hasProseSentenceEnd = /[。！？!?；;]|\.(?:\s|$)/.test(value);
   if (!value || compact.length < 2) return true;
   if (looksLikeMixedReaderTableFragment(value)) return true;
   if (/^(References|参考文献)$/i.test(value)) return true;
   if (/^\[\d+\]\s*[A-Z][A-Za-z-]+|^[A-Z][A-Za-z-]+,\s*[A-Z]\.|^[A-Z][A-Za-z-]+\s+et\s+al\.?,?\s*(?:19|20)\d{2}/i.test(value)) return true;
-  if (/^[（(]?(?:19|20)\d{2}[）)]?[，,;；.、]/.test(value)) return true;
+  if (/^[（(]?(?:19|20)\d{2}[）)]?[，,;；.、]/.test(value) && !looksLikeLeadingYearProseContinuation(value)) return true;
   if (/文责作者自负|问卷设计及数据收集方面所做出的重要贡献|作者简介|通讯作者|基金项目|收稿日期/.test(value)) return true;
+  if (looksLikeReaderAuthorOrFundingMetadata(value)) return true;
   if (/责任编辑|Main\s+Abstracts/i.test(value)) return true;
   if (/中国科学院|农业政策研究中心|地理科学与资源研究所|大学|学院|研究中心/.test(value) && /(工作|作者|研究生|教授|讲师|硕士|博士|简介)/.test(value) && value.length < 220) return true;
   if (/^《[^》]{2,40}》\s*(?:\([A-Z]{1,8}\))?/.test(value) && value.length < 80) return true;
@@ -4138,18 +4964,19 @@ function looksLikeReaderBibliographyOrTableFragment(line: string) {
   if (/(?:20\/20|30\/15|40\/10|50\/5|58\/2|60\/0).{0,220}(?:总计|选择|样本|OLS|Probit)/i.test(value)) return true;
   if (/^(?:N|Mean|Std\.?|Min|Max|变量|样本量)\b/i.test(value) && /\d/.test(value) && value.length < 140) return true;
   if (/^\d+(?:\.\d+)?(?:\s+|-|~|～|\d|%|\.|,|，){12,}$/.test(value)) return true;
-  if ((value.match(/\b(?:19|20)\d{2}\b/g) || []).length >= 4 && value.length < 220) return true;
+  if (!hasProseSentenceEnd && (value.match(/\b(?:19|20)\d{2}\b/g) || []).length >= 4 && value.length < 220) return true;
   return false;
 }
 
 function looksLikeMixedReaderTableFragment(line: string) {
   const value = line.replace(/\s+/g, " ").trim();
   if (!value || value.length < 40) return false;
+  const hasProseSentenceEnd = /[。！？!?；;]|\.(?:\s|$)/.test(value);
   if (/(?:变量定义|平均值|标准差|样本量|表\s*\d+|Table\s+\d+|N\s+Mean|Std\.?|Min\s+Max)/i.test(value) && /\d/.test(value)) return true;
-  if (/(?:Variables|Coefficient|Indentation processing|Delay a leg processing|Std\.?|Mean|Min|Max|GLS|OLS|DID|TFP|SAR|SEM|SDM|kernel density|control variables).{0,260}\d/i.test(value) && !/[。！？!?；;]/.test(value)) return true;
-  if (/(?:\b[A-Za-z]{2,12}\b\s+){4,}(?:-?\d+\.\d+|\d+\*\*\*)/.test(value) && !/[。！？!?；;]/.test(value)) return true;
-  if (/(?:The number of|Service-oriented|cooperatives|professional farmers|服务型企业|农民合作社|专业大户).{0,120}\d/i.test(value)) return true;
-  const noSentenceEnd = !/[。！？!?；;]/.test(value);
+  if (looksLikeReaderModelTableFragment(value)) return true;
+  if (/(?:\b[A-Za-z]{2,12}\b\s+){4,}(?:-?\d+\.\d+|\d+\*\*\*)/.test(value) && !hasProseSentenceEnd) return true;
+  if (/(?:The number of|Service-oriented|cooperatives|professional farmers|服务型企业|农民合作社|专业大户).{0,120}\d/i.test(value) && !hasProseSentenceEnd && readerTextSignal(value).digitRatio > 0.06) return true;
+  const noSentenceEnd = !hasProseSentenceEnd;
   const mixedTokens = (value.match(/[A-Za-z]{3,}[\u4e00-\u9fff]|[\u4e00-\u9fff][A-Za-z]{3,}/g) || []).length;
   const numbers = (value.match(/\d+(?:\.\d+)?%?/g) || []).length;
   const separators = (value.match(/[|/\\]{1,}| {2,}|　/g) || []).length;

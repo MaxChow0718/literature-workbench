@@ -1,6 +1,8 @@
 import { PrismaClient } from "@prisma/client";
 
 const prisma = new PrismaClient();
+const cliArgs = new Set(process.argv.slice(2));
+const shouldFix = cliArgs.has("--fix");
 
 const fields = [
   "researchTopic",
@@ -154,7 +156,6 @@ function sourceFor(payload, field) {
 }
 
 async function main() {
-  const args = new Set(process.argv.slice(2));
   const examples = Number(process.argv.find((arg) => arg.startsWith("--examples="))?.split("=")[1] || 12);
   const papers = await prisma.paper.findMany({
     select: {
@@ -192,6 +193,7 @@ async function main() {
   });
 
   const issues = [];
+  const repaired = [];
   for (const paper of papers) {
     const payload = parseJson(paper.keyInfoExtractions?.[0]?.resultJson);
     const source = paperSource(paper);
@@ -206,6 +208,10 @@ async function main() {
       }
       if (interpretiveFields.has(field) && sourceText && isCopiedAsJudgment(value, sourceText)) {
         issues.push({ type: "copied_source", paperId: paper.id, title: paper.title, field, value: value.slice(0, 220), sourceText: sourceText.slice(0, 220) });
+        if (shouldFix) {
+          await prisma.paper.update({ where: { id: paper.id }, data: { [field]: null } });
+          repaired.push({ paperId: paper.id, title: paper.title, field, action: "撤回贴原文式正式字段，保留待确认 AI 草稿" });
+        }
       }
       if (interpretiveFields.has(field) && isAwkwardJudgment(value)) {
         issues.push({ type: "awkward_judgment", paperId: paper.id, title: paper.title, field, value: value.slice(0, 220) });
@@ -222,13 +228,16 @@ async function main() {
   }, {});
 
   const summary = {
+    mode: shouldFix ? "fixed" : "audit_only",
     papers: papers.length,
     issueCount: issues.length,
     counts,
     examples: issues.slice(0, examples),
+    repairedCount: repaired.length,
+    repaired: repaired.slice(0, examples),
   };
   console.log(JSON.stringify(summary, null, 2));
-  if (issues.length && args.has("--strict")) process.exitCode = 1;
+  if (issues.length && cliArgs.has("--strict") && !shouldFix) process.exitCode = 1;
 }
 
 main()

@@ -1,6 +1,8 @@
 # Literature Workbench / 文献工作台
 
-面向高校学生、研究生、博士生、教师和科研人员的文献处理 Web MVP。应用覆盖“文献获取 -> 阅读理解 -> 翻译改写 -> 摘录笔记 -> 标签归档 -> 观点证据链 -> 知识树 -> 引用导出”的科研工作流。
+面向高校学生、研究生、博士生、教师和科研人员的文献处理 Web MVP。应用覆盖“文献获取 -> 阅读理解 -> 翻译改写 -> 摘录笔记 -> 标签归档 -> 观点证据链 -> 知识网络 -> 引用导出”的科研工作流。
+
+> 当前版本：`0.1.0-alpha`。项目采用 [Apache License 2.0](LICENSE)，目前仍是研究预览版，不承诺自动生成可投稿论文。参见 [开源准备清单](docs/OPEN_SOURCE_READINESS.md)、[贡献说明](CONTRIBUTING.md)、[安全策略](SECURITY.md)和[变更记录](CHANGELOG.md)。
 
 ## 项目结构
 
@@ -47,6 +49,21 @@ npm run audit:data
 
 生产构建启动后，可运行 `npm run test:smoke` 检查八个主页面、`/api/health` 和 `/api/papers` 的响应结构。`npm run health` 在应用不可达或健康检查失败时会返回非零退出码，适合接入自动化质量门。
 
+文献内容与研究材料可运行专项门禁：
+
+```bash
+npm run quality:audit-review
+npm run quality:audit-knowledge
+npm run quality:audit-evidence
+```
+
+证据页码可根据分页正文进行高置信回填。默认命令只预览；确认预览无误后才显式应用，匹配不到或跨页重复的内容不会猜测页码：
+
+```bash
+npm run quality:backfill-evidence-pages
+npm run quality:backfill-evidence-pages -- --apply
+```
+
 ## 数据库初始化
 
 本项目使用 Prisma ORM + SQLite：
@@ -62,12 +79,12 @@ npm run db:generate
 
 - Dashboard：首页统计、最近文献、最近摘录、最近笔记、知识树节点和 AI 建议。
 - 文献库：上传单个/多个 PDF，或上传包含 PDF 的 ZIP；导入后自动解析、生成摘要、抽取关键信息、归档到“自动解析”，并支持手动录入、BibTeX 导入、搜索、筛选、批量打标签、加入文件夹和导出。
-- 文献详情：元数据编辑、PDF 预览、文本提取、摘录、笔记、翻译、改写、关键内容提取确认、引用预览。
+- 文献详情：元数据编辑、PDF 预览、文本提取、摘录、笔记、翻译、改写、关键内容提取确认、引用预览，以及基于开放元数据的前向/后向引文发现。
 - PDF 阅读页：三栏布局，支持选中文本保存摘录、翻译、改写、本地库搜索、关联观点和知识树节点。
 - 知识树：创建主题、理论、方法、变量、结论等节点，AI 建议需确认，支持关联文献和摘录。
 - 观点证据链：观点、原文语句、解释、来源文献、适用位置和导出。
-- 文献矩阵：选择文献生成矩阵，支持 CSV、Markdown、Word 兼容文本和引用导出。
-- 设置页：术语表、引用格式模板、真实 AI Provider、OCR 和 Zotero 连接状态，以及数据导出入口。
+- 文献矩阵：选择文献生成矩阵，支持 CSV、Markdown、Word 原生引用文档和引用导出。
+- 设置页：术语表、引用格式模板、真实 AI Provider、OCR、Zotero 双向题录同步，以及数据导出入口。
 
 ## API 路由概览
 
@@ -77,12 +94,14 @@ npm run db:generate
 - `GET/POST /api/papers/[id]/notes`，`GET/POST /api/papers/[id]/excerpts`
 - `POST /api/papers/[id]/translations`，`POST /api/papers/[id]/rewrites`
 - `GET/POST /api/papers/[id]/key-info`，`POST /api/papers/[id]/key-info/confirm`
+- `GET/POST /api/papers/[id]/citation-discovery`
 - `GET/POST /api/search`
 - `GET/POST /api/knowledge-nodes`，`PATCH/DELETE /api/knowledge-nodes/[id]`
 - `POST /api/knowledge-nodes/[id]/link-paper`，`POST /api/knowledge-nodes/[id]/link-excerpt`
 - `GET/POST /api/claims`，`POST /api/claims/[id]/evidence`
 - `POST /api/review/matrix`
 - `POST /api/bibtex`，`POST /api/ris`
+- `GET /api/zotero/status`，`GET/POST /api/zotero/import`，`POST /api/zotero/sync-paper`
 - `GET /api/export/bibtex`，`GET /api/export/ris`，`GET /api/export/matrix`，`GET /api/export/evidence`，`GET /api/export/excerpts`，`GET /api/export/word`
 - `GET/POST /api/settings/glossary`，`GET/POST /api/settings/citation-styles`
 
@@ -114,7 +133,8 @@ AI 统一封装在 `src/lib/ai-service.ts`，页面和 API 不直接写死模型
 - 单篇文献笔记：Markdown
 - 摘录：Markdown
 - 证据链：Markdown / CSV
-- 文献矩阵：CSV / Markdown / Word 兼容文本
+- 文献矩阵：CSV / Markdown
+- Word：包含来源列表、可更新引用字段和参考文献字段的 `.docx`；仍可用 `?format=markdown` 导出纯文本素材
 - 参考文献：BibTeX / RIS
 - 引用格式：APA、GB/T 7714、BibTeX 基础生成
 
@@ -124,6 +144,7 @@ AI 统一封装在 `src/lib/ai-service.ts`，页面和 API 不直接写死模型
 - 本地文件通过受控 API 预览，不向前端暴露真实服务器路径。
 - 删除文献时，关联笔记、摘录、翻译、改写、证据、知识树关系会随 Prisma 级联清理。
 - 不实现绕过 CNKI、Web of Science、Elsevier、Springer、Wiley、JSTOR 等平台权限或付费墙的下载功能。
+- Semantic Scholar 引文结果只作为外部候选；用户确认后才导入题录，系统不会自动下载受限全文。
 - 文献来源记录 `sourceType`，包括 `user_upload`、`manual_entry`、`doi_lookup`、`open_access_link`、`external_database_link`。
 
 ## 已完成清单

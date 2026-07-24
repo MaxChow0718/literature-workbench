@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
-import { getDefaultUserId } from "@/lib/bootstrap";
-import { aiService } from "@/lib/ai-service";
+import { getCurrentWorkspaceId, getDefaultUserId } from "@/lib/bootstrap";
+import { resolveBackgroundTask, updateBackgroundTask } from "@/lib/background-tasks";
 import { prisma } from "@/lib/prisma";
-import { replaceOpenKeyInfoDraft } from "@/lib/key-info-lifecycle.mjs";
-import { assessTextQuality, cleanExtractedText, safeCleanValue } from "@/lib/text-quality";
+import { assessTextQuality, cleanExtractedText } from "@/lib/text-quality";
+import { regenerateGroundedKeyInfo } from "@/lib/grounded-key-info-client";
 
 export const runtime = "nodejs";
 
@@ -17,94 +17,141 @@ type RebuildResult = {
 
 export async function POST(request: Request) {
   const userId = await getDefaultUserId();
+  const workspaceId = await getCurrentWorkspaceId();
   const body = await request.json().catch(() => ({}));
   const requestedIds = Array.isArray(body.paperIds) ? body.paperIds.filter((id: unknown) => typeof id === "string" && id.trim()) : [];
   const limit = Math.max(1, Math.min(Number(body.limit || 8), 12));
   const offset = Math.max(0, Number(body.offset || 0));
   const includeWeakText = Boolean(body.includeWeakText);
-
-  const papers = await prisma.paper.findMany({
-    where: requestedIds.length ? { userId, id: { in: requestedIds } } : { userId },
-    select: {
-      id: true,
-      workspaceId: true,
-      title: true,
-      abstract: true,
-      keywords: true,
-      extractedText: true,
-      pdfText: true,
-      updatedAt: true,
-      keyInfoExtractions: {
-        select: { id: true, status: true, createdAt: true },
-        orderBy: { createdAt: "desc" },
-        take: 1,
-      },
-    },
-    orderBy: [{ updatedAt: "desc" }],
-    skip: requestedIds.length ? 0 : offset,
-    take: requestedIds.length ? Math.min(requestedIds.length, limit) : limit,
+  const resultUrl = normalizeLocalResultUrl(body.resultUrl, "/health");
+  const backgroundTask = await resolveBackgroundTask(request, {
+    userId,
+    workspaceId,
+    kind: "ai_analysis",
+    title: `重建 ${requestedIds.length || limit} 篇 AI 精读候选`,
+    totalItems: requestedIds.length || limit,
+    resultUrl,
   });
 
-  const results: RebuildResult[] = [];
+  try {
+    await updateBackgroundTask(backgroundTask.id, userId, {
+      status: "running",
+      stage: "metadata",
+      message: "正在读取正文质量和已有精读版本。",
+    });
+    const papers = await prisma.paper.findMany({
+      where: requestedIds.length ? { userId, id: { in: requestedIds } } : { userId },
+      select: {
+        id: true,
+        workspaceId: true,
+        title: true,
+        abstract: true,
+        keywords: true,
+        extractedText: true,
+        pdfText: true,
+        updatedAt: true,
+        keyInfoExtractions: {
+          select: { id: true, status: true, createdAt: true },
+          orderBy: { createdAt: "desc" },
+          take: 1,
+        },
+      },
+      orderBy: [{ updatedAt: "desc" }],
+      skip: requestedIds.length ? 0 : offset,
+      take: requestedIds.length ? Math.min(requestedIds.length, limit) : limit,
+    });
 
-  for (const paper of papers) {
-    const sourceText = buildRebuildSourceText([paper.title, paper.abstract, paper.keywords, paper.extractedText || paper.pdfText].filter(Boolean).join("\n\n"));
-    const quality = assessTextQuality(sourceText);
-    if (!quality.usable && !includeWeakText) {
+    const results: RebuildResult[] = [];
+    const totalItems = Math.max(1, papers.length);
+
+    for (const [index, paper] of papers.entries()) {
+      await updateBackgroundTask(backgroundTask.id, userId, {
+        status: "running",
+        stage: "ai_analysis",
+        processedItems: index,
+        totalItems,
+        paperId: paper.id,
+        resultUrl: `/papers/${paper.id}#key-info-review`,
+        message: `${index + 1}/${papers.length} · 正在精读《${paper.title}》。`,
+      });
+      const sourceText = buildRebuildSourceText([paper.title, paper.abstract, paper.keywords, paper.extractedText || paper.pdfText].filter(Boolean).join("\n\n"));
+      const quality = assessTextQuality(sourceText);
+      if (!quality.usable && !includeWeakText) {
+        results.push({
+          paperId: paper.id,
+          title: paper.title,
+          status: "skipped",
+          reason: `正文质量不足，未重建：${quality.reason}。请先 OCR 或补摘要。`,
+        });
+        await updateBackgroundTask(backgroundTask.id, userId, {
+          status: "running",
+          stage: "ai_analysis",
+          processedItems: index + 1,
+          totalItems,
+          message: `${index + 1}/${papers.length} · 《${paper.title}》正文不足，已跳过并保留原数据。`,
+        });
+        continue;
+      }
+
+      // Reuse the single-paper production pipeline so batch and manual rebuilds
+      // share the same field normalization, grounding and not-applicable rules.
+      const keyInfoPayload = await regenerateGroundedKeyInfo(request, paper.id);
+      const keyInfo = keyInfoPayload.keyInfo || {};
+      const extraction = keyInfoPayload.extraction;
+
       results.push({
         paperId: paper.id,
         title: paper.title,
-        status: "skipped",
-        reason: `正文质量不足，未重建：${quality.reason}。请先 OCR 或补摘要。`,
+        status: "rebuilt",
+        reason: keyInfo.reviewReminder || keyInfoPayload.reviewReminder || "已生成新的 AI 精读候选，等待人工确认。",
+        extractionId: extraction?.id,
       });
-      continue;
+      await updateBackgroundTask(backgroundTask.id, userId, {
+        status: "running",
+        stage: "verifying",
+        processedItems: index + 1,
+        totalItems,
+        paperId: paper.id,
+        resultUrl: `/papers/${paper.id}#key-info-review`,
+        message: `${index + 1}/${papers.length} · 新精读候选已保存，等待人工确认。`,
+      });
     }
 
-    const keyInfo = await aiService.extractKeyInfoFromPaper({
-      title: paper.title,
-      keywords: paper.keywords || undefined,
-      text: sourceText,
+    const rebuilt = results.filter((item) => item.status === "rebuilt").length;
+    const skipped = results.filter((item) => item.status === "skipped").length;
+    await updateBackgroundTask(backgroundTask.id, userId, {
+      status: "completed",
+      stage: "completed",
+      processedItems: papers.length,
+      totalItems,
+      resultUrl,
+      message: `已重建 ${rebuilt} 篇精读候选，跳过 ${skipped} 篇正文不足文献；所有结果仍需人工确认。`,
     });
-
-    const resultJson = JSON.stringify({
-      ...keyInfo,
-      rebuildPolicy:
-        "批量重建的 AI 精读草稿只作为候选。用户点击采用或保存检查前，不会写入正式文献字段、知识网络或综述矩阵。",
-      sourcePolicy:
-        "系统只基于用户已上传 PDF、摘要、关键词和合法开放元数据生成判断；没有原文证据的字段必须显示为候选或待补证据。",
-      generatedBy: "batch_rebuild_key_info",
+    return NextResponse.json({
+      processed: results.length,
+      rebuilt,
+      skipped,
+      nextOffset: requestedIds.length ? null : offset + papers.length,
+      results,
+      backgroundTaskId: backgroundTask.id,
+      reviewReminder:
+        "建议按每批 8-12 篇重建。全库 90 多篇可以连续运行多批；系统会清掉旧 pending 草稿，但不会覆盖已确认字段和人工笔记。",
     });
-
-    const { extraction } = await replaceOpenKeyInfoDraft(prisma, {
-      userId,
-      workspaceId: paper.workspaceId,
-      paperId: paper.id,
-      resultJson,
-      suggestion: {
-        content: resultJson,
-        reason: "批量重建生成的新精读候选。请进入文献详情页核对、采用、修改或标记需补证据。",
-        sourceText: safeCleanValue(sourceText, "", 1400),
-      },
+  } catch (error) {
+    await updateBackgroundTask(backgroundTask.id, userId, {
+      status: "failed",
+      stage: "failed",
+      message: "批量精读在处理中断，已确认字段和人工笔记没有被覆盖。",
+      error: error instanceof Error ? error.message : "批量精读失败",
+      resultUrl,
     });
-
-    results.push({
-      paperId: paper.id,
-      title: paper.title,
-      status: "rebuilt",
-      reason: keyInfo.reviewReminder || "已生成新的 AI 精读候选，等待人工确认。",
-      extractionId: extraction.id,
-    });
+    return NextResponse.json({ error: error instanceof Error ? error.message : "批量精读失败" }, { status: 500 });
   }
+}
 
-  return NextResponse.json({
-    processed: results.length,
-    rebuilt: results.filter((item) => item.status === "rebuilt").length,
-    skipped: results.filter((item) => item.status === "skipped").length,
-    nextOffset: requestedIds.length ? null : offset + papers.length,
-    results,
-    reviewReminder:
-      "建议按每批 8-12 篇重建。全库 90 多篇可以连续运行多批；系统会清掉旧 pending 草稿，但不会覆盖已确认字段和人工笔记。",
-  });
+function normalizeLocalResultUrl(value: unknown, fallback: string) {
+  const candidate = typeof value === "string" ? value.trim() : "";
+  return candidate.startsWith("/") && !candidate.startsWith("//") ? candidate : fallback;
 }
 
 function buildRebuildSourceText(raw: string) {

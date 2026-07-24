@@ -12,7 +12,17 @@ function writingUseFor(type, title) {
 }
 
 function noteFor(node, edgeCount, writingUse) {
-  return `系统整理状态：该节点已有 ${node.paperCount} 篇支撑文献、${node.evidenceCount} 条原文摘录和 ${edgeCount} 条网络关系，可作为“${writingUse}”的候选综述单元。正式写作前仍需回到阅读页核对代表性原文语境、页码和引用格式。`;
+  const counts = `该节点已有 ${node.paperCount} 篇支撑文献、${node.evidenceCount} 条原文摘录和 ${edgeCount} 条网络关系`;
+  if (node.paperCount >= 8 && node.evidenceCount >= 5 && edgeCount >= 5) {
+    return `系统整理状态：${counts}，可作为“${writingUse}”的候选综述单元。正式写作前仍需回到阅读页核对代表性原文语境、页码和引用格式。`;
+  }
+  if (node.paperCount >= 3 && node.evidenceCount > 0) {
+    return `系统整理状态：${counts}，已有跨文献线索和句级证据，但证据厚度尚未达到精品综述单元。下一步补代表性原文、反向证据和边界条件。`;
+  }
+  if (node.paperCount > 0) {
+    return `系统整理状态：${counts}，目前仍是文献线索，不能直接写成领域共识。下一步先补原文摘录，再判断它与理论、方法或变量的关系。`;
+  }
+  return `系统整理状态：${counts}，尚无文献支撑，暂不进入核心网络。`;
 }
 
 async function main() {
@@ -27,23 +37,31 @@ async function main() {
     .sort((a, b) => b.node.paperCount + b.node.evidenceCount + b.edgeCount - (a.node.paperCount + a.node.evidenceCount + a.edgeCount))
     .slice(0, 12);
 
-  for (const { node, edgeCount } of eligible) {
+  const eligibleIds = new Set(eligible.map(({ node }) => node.id));
+  let refreshedSystemNotes = 0;
+  for (const node of nodes) {
+    const edgeCount = node.outgoingEdges.length + node.incomingEdges.length;
+    const isEligible = eligibleIds.has(node.id);
     const writingUse = node.writingUse || writingUseFor(node.type, node.title);
+    const refreshSystemNote = !node.userNote || /^系统整理状态：/.test(node.userNote);
+    if (!isEligible && !refreshSystemNote) continue;
     await prisma.knowledgeNode.update({
       where: { id: node.id },
       data: {
-        status: "completed",
+        status: isEligible ? "completed" : node.status === "completed" ? (node.paperCount >= 3 ? "frequent" : "appeared") : node.status,
         writingUse,
-        userNote: node.userNote || noteFor(node, edgeCount, writingUse),
+        userNote: refreshSystemNote ? noteFor(node, edgeCount, writingUse) : node.userNote,
         lastLitAt: new Date(),
       },
     });
+    if (refreshSystemNote) refreshedSystemNotes += 1;
   }
 
   console.log(
     JSON.stringify(
       {
         updated: eligible.length,
+        refreshedSystemNotes,
         titles: eligible.map(({ node }) => node.title),
       },
       null,

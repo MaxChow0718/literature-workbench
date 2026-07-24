@@ -4,6 +4,15 @@ export const QUALITY_USABLE_SCORE = 82;
 export const QUALITY_EXCELLENT_SCORE = 95;
 
 import { isSuspiciousJournalForPaper } from "@/lib/metadata-quality";
+import { inferPublicationKind } from "@/lib/text-quality";
+import { stripAcademicTitleSubtitle } from "@/lib/paper-title-match.mjs";
+import { hasCrossLanguageTitleSupport } from "@/lib/cross-language-title-match.mjs";
+import {
+  researchClusterReviewCap,
+  researchEvidenceReviewCap,
+  researchWorkspaceReviewCap,
+  scoreResearchCluster,
+} from "@/lib/research-cluster-quality.mjs";
 
 export type QualityLevel = "excellent" | "usable" | "needs_polish" | "blocked";
 
@@ -11,8 +20,10 @@ export type PaperLike = {
   id?: string | null;
   title?: string | null;
   fileName?: string | null;
+  storageKey?: string | null;
   abstract?: string | null;
   journal?: string | null;
+  publisher?: string | null;
   year?: number | string | null;
   doi?: string | null;
   keywords?: string | null;
@@ -45,8 +56,17 @@ export type PaperLike = {
   evidenceLinks?: unknown[] | null;
   evidences?: unknown[] | null;
   knowledgeNodes?: unknown[] | null;
+  keyInfoReviewStatus?: string | null;
+  keyInfoAssistedReviewCompleted?: boolean | null;
   hasKeyInfoSuggestion?: boolean | null;
   keyInfoSuggestionFields?: string[] | null;
+  _count?: {
+    pageTexts?: number | null;
+    excerpts?: number | null;
+    evidenceLinks?: number | null;
+    evidences?: number | null;
+    knowledgeNodes?: number | null;
+  } | null;
 };
 
 export type PaperHealthCheck = {
@@ -157,6 +177,7 @@ export type ResearchCluster = {
   type: "topic" | "theory" | "method" | "variable" | "gap";
   paperCount: number;
   evidenceCount: number;
+  confirmedPaperCount: number;
   papers: Array<{ id?: string | null; title: string; year?: string | number | null; journal?: string | null }>;
   theories: string[];
   methods: string[];
@@ -217,33 +238,72 @@ export type ResearchWorkspaceReport = {
 export function analyzePaperHealth(paper: PaperLike): PaperHealthReport {
   const text = paper.extractedText || paper.pdfText || "";
   const authorCount = paper.authorNames?.length ?? (Array.isArray(paper.authors) ? paper.authors.length : 0);
-  const evidenceCount = (paper.evidenceLinks?.length ?? 0) + (paper.evidences?.length ?? 0);
-  const excerptCount = paper.excerpts?.length ?? 0;
+  const evidenceCount = Math.max(
+    (paper.evidenceLinks?.length ?? 0) + (paper.evidences?.length ?? 0),
+    (paper._count?.evidenceLinks ?? 0) + (paper._count?.evidences ?? 0),
+  );
+  const excerptCount = Math.max(paper.excerpts?.length ?? 0, paper._count?.excerpts ?? 0);
+  const knowledgeNodeCount = Math.max(paper.knowledgeNodes?.length ?? 0, paper._count?.knowledgeNodes ?? 0);
+  const hasReadableText = paper.ocrStatus !== "needs_ocr" && (hasLongText(text, 600) || (paper._count?.pageTexts ?? 0) > 0);
   const sourceMismatch = hasTitleTextMismatch(paper);
-  const hasConfirmedKeyInfo = hasText(paper.researchTopic) && hasText(paper.researchMethod) && hasText(paper.mainFindings);
   const hasPendingKeyInfo =
     Boolean(paper.hasKeyInfoSuggestion) ||
     (paper.keyInfoSuggestionFields ?? []).filter((field) => ["researchTopic", "researchMethods", "researchMethod", "mainFindings"].includes(field)).length >= 2;
+  const hasConfirmedKeyInfo =
+    !hasPendingKeyInfo && hasText(paper.researchTopic) && hasText(paper.researchMethod) && hasText(paper.mainFindings);
+  const deepReadCount = [paper.academicContribution, paper.researchGaps, paper.futureDirections, paper.innovations, paper.limitations]
+    .filter((value) => hasText(value)).length;
+  const hasDeepReadJudgment = deepReadCount >= 2;
+  const assistedReviewCompleted = Boolean(paper.keyInfoAssistedReviewCompleted);
   const humanReviewed = hasHumanReviewedPaper(paper);
+  const publicationKind = inferPublicationKind({
+    fileName: paper.fileName,
+    title: paper.title,
+    source: paper.publisher,
+    text: text.slice(0, 4_000),
+  });
+  const journalRequired = publicationKind === "journal-article";
+  const journalOk = !journalRequired || hasUsefulJournal(paper.journal, paper.title, paper.fileName);
   const checks: PaperHealthCheck[] = [
     check("title", "题名", hasUsefulTitle(paper.title, paper.fileName), "题名可靠，适合进入检索和引用。", "题名像文件名或占位符，需要确认。", "确认题名"),
     check("authors", "作者", authorCount > 0, "已有作者信息。", "作者缺失，会影响引用格式和证据来源。", "补作者"),
-    check("journal", "期刊", hasUsefulJournal(paper.journal, paper.title, paper.fileName), "已有可靠期刊信息。", "期刊缺失、错配或像表格/参考文献碎片，导出参考文献会不完整。", "补期刊"),
+    check(
+      "journal",
+      journalRequired ? "期刊" : "文献来源",
+      journalOk,
+      journalRequired ? "已有可靠期刊信息。" : publicationKind === "dissertation" ? "已识别为学位论文，不要求填写期刊。" : "该文献类型不强制要求期刊。",
+      "期刊缺失、错配或像表格/参考文献碎片，导出参考文献会不完整。",
+      "补期刊",
+    ),
     check("year", "年份", hasUsefulYear(paper.year), "已有可靠年份信息。", "年份缺失或不可信，会影响排序、引用和综述脉络。", "补年份"),
     check("abstract", "摘要", hasLongText(paper.abstract, 80), "摘要可用于快读和关键字段提取。", "摘要缺失或太短，AI 总结容易失真。", "补摘要"),
-    check("sourceMatch", "题文一致", !sourceMismatch, "题名、摘要和正文主题基本一致。", "题名与正文主题疑似错配，可能是 PDF 文件、题录或解析结果串文。", "核对题文"),
-    check("text", "全文文本", paper.ocrStatus !== "needs_ocr" && hasLongText(text, 600), "全文文本可读，适合阅读和搜索。", "全文文本质量不足，建议 OCR 或人工补录摘要。", "处理 OCR"),
+    check("sourceMatch", "题文匹配", !sourceMismatch, "题名、摘要和正文主题基本一致。", "题名与正文主题疑似错配，可能是 PDF 文件、题录或解析结果串文。", "核对题文"),
+    check("text", "全文文本", hasReadableText, "全文文本可读，适合阅读和搜索。", "全文文本质量不足，建议 OCR 或人工补录摘要。", "处理 OCR"),
     check(
       "keyInfo",
       "关键内容",
-      hasConfirmedKeyInfo || hasPendingKeyInfo,
-      hasConfirmedKeyInfo ? "主题、方法和结论已形成正式结构化字段。" : "已有待确认 AI 精读建议，确认后可进入矩阵和知识网络。",
-      "关键字段不完整，矩阵和知识网络会变弱。",
-      hasPendingKeyInfo ? "确认精读建议" : "提取/确认字段",
+      hasConfirmedKeyInfo,
+      "主题、方法和结论已形成正式结构化字段。",
+      hasPendingKeyInfo
+        ? "正式字段旁还有新的 AI 精读建议或冲突待确认；处理后才进入正式矩阵。"
+        : assistedReviewCompleted
+          ? "已完成辅助审核；缺失字段没有通过原文定位和语义支撑门，因此没有被强行填入。"
+          : "关键字段不完整，矩阵和知识网络会变弱。",
+      hasPendingKeyInfo ? "确认精读建议" : assistedReviewCompleted ? "补原文证据或换用更合适文献" : "提取/确认字段",
+    ),
+    check(
+      "deepRead",
+      "深度精读",
+      hasDeepReadJudgment,
+      "贡献、空白、局限或未来方向中至少两项已有可靠判断。",
+      assistedReviewCompleted
+        ? "已审核贡献、空白、局限和未来方向；当前原文不足以稳定形成其中至少两项判断，不能把缺口写成确定结论。"
+        : "基础结论已经可用，但贡献、研究空白、局限或未来方向仍缺少足够依据，不能称为完整精读。",
+      assistedReviewCompleted ? "补充更强文献或可定位原文" : "补深度判断",
     ),
     check("evidence", "原文证据", evidenceCount > 0 || excerptCount > 0, "已有摘录或证据，可以追溯原文。", "还缺原文证据，结论只能作为候选。", "保存摘录/证据"),
-    check("knowledge", "知识网络", (paper.knowledgeNodes?.length ?? 0) > 0, "已关联知识节点。", "还没有进入知识网络。", "关联知识节点"),
-    check("reviewed", "人工确认", humanReviewed, "用户已经标记为已读或完成精读确认。", "这是自动解析结果，还没有经过用户精读确认。", "标记已读/确认"),
+    check("knowledge", "知识网络", knowledgeNodeCount > 0, "已关联知识节点。", "还没有进入知识网络。", "关联知识节点"),
+    check("reviewed", "审核状态", humanReviewed, "本篇已完成用户确认或辅助审核；质量缺口会继续单独显示。", "本篇尚未完成用户确认或辅助审核。", "完成审核"),
   ];
 
   const rawScore = scorePaperHealthChecks(checks);
@@ -284,9 +344,9 @@ export function analyzePaperHealth(paper: PaperLike): PaperHealthReport {
     checks,
     polishChecks,
     nextAction: buildPaperNextAction(next, onlyCitationGaps),
-    canEnterMatrix: !sourceMismatch && score >= 65 && (hasConfirmedKeyInfo || hasPendingKeyInfo),
+    canEnterMatrix: !sourceMismatch && score >= 65 && hasConfirmedKeyInfo,
     canEnterEvidence: evidenceCount > 0 || excerptCount > 0,
-    canEnterKnowledgeNetwork: !sourceMismatch && ((paper.knowledgeNodes?.length ?? 0) > 0 || hasText(paper.researchTopic) || hasPendingKeyInfo),
+    canEnterKnowledgeNetwork: !sourceMismatch && (knowledgeNodeCount > 0 || hasText(paper.researchTopic) || hasPendingKeyInfo),
   };
 }
 
@@ -295,7 +355,9 @@ export function analyzeClaimTrust(claim: ClaimLike): ClaimTrustReport {
   const supportCount = links.length;
   const paperIds = new Set(links.map((link) => link.paper?.title || link.paper?.doi).filter(Boolean));
   const paperCount = paperIds.size || supportCount;
-  const methodCount = new Set(links.map((link) => normalizeValue(link.paper?.researchMethod)).filter(Boolean)).size;
+  const methodCount = new Set(
+    links.flatMap((link) => splitResearchTerms(link.paper?.researchMethod)),
+  ).size;
   const hasTraceableQuote = links.some((link) => hasLongText(link.originalText, 18));
   const hasExplanation = links.some((link) => hasLongText(link.chineseExplanation, 12));
   let score = 12;
@@ -455,7 +517,10 @@ export function analyzeResearchWorkspace(input: { papers: PaperLike[]; claims?: 
   const reviewedRatio = papers.length ? reviewedCount / papers.length : 0;
   const excellentRatio = papers.length ? excellentCount / papers.length : 0;
   const autoReadyRatio = papers.length ? autoReadyCount / papers.length : 0;
-  const opportunityCap = papers.length === 0 ? 48 : autoReadyRatio >= 0.85 ? 94 : reviewedRatio < 0.1 ? 84 : reviewedRatio < 0.35 ? 89 : reviewedRatio < 0.7 ? 94 : 100;
+  const opportunityCap = Math.min(
+    papers.length === 0 ? 48 : autoReadyRatio >= 0.85 ? 94 : 86,
+    reviewedCount < 3 ? 72 : reviewedRatio < 0.1 ? 78 : reviewedRatio < 0.35 ? 88 : reviewedRatio < 0.7 ? 94 : 96,
+  );
   const opportunities = buildResearchOpportunities(researchPapers, clusters, claimTrust)
     .map((item) => {
       const score = clamp(Math.min(item.score, opportunityCap), 0, 100);
@@ -479,7 +544,7 @@ export function analyzeResearchWorkspace(input: { papers: PaperLike[]; claims?: 
   const opportunityScore = opportunities.length ? averageNumbers(opportunities.map((item) => item.score)) : 0;
   const weightedScore = (paperScore * 0.18 + coverage.score * 0.22 + evidenceScore * 0.18 + network.score * 0.18 + opportunityScore * 0.14) / 0.9;
   const rawScore = clamp(Math.round(weightedScore - Math.min(repairBacklogCount * 3, 9)), 0, 100);
-  const reviewCap = papers.length === 0 ? 48 : autoReadyRatio >= 0.85 ? 96 : reviewedRatio < 0.1 ? 82 : reviewedRatio < 0.35 ? 88 : reviewedRatio < 0.7 ? 93 : 100;
+  const reviewCap = researchWorkspaceReviewCap({ paperCount: papers.length, reviewedCount });
   const excellentCap = papers.length === 0 ? 48 : excellentRatio < 0.1 ? 84 : excellentRatio < 0.3 ? 90 : excellentRatio < 0.6 ? 94 : 100;
   const score = clamp(Math.min(rawScore, reviewCap, excellentCap), 0, 100);
   const tone: Tone = score >= QUALITY_EXCELLENT_SCORE ? "green" : score >= 62 ? "amber" : "red";
@@ -518,6 +583,7 @@ function buildPaperNextAction(next?: PaperHealthCheck, onlyCitationGaps = false)
     sourceMatch: "先核对题名和 PDF 正文是否属于同一篇文章。若题录错配，后续 AI 精读、知识节点和矩阵都会跟着错。",
     text: "先处理 OCR 或重提全文。正文可读之后，再去阅读页选句、保存证据和建立知识节点。",
     keyInfo: "先确认精读建议。把研究方向、理论、方法、结论和空白确认后，再进入矩阵和知识网络。",
+    deepRead: "先从文献综述、讨论和结论中核对贡献、研究空白、局限或未来方向；至少确认两项，才进入精品档。",
     evidence: "先去阅读页保存至少一条原文证据。没有证据的结论只能作为候选，不建议进入正式综述。",
     knowledge: "先把这篇文献关联到知识网络节点。关联后才能看到它支撑哪些主题、理论、方法和研究空白。",
     reviewed: "先进入阅读页完成精读或在详情页标记已读。自动解析可用于初筛，但精品档必须经过人工确认。",
@@ -538,6 +604,7 @@ function scorePaperHealthChecks(checks: PaperHealthCheck[]) {
     sourceMatch: 12,
     text: 18,
     keyInfo: 18,
+    deepRead: 10,
     evidence: 14,
     knowledge: 6,
     reviewed: 6,
@@ -599,7 +666,7 @@ function buildResearchClusters(papers: PaperLike[], nodes: KnowledgeNodeLike[]):
   const buckets = new Map<string, ResearchCluster>();
 
   for (const paper of papers) {
-    const paperEvidenceCount = (paper.excerpts?.length ?? 0) + (paper.evidenceLinks?.length ?? 0) + (paper.evidences?.length ?? 0);
+    const keyInfoConfirmed = paper.keyInfoReviewStatus === "confirmed";
     const paperBrief = { id: paper.id, title: paperTitle(paper), year: paper.year, journal: normalizeValue(paper.journal) || null };
     const topicTerms = splitResearchTerms(paper.researchTopic || paper.keywords).slice(0, 3);
     const theoryTerms = splitResearchTerms(paper.theoreticalBases).slice(0, 4);
@@ -608,12 +675,12 @@ function buildResearchClusters(papers: PaperLike[], nodes: KnowledgeNodeLike[]):
     const gapTerms = splitResearchGapTerms([paper.researchGaps, paper.limitations, paper.futureDirections].filter(Boolean).join("；")).slice(0, 3);
 
     for (const topic of topicTerms.length ? topicTerms : [inferClusterTopic(paper)]) {
-      addClusterEvidence(buckets, topic, "topic", paperBrief, paperEvidenceCount, theoryTerms, methodTerms, gapTerms);
+      addClusterEvidence(buckets, topic, "topic", paperBrief, 0, keyInfoConfirmed, theoryTerms, methodTerms, gapTerms);
     }
-    for (const theory of theoryTerms) addClusterEvidence(buckets, theory, "theory", paperBrief, paperEvidenceCount, theoryTerms, methodTerms, gapTerms);
-    for (const method of methodTerms) addClusterEvidence(buckets, method, "method", paperBrief, paperEvidenceCount, theoryTerms, methodTerms, gapTerms);
-    for (const variable of variableTerms) addClusterEvidence(buckets, variable, "variable", paperBrief, paperEvidenceCount, theoryTerms, methodTerms, gapTerms);
-    for (const gap of gapTerms) addClusterEvidence(buckets, shortLabel(gap), "gap", paperBrief, paperEvidenceCount, theoryTerms, methodTerms, [gap]);
+    for (const theory of theoryTerms) addClusterEvidence(buckets, theory, "theory", paperBrief, 0, keyInfoConfirmed, theoryTerms, methodTerms, gapTerms);
+    for (const method of methodTerms) addClusterEvidence(buckets, method, "method", paperBrief, 0, keyInfoConfirmed, theoryTerms, methodTerms, gapTerms);
+    for (const variable of variableTerms) addClusterEvidence(buckets, variable, "variable", paperBrief, 0, keyInfoConfirmed, theoryTerms, methodTerms, gapTerms);
+    for (const gap of gapTerms) addClusterEvidence(buckets, shortLabel(gap), "gap", paperBrief, 0, keyInfoConfirmed, theoryTerms, methodTerms, [gap]);
   }
 
   for (const node of nodes) {
@@ -628,21 +695,30 @@ function buildResearchClusters(papers: PaperLike[], nodes: KnowledgeNodeLike[]):
   return Array.from(buckets.values())
     .map((cluster) => {
       const uniquePapers = uniqueBy(cluster.papers, (paper) => paper.id || paper.title);
+      const uniqueTheories = uniqueList(cluster.theories).slice(0, 6);
+      const uniqueMethods = uniqueList(cluster.methods).slice(0, 6);
+      const uniqueGaps = uniqueList(cluster.gaps).filter(isUsefulResearchGap).slice(0, 4);
       const traceablePaperCount = uniquePapers.length;
       const paperCount = Math.max(cluster.paperCount, traceablePaperCount);
       const evidenceCount = cluster.evidenceCount;
-      const traceabilityPenalty = traceablePaperCount === 0 ? 32 : traceablePaperCount === 1 ? 12 : 0;
-      const strength = clamp(Math.round(Math.min(paperCount, 5) * 10 + Math.min(evidenceCount, 8) * 5 + cluster.theories.length * 4 + cluster.methods.length * 4 - traceabilityPenalty), 0, 100);
+      const strength = scoreResearchCluster({
+        paperCount,
+        evidenceCount,
+        confirmedPaperCount: cluster.confirmedPaperCount,
+        theoryCount: uniqueTheories.length,
+        methodCount: uniqueMethods.length,
+        traceablePaperCount,
+      });
       return {
         ...cluster,
         papers: uniquePapers.slice(0, 6),
-        theories: uniqueList(cluster.theories).slice(0, 6),
-        methods: uniqueList(cluster.methods).slice(0, 6),
-        gaps: uniqueList(cluster.gaps).filter(isUsefulResearchGap).slice(0, 4),
+        theories: uniqueTheories,
+        methods: uniqueMethods,
+        gaps: uniqueGaps,
         paperCount,
         evidenceCount,
         strength,
-        nextAction: buildClusterNextAction(cluster, paperCount, evidenceCount),
+        nextAction: buildClusterNextAction(cluster, paperCount, evidenceCount, cluster.confirmedPaperCount),
       };
     })
     .filter((cluster) => cluster.label.length >= 2 && !isPending(cluster.label) && isUsefulClusterLabel(cluster.label, cluster.type))
@@ -671,9 +747,10 @@ function buildResearchOpportunities(papers: PaperLike[], clusters: ResearchClust
       0,
       100,
     );
-    const traceablePaperCap = cluster.papers.length >= 3 ? 100 : cluster.papers.length >= 2 ? 88 : cluster.papers.length === 1 ? 78 : 62;
+    const traceablePaperCap = cluster.papers.length >= 3 ? 96 : cluster.papers.length >= 2 ? 88 : cluster.papers.length === 1 ? 78 : 62;
     const evidenceCap = cluster.evidenceCount >= 6 ? 100 : cluster.evidenceCount >= 3 ? 88 : cluster.evidenceCount >= 1 ? 76 : 58;
-    const score = clamp(Math.min(rawScore, traceablePaperCap, evidenceCap), 0, 100);
+    const reviewCap = researchClusterReviewCap(cluster.confirmedPaperCount);
+    const score = clamp(Math.min(rawScore, traceablePaperCap, evidenceCap, reviewCap), 0, 96);
     opportunities.push({
       id: `${cluster.type}-${normalizeLoose(cluster.label) || opportunities.length}`,
       title: makeOpportunityTitle(cluster),
@@ -681,7 +758,7 @@ function buildResearchOpportunities(papers: PaperLike[], clusters: ResearchClust
       score,
       tone: score >= 78 ? "green" : score >= 55 ? "amber" : "red",
       gap,
-      whyItMatters: `当前文献已围绕“${cluster.label}”形成 ${cluster.paperCount} 篇线索，其中可直接回溯到列表的支撑文献为 ${cluster.papers.length} 篇，并积累了 ${cluster.evidenceCount} 条证据或摘录。它适合继续比较理论、方法或结论差异，但不能仅凭节点数量当成成熟选题。`,
+      whyItMatters: `当前文献已围绕“${cluster.label}”形成 ${cluster.paperCount} 篇候选线索，其中可直接回溯到列表的代表文献为 ${cluster.papers.length} 篇、节点专属原文证据为 ${cluster.evidenceCount} 条、已人工确认精读为 ${cluster.confirmedPaperCount} 篇。它适合继续核验，但不能仅凭自动字段数量当成成熟选题。`,
       suggestedQuestion: makeSuggestedQuestion(cluster, topic, theories, methods),
       suggestedDesign: `先做文献综述矩阵，比较${methods}、研究区域、数据来源和核心变量，再筛选可获得数据的实证设计。`,
       evidenceNeed,
@@ -777,6 +854,11 @@ function buildMentorChecklist(input: {
   const paperQualityScore = input.activeHealth.length ? averageNumbers(input.activeHealth.map((paper) => paper.score)) : 0;
   const reliableClaims = input.claimTrust.filter((claim) => claim.status === "reliable").length;
   const evidenceScore = input.coverage.paperCount ? Math.round((input.coverage.evidenceBackedPaperCount / input.coverage.paperCount) * 100) : 0;
+  const evidenceReadinessScore = Math.min(
+    clamp(Math.round(evidenceScore * 0.65 + Math.min(reliableClaims, 10) * 3.5), 0, 100),
+    researchEvidenceReviewCap(input.reviewedCount),
+  );
+  const networkReadinessScore = Math.min(input.network.score, researchEvidenceReviewCap(input.reviewedCount) + 8);
   const reviewScore = input.coverage.paperCount ? Math.round((input.reviewedCount / input.coverage.paperCount) * 100) : 0;
   const autoReadyScore = input.coverage.paperCount ? Math.round((input.autoReadyCount / input.coverage.paperCount) * 100) : 0;
   const opportunityScore = input.opportunities.length ? averageNumbers(input.opportunities.map((item) => item.score)) : 0;
@@ -785,25 +867,35 @@ function buildMentorChecklist(input: {
       title: "文献底盘",
       score: clamp(Math.round(paperQualityScore * 0.72 + autoReadyScore * 0.2 + reviewScore * 0.08), 0, 100),
       tone: paperQualityScore >= 82 && autoReadyScore >= 80 ? "green" : paperQualityScore >= 65 ? "amber" : "red",
-      status: `${input.excellentCount} 篇精品档，${input.autoReadyCount} 篇自动可用，${input.reviewedCount} 篇人工精读`,
+      status: `${input.excellentCount} 篇通过自动基础质量检查，${input.autoReadyCount} 篇自动可用，${input.reviewedCount} 篇人工精读`,
       advice: "先保证核心文献题名、作者、期刊、年份、摘要和全文可读，否则后面的空白判断会漂。",
       nextAction: autoReadyScore >= 85 ? "底盘可用；下一步只需抽查 5-10 篇核心文献的原文语境、页码和方法边界。" : "先修复低分文献的 OCR、摘要和元数据。",
     },
     {
       title: "证据链",
-      score: clamp(Math.round(evidenceScore * 0.65 + Math.min(reliableClaims, 10) * 3.5), 0, 100),
-      tone: evidenceScore >= 60 || reliableClaims >= 5 ? "green" : evidenceScore >= 25 || reliableClaims >= 2 ? "amber" : "red",
+      score: evidenceReadinessScore,
+      tone: evidenceReadinessScore >= 78 ? "green" : evidenceReadinessScore >= 50 ? "amber" : "red",
       status: `${input.coverage.evidenceBackedPaperCount}/${input.coverage.paperCount || 0} 篇带证据，${reliableClaims} 条可靠观点`,
       advice: "能写进综述的判断，必须能回到原文句和来源文献；没有证据的内容只适合当阅读任务。",
-      nextAction: evidenceScore >= 60 ? "把证据按观点合并，进入综述材料。" : "去阅读页为每个核心主题保存 3 条结果/结论段摘录。",
+      nextAction:
+        input.reviewedCount < 5
+          ? `自动证据覆盖较高，但只有 ${input.reviewedCount} 篇完成人工精读；先确认 5-10 篇核心文献，再按观点合并。`
+          : evidenceScore >= 60
+            ? "把证据按观点合并，进入综述材料。"
+            : "去阅读页为每个核心主题保存 3 条结果/结论段摘录。",
     },
     {
       title: "知识网络",
-      score: input.network.score,
-      tone: input.network.tone,
+      score: networkReadinessScore,
+      tone: networkReadinessScore >= 78 ? "green" : networkReadinessScore >= 50 ? "amber" : "red",
       status: input.network.label,
       advice: "知识网络要回答主题、理论、方法、变量、结论和空白之间的关系，而不是只堆标签。",
-      nextAction: input.network.score >= 80 ? "进入综述页比较网络中的强节点。" : "先连接主题、理论、方法和证据节点。",
+      nextAction:
+        input.reviewedCount < 5
+          ? `结构已经成形，但只有 ${input.reviewedCount} 篇完成人工精读；先核对代表文献，再进入正式综述。`
+          : networkReadinessScore >= 80
+            ? "进入综述页比较网络中的强节点。"
+            : "先连接主题、理论、方法和证据节点。",
     },
     {
       title: "选题可发展性",
@@ -843,9 +935,18 @@ function buildWritingRoutes(input: {
     {
       title: `${topTheory?.label || "理论机制"}：机制深化路线`,
       type: "theory",
-      score: topTheory ? clamp(topTheory.strength + Math.min(topTheory.evidenceCount, 6) * 4, 0, 100) : 42,
+      score: topTheory
+        ? clamp(
+            Math.min(
+              topTheory.strength + Math.min(topTheory.evidenceCount, 6) * 3,
+              topTheory.confirmedPaperCount >= 2 ? 94 : topTheory.confirmedPaperCount === 1 ? 82 : 72,
+            ),
+            0,
+            96,
+          )
+        : 42,
       tone: topTheory && topTheory.evidenceCount >= 3 ? "green" : topTheory ? "amber" : "red",
-      why: topTheory ? `已有 ${topTheory.paperCount} 篇文献涉及该理论，但还需要说明它解释了哪段机制、在哪些情境下失效。` : "理论线还不够清楚，综述容易变成材料罗列。",
+      why: topTheory ? `已有 ${topTheory.paperCount} 篇候选文献涉及该理论，其中 ${topTheory.confirmedPaperCount} 篇完成精读确认；还需要说明它解释了哪段机制、在哪些情境下失效。` : "理论线还不够清楚，综述容易变成材料罗列。",
       question: topTheory ? `${topTheory.label}如何解释核心主题中的主体行为、资源配置或政策效果？` : "现有文献究竟用了什么理论解释研究对象？",
       evidenceTask: topTheory ? "为理论节点补代表文献、原文定义句和机制解释句。" : "先从核心文献的理论基础、研究假设和机制分析段保存摘录。",
       nextAction: "进入知识网络，连接理论节点与支撑文献。",
@@ -853,9 +954,18 @@ function buildWritingRoutes(input: {
     {
       title: `${topMethod?.label || "方法识别"}：方法比较路线`,
       type: "empirical",
-      score: topMethod ? clamp(topMethod.strength + Math.min(topMethod.paperCount, 5) * 5, 0, 100) : 40,
+      score: topMethod
+        ? clamp(
+            Math.min(
+              topMethod.strength + Math.min(topMethod.paperCount, 5) * 3,
+              topMethod.confirmedPaperCount >= 2 ? 94 : topMethod.confirmedPaperCount === 1 ? 82 : 72,
+            ),
+            0,
+            96,
+          )
+        : 40,
       tone: topMethod && topMethod.paperCount >= 3 ? "green" : topMethod ? "amber" : "red",
-      why: topMethod ? `已有 ${topMethod.paperCount} 篇文献使用或讨论该方法，可比较识别假设、数据口径和稳健性安排。` : "方法线不足会让选题停留在观点层面，难以发展为论文。",
+      why: topMethod ? `已有 ${topMethod.paperCount} 篇候选文献使用或讨论该方法，其中 ${topMethod.confirmedPaperCount} 篇完成精读确认；可继续比较识别假设、数据口径和稳健性安排。` : "方法线不足会让选题停留在观点层面，难以发展为论文。",
       question: topMethod ? `采用${topMethod.label}与其他方法时，结论差异来自数据、变量还是识别策略？` : "哪些数据和方法能真正验证你的研究问题？",
       evidenceTask: "补方法段摘录、数据来源和变量定义，至少找 2 篇方法不同但主题相近的文献。",
       nextAction: "进入综述页方法对比表，筛选可复用的识别设计。",
@@ -863,7 +973,16 @@ function buildWritingRoutes(input: {
     {
       title: `${topGap?.label || "研究空白"}：选题验证路线`,
       type: "data",
-      score: topGap ? clamp(topGap.strength + Math.min(input.network.score, 80) * 0.2, 0, 100) : 38,
+      score: topGap
+        ? clamp(
+            Math.min(
+              topGap.strength + Math.min(input.network.score, 80) * 0.15,
+              topGap.confirmedPaperCount >= 2 ? 92 : topGap.confirmedPaperCount === 1 ? 80 : 68,
+            ),
+            0,
+            96,
+          )
+        : 38,
       tone: topGap && topGap.evidenceCount >= 3 ? "green" : topGap ? "amber" : "red",
       why: topGap ? "该空白已经在知识网络中出现，但仍要确认它不是单篇文献的自述局限。" : "空白还没有稳定出现，不能强行拔高成选题。",
       question: topGap ? `“${topGap.label}”能否转化为可检验问题，而不仅是作者自述不足？` : "哪些不足被多篇文献反复提到，且你能找到数据处理？",
@@ -901,7 +1020,7 @@ function buildWorkspaceSummary(input: {
   if (!input.papers.length) return "还没有文献，系统无法判断研究方向、理论脉络和空白。";
   const topCluster = input.clusters[0]?.label;
   const topOpportunity = input.opportunities[0]?.title;
-  const reviewNote = `其中 ${input.excellentCount} 篇达到精品档，${input.reviewedCount} 篇经过人工精读确认。`;
+  const reviewNote = `其中 ${input.excellentCount} 篇通过自动基础质量检查，${input.reviewedCount} 篇经过人工精读确认。`;
   const base = `${input.coverage.summary}${reviewNote}${topCluster ? ` 当前最集中的知识簇是“${topCluster}”。` : ""}`;
   if (input.score >= 90) return `${base} 已接近系统综述条件，但仍要先完成核心文献人工确认和证据核对。`;
   if (topOpportunity) return `${base} 建议先围绕“${topOpportunity}”补证据和矩阵比较。`;
@@ -914,6 +1033,7 @@ function addClusterEvidence(
   type: ResearchCluster["type"],
   paper: ResearchCluster["papers"][number],
   evidenceCount: number,
+  keyInfoConfirmed: boolean,
   theories: string[],
   methods: string[],
   gaps: string[],
@@ -924,6 +1044,7 @@ function addClusterEvidence(
   cluster.papers.push(paper);
   cluster.paperCount += 1;
   cluster.evidenceCount += evidenceCount;
+  cluster.confirmedPaperCount += keyInfoConfirmed ? 1 : 0;
   cluster.theories.push(...theories);
   cluster.methods.push(...methods);
   cluster.gaps.push(...gaps);
@@ -939,6 +1060,7 @@ function ensureCluster(buckets: Map<string, ResearchCluster>, label: string, typ
     type,
     paperCount: 0,
     evidenceCount: 0,
+    confirmedPaperCount: 0,
     papers: [],
     theories: [],
     methods: [],
@@ -950,9 +1072,10 @@ function ensureCluster(buckets: Map<string, ResearchCluster>, label: string, typ
   return cluster;
 }
 
-function buildClusterNextAction(cluster: ResearchCluster, paperCount: number, evidenceCount: number) {
+function buildClusterNextAction(cluster: ResearchCluster, paperCount: number, evidenceCount: number, confirmedPaperCount: number) {
   if (!cluster.papers.length) return "这个节点缺少可直接打开的支撑文献，请先把相关文献和摘录关联进来。";
-  if (evidenceCount <= 0) return "先补原文摘录，避免节点只是概念标签。";
+  if (confirmedPaperCount <= 0) return "当前主要来自 AI 候选字段。先精读并确认 2 篇代表文献，再判断它是不是稳定知识簇。";
+  if (evidenceCount <= 0) return "已有人工确认字段，但还缺节点专属原文摘录；先补原文证据。";
   if (paperCount < 3) return "继续寻找同主题文献，至少形成 3 篇以上交叉支撑。";
   if (!cluster.gaps.length) return "补充研究空白或未来方向，才能发展成选题切口。";
   return "可以进入综述矩阵，比较理论、方法、变量和结论差异。";
@@ -1071,6 +1194,7 @@ function hasTitleTextMismatch(paper: PaperLike) {
   const source = normalizeValue([paper.abstract, paper.keywords, paper.extractedText, paper.pdfText].filter(Boolean).join(" "));
   if (!hasUsefulTitle(title, paper.fileName) || source.length < 420) return false;
   if (normalizeLoose(source).includes(normalizeLoose(title).slice(0, 18))) return false;
+  if (hasCrossLanguageTitleSupport(title, source)) return false;
 
   const titleTerms = titleMatchTerms(title);
   if (titleTerms.length < 2) return false;
@@ -1088,9 +1212,7 @@ function hasTitleTextMismatch(paper: PaperLike) {
 }
 
 function titleMatchTerms(title: string) {
-  const normalized = title
-    .replace(/\.(pdf|caj)$/i, "")
-    .replace(/[———-].*$/, "")
+  const normalized = stripAcademicTitleSubtitle(title)
     .replace(/[“”"'‘’]/g, "")
     .replace(/\s+/g, " ")
     .trim();

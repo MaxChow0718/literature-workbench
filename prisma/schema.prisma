@@ -32,6 +32,8 @@ model User {
   aiSuggestions      AiSuggestion[]
   importRecords      ImportRecord[]
   exportRecords      ExportRecord[]
+  backgroundTasks    BackgroundTask[]
+  taskRuns           TaskRun[]
   citationStyles     CitationStyle[]
   glossaryTerms      GlossaryTerm[]
 }
@@ -44,19 +46,21 @@ model Workspace {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  owner          User              @relation("OwnedWorkspaces", fields: [ownerId], references: [id], onDelete: Cascade)
-  members        WorkspaceMember[]
-  papers         Paper[]
-  folders        Folder[]
-  tags           Tag[]
-  notes          Note[]
-  excerpts       Excerpt[]
-  claims         Claim[]
-  evidences      Evidence[]
-  knowledgeNodes KnowledgeNode[]
-  aiSuggestions  AiSuggestion[]
-  importRecords  ImportRecord[]
-  exportRecords  ExportRecord[]
+  owner           User              @relation("OwnedWorkspaces", fields: [ownerId], references: [id], onDelete: Cascade)
+  members         WorkspaceMember[]
+  papers          Paper[]
+  folders         Folder[]
+  tags            Tag[]
+  notes           Note[]
+  excerpts        Excerpt[]
+  claims          Claim[]
+  evidences       Evidence[]
+  knowledgeNodes  KnowledgeNode[]
+  aiSuggestions   AiSuggestion[]
+  importRecords   ImportRecord[]
+  exportRecords   ExportRecord[]
+  backgroundTasks BackgroundTask[]
+  taskRuns        TaskRun[]
 
   @@index([ownerId])
 }
@@ -116,22 +120,22 @@ model Paper {
   textExtractedAt     DateTime?
   ocrStatus           String    @default("not_needed")
 
-  researchTopic      String?
-  researchObject     String?
-  dataSources        String?
-  theoreticalBases   String?
-  coreVariables      String?
-  researchHypotheses String?
-  mainArguments      String?
-  secondaryArguments String?
-  mainFindings       String?
+  researchTopic        String?
+  researchObject       String?
+  dataSources          String?
+  theoreticalBases     String?
+  coreVariables        String?
+  researchHypotheses   String?
+  mainArguments        String?
+  secondaryArguments   String?
+  mainFindings         String?
   academicContribution String?
-  researchGaps       String?
-  futureDirections   String?
-  innovations        String?
-  limitations        String?
-  quotableStatements String?
-  relevanceToUser    String?
+  researchGaps         String?
+  futureDirections     String?
+  innovations          String?
+  limitations          String?
+  quotableStatements   String?
+  relevanceToUser      String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -153,6 +157,8 @@ model Paper {
   knowledgeNodes     PaperKnowledgeNode[]
   aiSuggestions      AiSuggestion[]
   importRecords      ImportRecord[]
+  backgroundTasks    BackgroundTask[]
+  taskRuns           TaskRun[]
 
   @@index([userId])
   @@index([workspaceId])
@@ -315,6 +321,7 @@ model Translation {
   paper   Paper    @relation(fields: [paperId], references: [id], onDelete: Cascade)
   excerpt Excerpt? @relation(fields: [excerptId], references: [id], onDelete: SetNull)
 
+  @@unique([paperId, sourceText, targetLang])
   @@index([paperId])
   @@index([excerptId])
 }
@@ -607,6 +614,80 @@ model ExportRecord {
 
   @@index([userId])
   @@index([workspaceId])
+}
+
+model BackgroundTask {
+  id             String    @id @default(cuid())
+  userId         String
+  workspaceId    String?
+  paperId        String?
+  kind           String
+  title          String
+  status         String    @default("queued")
+  stage          String    @default("queued")
+  progress       Int?
+  processedItems Int       @default(0)
+  totalItems     Int       @default(0)
+  message        String?
+  resultUrl      String?
+  error          String?
+  startedAt      DateTime?
+  completedAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  paper     Paper?     @relation(fields: [paperId], references: [id], onDelete: SetNull)
+
+  @@index([userId, status])
+  @@index([workspaceId])
+  @@index([paperId])
+  @@index([updatedAt])
+}
+
+model TaskRun {
+  id                 String    @id @default(cuid())
+  userId             String?
+  workspaceId        String?
+  paperId            String?
+  taskType           String
+  status             String    @default("running")
+  provider           String?
+  model              String?
+  modelVersion       String?
+  skillName          String?
+  skillVersion       String?
+  workflowVersion    String?
+  promptVersion      String?
+  inputItems         Int       @default(0)
+  outputItems        Int       @default(0)
+  successItems       Int       @default(0)
+  failedItems        Int       @default(0)
+  humanReviewedItems Int       @default(0)
+  humanCorrections   Int       @default(0)
+  inputTokens        Int?
+  outputTokens       Int?
+  tokenSource        String?
+  costMicros         Int?
+  currency           String    @default("USD")
+  durationMs         Int?
+  errorCode          String?
+  metadataJson       String?
+  startedAt          DateTime  @default(now())
+  completedAt        DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  user      User?      @relation(fields: [userId], references: [id], onDelete: SetNull)
+  workspace Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  paper     Paper?     @relation(fields: [paperId], references: [id], onDelete: SetNull)
+
+  @@index([userId, taskType])
+  @@index([workspaceId])
+  @@index([paperId])
+  @@index([status, createdAt])
+  @@index([skillName, skillVersion])
 }
 
 model CitationStyle {

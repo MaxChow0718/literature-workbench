@@ -229,7 +229,12 @@ function chunkAuditText(text, size) {
     }
   }
   if (current) chunks.push(current);
-  return chunks;
+  return chunks.flatMap((chunk) => {
+    if (chunk.length <= size) return [chunk];
+    const pieces = [];
+    for (let index = 0; index < chunk.length; index += size) pieces.push(chunk.slice(index, index + size));
+    return pieces;
+  });
 }
 
 function assessPaper(paper) {
@@ -237,12 +242,14 @@ function assessPaper(paper) {
   const warnings = [];
   const advisories = [];
   const pageTexts = [...paper.pageTexts].sort((left, right) => left.pageNumber - right.pageNumber);
-  const fullText = clean(paper.extractedText || paper.pdfText || pageTexts.map((page) => page.content).join("\n"));
+  const rawFullText = String(pageTexts.length ? pageTexts.map((page) => page.content).join("\n") : paper.extractedText || paper.pdfText || "");
+  const fullText = clean(rawFullText);
   const signal = compactSignal(fullText);
   const pageCount = pageTexts.length;
   const pageLengths = pageTexts.map((page) => clean(page.content).length).filter(Boolean);
   const avgPageLength = pageLengths.length ? pageLengths.reduce((sum, value) => sum + value, 0) / pageLengths.length : 0;
-  const lines = lineDiagnostics(trimAuditBackMatter(fullText));
+  const lines = lineDiagnostics(trimAuditBackMatter(rawFullText));
+  const structure = structuralDiagnostics(rawFullText, pageTexts, paper);
 
   if (!fullText || signal.semantic < 120) issues.push("正文文字过少，可能需要 OCR 或重新提取。");
   if (signal.length > 0 && signal.noise / signal.length > 0.015) issues.push("正文含明显乱码或 cid 字符。");
@@ -254,6 +261,9 @@ function assessPaper(paper) {
   if (lines.brokenEnglishCount > 0) advisories.push(`检测到 ${lines.brokenEnglishCount} 段英文断词或跨栏拆分，阅读页应提示先核对原文再翻译/摘录。`);
   if (lines.shortFragmentRatio > 0.28 && lines.count > 80) advisories.push("存在较多短碎片行，可能来自页眉、脚注或栏位拆分。");
   if (/未识别|待识别|unknown|untitled|sr proof read/i.test(paper.title)) issues.push("题名仍未可靠识别。");
+  issues.push(...structure.issues);
+  warnings.push(...structure.warnings);
+  advisories.push(...structure.advisories);
 
   return {
     id: paper.id,
@@ -266,7 +276,59 @@ function assessPaper(paper) {
     issues,
     warnings,
     advisories,
-    sample: lines.longestLine,
+    sample: structure.sample || lines.longestLine,
+  };
+}
+
+function structuralDiagnostics(rawText, pageTexts, paper) {
+  const issues = [];
+  const warnings = [];
+  const advisories = [];
+  const pages = pageTexts.length ? pageTexts.map((page) => String(page.content || "")) : rawText ? [String(rawText)] : [];
+  const meaningfulPages = pages.filter((page) => compactSignal(page).semantic >= 120).length;
+  const rawLines = pages.flatMap((page) => page.replace(/\r/g, "\n").split("\n").map((line) => line.trim()).filter(Boolean));
+  const veryLongLines = rawLines.filter((line) => line.length > 1600);
+  const inlineFooterLines = rawLines.filter(
+    (line) =>
+      line.length > 180 &&
+      (/(?:Received(?: in revised form)?|Accepted|Available online)\s+\d{1,2}\s+[A-Z][a-z]+\s+(?:19|20)\d{2}|E-?mail address\s*:|journal homepage\s*:/i.test(line) ||
+        /^\s*\*?\s*Corresponding author(?:\s*[.:：]|\s*$)/i.test(line)),
+  );
+  const keywordSequence = /(?:Climate change\s+)?Agricultural green total factor productivity\s+Extreme weather event\s+Semi-parametric panel data models\s+Synthesis control method/i;
+  const keywordIntrusions = rawLines.filter((line) => {
+    const match = keywordSequence.exec(line);
+    if (!match || match.index === undefined) return false;
+    const before = line.slice(0, match.index).replace(/[^A-Za-z\u4e00-\u9fff]/g, "");
+    const after = line.slice(match.index + match[0].length).replace(/[^A-Za-z\u4e00-\u9fff]/g, "");
+    return before.length >= 24 || after.length >= 24;
+  });
+  const brokenWordMatches = rawText.match(
+    /\b(?:rela tionship|counter factual|in crease|chal lenge|agri cultural|produc tivity|signi ficant|differ ent|inter national|semi parametric|conclu sion|deve lopment|govern ment)\b/gi,
+  ) || [];
+  const keywordArtifacts = rawText.match(/^Keywords?\s*:\s*(?:s\s*:\s*)+/gim) || [];
+  const mojibakeMatches = rawText.match(/(?:â|â|Î[±-ω]|Ï[±-ω]|Ã.|Â.)/g) || [];
+  const normalizedJournal = String(paper.journal || "")
+    .toLowerCase()
+    .replace(/&/g, "and")
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
+  const repeatedJournalLines = normalizedJournal
+    ? rawLines.filter((line) => line.toLowerCase().replace(/&/g, "and").replace(/[^a-z0-9\u4e00-\u9fff]+/g, "") === normalizedJournal).length
+    : 0;
+
+  if (pages.length >= 5 && meaningfulPages / pages.length < 0.55) issues.push(`仅 ${meaningfulPages}/${pages.length} 页具有足量正文，可能需要 OCR 或重新提取。`);
+  if (veryLongLines.length >= Math.max(2, pages.length * 0.2)) warnings.push(`发现 ${veryLongLines.length} 条超过 1600 字的粘连行。`);
+  if (inlineFooterLines.length) warnings.push(`发现 ${inlineFooterLines.length} 条出版页脚混入正文。`);
+  if (keywordIntrusions.length) issues.push(`发现 ${keywordIntrusions.length} 条疑似双栏关键词插入正文。`);
+  if (keywordArtifacts.length) warnings.push("关键词标题含重复残片（如 Keywords: s:）。");
+  if (brokenWordMatches.length >= 3) warnings.push(`发现 ${brokenWordMatches.length} 处明显英文断词。`);
+  if (mojibakeMatches.length >= 3) issues.push(`发现 ${mojibakeMatches.length} 处英文编码乱码。`);
+  if (repeatedJournalLines >= 3) advisories.push(`期刊页眉重复 ${repeatedJournalLines} 次，阅读展示应自动隐藏。`);
+
+  return {
+    issues,
+    warnings,
+    advisories,
+    sample: keywordIntrusions[0]?.slice(0, 220) || inlineFooterLines[0]?.slice(0, 220) || veryLongLines[0]?.slice(0, 220) || "",
   };
 }
 

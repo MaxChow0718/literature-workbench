@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { getCurrentWorkspaceId, getDefaultUserId } from "@/lib/bootstrap";
+import { assessAdoptedEvidenceConfirmation, markEvidenceTagsConfirmed } from "@/lib/evidence-confirmation.mjs";
 import { prisma } from "@/lib/prisma";
+import { assessClaimEvidenceSupport } from "@/lib/claim-evidence-semantics.mjs";
 
 type EvidenceSuggestionPayload = {
   title?: string;
@@ -51,7 +53,6 @@ export async function POST(request: Request) {
     const payload = parsePayload(suggestion.content);
     const validation = validatePayload(payload);
     if (!validation.ok) {
-      await prisma.aiSuggestion.update({ where: { id: suggestion.id }, data: { status: "dismissed" } });
       skipped.push({ id: suggestion.id, reason: validation.reason });
       continue;
     }
@@ -68,6 +69,22 @@ export async function POST(request: Request) {
     const topic = cleanText(payload.topic) || topicFromPaperTitle(paper.title);
     const writingUse = normalizeWritingUse(payload.writingUse);
     const explanation = cleanText(payload.explanationZh) || `这条候选证据来自《${paper.title}》，适合先作为“${writingUse}”材料；正式写作前仍需核对页码和上下文。`;
+    const semanticSupport = assessClaimEvidenceSupport({ claimTitle: title, explanation, originalText, topic });
+    if (!semanticSupport.ok) {
+      skipped.push({ id: suggestion.id, reason: `暂未采用：${semanticSupport.reason}。请修改观点，或回到阅读页重新选取能直接支撑它的原文。` });
+      continue;
+    }
+    const confirmation = assessAdoptedEvidenceConfirmation({
+      title,
+      statement: title,
+      originalText,
+      explanation,
+    });
+    if (!confirmation.ok) {
+      skipped.push({ id: suggestion.id, reason: `暂未采用：${confirmation.reasons.join("；")}。请打开候选卡修改后单条确认。` });
+      continue;
+    }
+    const confirmedTags = markEvidenceTagsConfirmed("AI建议已采用,待核页码");
 
     const claim = await prisma.$transaction(async (tx) => {
       const nextClaim = await tx.claim.create({
@@ -79,7 +96,7 @@ export async function POST(request: Request) {
           statement: title,
           explanation,
           applicableSection: writingUse,
-          tags: "AI建议已采用,待核页码,候选证据",
+          tags: confirmedTags,
           evidenceLinks: {
             create: {
               paperId,
@@ -101,8 +118,8 @@ export async function POST(request: Request) {
           originalText,
           explanationZh: explanation,
           writingUse,
-          credibilityNote: cleanText(payload.credibilityNote) || "AI 候选证据，已进入证据链草稿；需人工核对页码和语境。",
-          tags: "AI建议已采用,待核页码,候选证据",
+          credibilityNote: cleanText(payload.credibilityNote) || "用户已采用系统建议；观点表述、解释与原文通过基础质量检查，页码和完整语境仍需核对。",
+          tags: confirmedTags,
           relationToTopic: topic,
         },
       });
@@ -119,8 +136,8 @@ export async function POST(request: Request) {
     created,
     skipped,
     message: created.length
-      ? `已生成 ${created.length} 条正式证据链卡片，均保留“待核页码”提醒。下一步：打开证据链卡片核对原文和中文解释。`
-      : "没有生成新的证据链卡片：候选可能已采用、质量不足或缺少来源文献。",
+      ? `已确认并生成 ${created.length} 条正式证据链卡片，均保留“待核页码”提醒。下一步：打开卡片核对 PDF 页码和完整语境。`
+      : "没有生成新的正式证据链卡片：候选可能已采用、未通过观点/解释质量检查，或缺少来源文献。",
   });
 }
 

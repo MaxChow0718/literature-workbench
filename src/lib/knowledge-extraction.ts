@@ -1,4 +1,5 @@
 import { cleanExtractedText, isLikelyMojibake, safeCleanValue } from "@/lib/text-quality";
+import { assessKnowledgeNodeQuality, suggestedKnowledgeNodeTitle, suggestedKnowledgeNodeType } from "@/lib/knowledge-node-quality.mjs";
 
 export type KnowledgeCandidate = {
   title: string;
@@ -121,7 +122,7 @@ export function normalizeKnowledgeTitle(value?: string | null) {
   const cleaned = safeCleanValue(value, "", 80)
     .replace(/\s+/g, " ")
     .replace(/^[\d\s.,;:：()[\]【】]+/, "")
-    .replace(/[\s.,;:：()[\]【】]+$/, "")
+    .replace(/[\s.,;:：]+$/, "")
     .trim();
   return cleaned || "";
 }
@@ -147,6 +148,9 @@ export function isUsefulKnowledgeNodeTitle(value?: string | null, type = "") {
   if (type === "topic" && /^(研究|论文|文章|综述|分析)$/.test(title)) return false;
   if (type === "finding" && title.length > 34) return false;
 
+  const semanticQuality = assessKnowledgeNodeQuality({ title, type });
+  if (!semanticQuality.displayable || !semanticQuality.typeMatched || !semanticQuality.titleNormalized) return false;
+
   return true;
 }
 
@@ -161,9 +165,12 @@ function looksLikeAcceptedDataNode(title: string) {
 export function canonicalizeKnowledgeCandidate(candidate: KnowledgeCandidate): KnowledgeCandidate | null {
   const title = normalizeKnowledgeTitle(candidate.title);
   if (!title || isLikelyMojibake(title)) return null;
+  if (candidate.type === "data" && /^问卷(?:[\/、])?调查数据$/.test(title)) {
+    return { ...candidate, title: "问卷调查数据", type: "data" };
+  }
   const rule = canonicalTitleRules.find((item) => item.pattern.test(title));
   if (rule) return { ...candidate, title: rule.title, type: rule.type || candidate.type };
-  return { ...candidate, title };
+  return { ...candidate, title: suggestedKnowledgeNodeTitle(title), type: suggestedKnowledgeNodeType(title, candidate.type) };
 }
 
 function addCandidate(map: Map<string, KnowledgeCandidate>, candidate: KnowledgeCandidate) {

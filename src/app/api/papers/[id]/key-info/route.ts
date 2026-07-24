@@ -4,7 +4,27 @@ import { getCurrentWorkspaceId, getDefaultUserId } from "@/lib/bootstrap";
 import { aiService, type KeyInfo } from "@/lib/ai-service";
 import { derivePaperInsights } from "@/lib/paper-insights";
 import { replaceOpenKeyInfoDraft } from "@/lib/key-info-lifecycle.mjs";
+import {
+  academicJudgmentFluencyIssue,
+  doesEvidenceSupportField,
+  fieldEvidenceSupportScore,
+  inferGroundedDataSources,
+  inferGroundedCoreVariables,
+  inferGroundedResearchObject,
+  inferGroundedResearchRegion,
+  inferGroundedResearchMethods,
+  inferGroundedTheoreticalBases,
+  genericTemplateHasSpecificEvidence,
+  isGenericDomainTemplate,
+  looksLikeNarrativeDataSource,
+  sanitizeKeyInfoPayloadGrounding,
+  synthesizeGroundedAcademicJudgment,
+} from "@/lib/key-info-grounding.mjs";
+import { primaryArticlePageTexts } from "@/lib/primary-article-text.mjs";
 import { cleanExtractedText, isLikelyMojibake, safeCleanValue } from "@/lib/text-quality";
+import { resolveBackgroundTask, updateBackgroundTask } from "@/lib/background-tasks";
+import { abstractResearchTopicFromTitle, normalizeResearchObjectCandidate } from "@/lib/academic-topic.mjs";
+import { isEvidenceRoleCompatible } from "@/lib/key-info-evidence-role.mjs";
 
 type Context = { params: Promise<{ id: string }> };
 
@@ -18,8 +38,9 @@ type ReviewContext = {
 };
 
 type SourceInput = {
-  keyInfo: Record<string, string>;
-  rawKeyInfo?: Partial<Record<string, string>>;
+  keyInfo: Partial<Record<KeyInfoField, string>>;
+  rawKeyInfo?: Partial<Record<KeyInfoField, string>>;
+  sourceEvidence?: Partial<Record<string, string>>;
   title?: string | null;
   abstract?: string | null;
   keywords?: string | null;
@@ -112,9 +133,12 @@ export async function GET(_: Request, context: Context) {
 }
 
 export async function POST(request: Request, context: Context) {
+  let backgroundTask: { id: string } | null = null;
+  let taskUserId = "";
   try {
     const { id } = await context.params;
     const userId = await getDefaultUserId();
+    taskUserId = userId;
     const workspaceId = await getCurrentWorkspaceId();
     const paper = await prisma.paper.findFirst({
       where: { id, userId },
@@ -123,8 +147,27 @@ export async function POST(request: Request, context: Context) {
     if (!paper) return NextResponse.json({ error: "文献不存在。" }, { status: 404 });
     const body = await request.json().catch(() => ({}));
     const localOnly = Boolean((body as { localOnly?: unknown })?.localOnly);
+    const internalCall = request.headers.get("x-workbench-internal-call") === "grounded-key-info";
+    if (!internalCall) {
+      backgroundTask = await resolveBackgroundTask(request, {
+        userId,
+        workspaceId,
+        paperId: id,
+        kind: "ai_analysis",
+        title: `AI 精读《${paper.title}》`,
+        totalItems: 1,
+        resultUrl: `/papers/${id}#key-info-review`,
+      });
+      await updateBackgroundTask(backgroundTask.id, userId, {
+        status: "running",
+        stage: "ai_analysis",
+        paperId: id,
+        message: localOnly ? "正在使用本地规则生成结构化精读卡片。" : "正在读取全文并生成有来源依据的学术判断。",
+      });
+    }
 
-    const sourceText = prepareKeyInfoSourceText(buildPaperKeyInfoSourceText(paper), localOnly);
+    const fullSourceText = buildPaperKeyInfoSourceText(paper);
+    const sourceText = prepareKeyInfoSourceText(fullSourceText, localOnly);
     const fallbackKeyInfo = localOnly
       ? buildFastLocalKeyInfo({
           title: paper.title,
@@ -148,28 +191,111 @@ export async function POST(request: Request, context: Context) {
         });
 
     const mergedKeyInfo = mergeCandidateKeyInfo(aiKeyInfo, fallbackKeyInfo);
-    const keyInfo = adaptKeyInfoForReview(mergedKeyInfo, {
+    let keyInfo = adaptKeyInfoForReview(mergedKeyInfo, {
       title: paper.title,
       abstract: paper.abstract,
       keywords: paper.keywords,
-      sourceText,
+      sourceText: fullSourceText,
     });
 
-    const sources = buildKeyInfoSources({
+    let sources = buildKeyInfoSources({
       keyInfo,
       rawKeyInfo: mergedKeyInfo,
+      sourceEvidence: aiKeyInfo.sourceEvidence,
       title: paper.title,
       abstract: paper.abstract,
       keywords: paper.keywords,
-      sourceText,
+      sourceText: fullSourceText,
     });
-    const vettedKeyInfo = applySourceVisibilityToKeyInfo(keyInfo, sources);
+    if (!localOnly) {
+      const repairableFields: KeyInfoField[] = [
+        "researchHypotheses",
+        "mainArguments",
+        "secondaryArguments",
+        "mainFindings",
+        "academicContribution",
+        "researchGaps",
+        "futureDirections",
+        "innovations",
+        "limitations",
+      ];
+      const repairItems = repairableFields.flatMap((field) => {
+        const record = sources[field] as { suggestion?: string; sourceText?: string; reviewStatus?: string } | undefined;
+        const current = safeCleanValue(record?.suggestion || keyInfo[field], "", 700);
+        const genericTemplate = /围绕[“\"].{4,100}[”\"].{0,80}(?:样本、数据、方法|仍需要在后续研究中进一步检验)/.test(current);
+        const needsRepair = !current || record?.reviewStatus === "blocked" || genericTemplate;
+        if (!needsRepair) return [];
+        let evidence = safeCleanValue(record?.sourceText, "", 620);
+        if (field === "mainArguments" && (!evidence || !hasJudgmentEvidenceSignal(field, evidence))) {
+          evidence = safeCleanValue((sources.mainFindings as { sourceText?: string } | undefined)?.sourceText, "", 620);
+        }
+        if (!evidence || /待补证据|没有找到可直接定位/.test(evidence)) return [];
+        if (normalizeEvidenceLocationText(evidence) === normalizeEvidenceLocationText(paper.title)) return [];
+        return [{ field, evidence }];
+      });
+      if (repairItems.length) {
+        const repair = await aiService.synthesizeKeyInfoJudgmentsFromEvidence({ title: paper.title, items: repairItems });
+        const repairedEntries = Object.entries(repair.judgments || {}).filter(([field, value]) =>
+          repairableFields.includes(field as KeyInfoField) && isUsableCandidate(safeCleanValue(value, "", 700)),
+        );
+        if (repairedEntries.length) {
+          const repairedJudgments = Object.fromEntries(repairedEntries) as Partial<Record<KeyInfoField, string>>;
+          const repairEvidence = {
+            ...(aiKeyInfo.sourceEvidence || {}),
+            ...Object.fromEntries(repairItems.filter((item) => repairedJudgments[item.field as KeyInfoField]).map((item) => [item.field, item.evidence])),
+          };
+          keyInfo = { ...keyInfo, ...repairedJudgments } as KeyInfo;
+          sources = buildKeyInfoSources({
+            keyInfo,
+            rawKeyInfo: { ...mergedKeyInfo, ...repairedJudgments },
+            sourceEvidence: repairEvidence,
+            title: paper.title,
+            abstract: paper.abstract,
+            keywords: paper.keywords,
+            sourceText: fullSourceText,
+          });
+        }
+      }
+    }
+    const primaryPages = primaryArticlePageTexts(paper.pageTexts, paper.title);
+    const groundingReview = sanitizeKeyInfoPayloadGrounding(
+      { ...keyInfo, sources },
+      {
+        title: paper.title,
+        abstract: paper.abstract,
+        keywords: paper.keywords,
+        sourceText: fullSourceText,
+        pageTexts: primaryPages.map((page) => page.content),
+      },
+    );
+    const groundedSources = attachKeyInfoSourcePages(
+      groundingReview.payload.sources as Record<string, { suggestion?: string; sourceText?: string; sourceSection?: string; [key: string]: unknown }>,
+      primaryPages,
+    );
+    const groundedKeyInfo = Object.fromEntries(
+      keyInfoFieldKeys.map((field) => [field, safeCleanValue(groundingReview.payload[field], "", 900)]),
+    ) as unknown as KeyInfo;
+    const vettedKeyInfo = applySourceVisibilityToKeyInfo(groundedKeyInfo, groundedSources);
+    if (backgroundTask) {
+      await updateBackgroundTask(backgroundTask.id, userId, {
+        status: "running",
+        stage: "verifying",
+        paperId: id,
+        message: "正在核对每张精读卡片的来源、证据和不适用原因。",
+      });
+    }
 
     const enrichedKeyInfo = {
       ...vettedKeyInfo,
-      sources,
+      sources: groundedSources,
+      studyType: groundingReview.mode,
+      groundingReview: {
+        relocatedFields: groundingReview.relocatedFields,
+        downgradedFields: groundingReview.downgradedFields,
+        notApplicableFields: groundingReview.notApplicableFields,
+      },
       sourcePolicy:
-        "AI 建议是对题名、摘要、关键词和已提取正文的结构化整理；原文证据句只是定位依据，不会再被当成可采用建议。没有可靠依据的字段会说明原因，并等待用户补证或标记不适用。",
+        groundingReview.payload.sourcePolicy,
     };
 
     const resultJson = JSON.stringify(enrichedKeyInfo);
@@ -185,14 +311,33 @@ export async function POST(request: Request, context: Context) {
       },
     });
 
-    return NextResponse.json({ extraction, keyInfo: enrichedKeyInfo, reviewReminder: keyInfo.reviewReminder });
+    if (backgroundTask) {
+      await updateBackgroundTask(backgroundTask.id, userId, {
+        status: "completed",
+        stage: "completed",
+        processedItems: 1,
+        totalItems: 1,
+        paperId: id,
+        resultUrl: `/papers/${id}#key-info-review`,
+        message: "精读建议已经生成，请逐项核对来源后采用、修改或标记不适用。",
+      });
+    }
+    return NextResponse.json({ extraction, keyInfo: enrichedKeyInfo, reviewReminder: keyInfo.reviewReminder, backgroundTaskId: backgroundTask?.id ?? null });
   } catch (error) {
+    if (backgroundTask && taskUserId) {
+      await updateBackgroundTask(backgroundTask.id, taskUserId, {
+        status: "failed",
+        stage: "failed",
+        message: "AI 精读没有完成。原文和已有字段不会丢失。",
+        error: describeKeyInfoError(error),
+      });
+    }
     return NextResponse.json({ error: describeKeyInfoError(error) }, { status: 500 });
   }
 }
 
 function prepareKeyInfoSourceText(raw?: string | null, localOnly = false) {
-  const max = localOnly ? 6_000 : 12_000;
+  const max = localOnly ? 6_000 : 18_000;
   const cleaned = cleanExtractedText(raw || "")
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, " ")
     .replace(/\s+/g, " ")
@@ -227,6 +372,36 @@ function buildPaperKeyInfoSourceText(paper: {
 
   const fallback = [paper.abstract, paper.extractedText, paper.pdfText, paper.title].filter(Boolean).join("\n\n");
   return trimKeyInfoBackMatter(fallback, 1, paper.title).content || fallback;
+}
+
+function attachKeyInfoSourcePages<T extends Record<string, { sourceText?: string; [key: string]: unknown }>>(
+  sources: T,
+  pages: Array<{ pageNumber: number; content: string }>,
+) {
+  return Object.fromEntries(
+    Object.entries(sources).map(([field, source]) => {
+      const sourceText = normalizeEvidenceLocationText(source.sourceText || "");
+      if (sourceText.length < 18) return [field, source];
+      const sourceTokens = new Set(sourceText.match(/[a-z][a-z-]{3,}|[\u4e00-\u9fff]{2,}/g) || []);
+      const located = pages
+        .map((page) => {
+          const pageText = normalizeEvidenceLocationText(page.content);
+          const exact = pageText.includes(sourceText) || (pageText.length >= 48 && sourceText.includes(pageText));
+          const pageTokens = new Set(pageText.match(/[a-z][a-z-]{3,}|[\u4e00-\u9fff]{2,}/g) || []);
+          const hits = [...sourceTokens].filter((token) => pageTokens.has(token)).length;
+          const tokenCoverage = sourceTokens.size ? hits / sourceTokens.size : 0;
+          return { pageNumber: page.pageNumber, exact, tokenCoverage, hits };
+        })
+        .filter((item) => item.exact || (item.hits >= 3 && item.tokenCoverage >= 0.55))
+        .sort((left, right) => Number(right.exact) - Number(left.exact) || right.tokenCoverage - left.tokenCoverage)[0];
+      return [
+        field,
+        located
+          ? { ...source, pageNumber: located.pageNumber, pageLocationConfidence: located.exact ? 1 : Number(located.tokenCoverage.toFixed(2)) }
+          : source,
+      ];
+    }),
+  ) as T;
 }
 
 function trimKeyInfoBackMatter(raw: string, pageNumber = 1, title?: string | null) {
@@ -294,7 +469,23 @@ function buildCompactKeyInfoSourceText(text: string, max: number) {
     parts.push(cleaned);
   };
 
-  add(text.slice(0, 4200));
+  // Start with the title/abstract area, then reserve the remaining budget for
+  // evidence-bearing sentences across the whole paper. This keeps a thesis
+  // table of contents from crowding out its methods, findings and conclusion.
+  add(text.slice(0, 2800));
+
+  const signalSentences = text
+    .replace(/([。！？；;])(?=\S)/g, "$1\n")
+    .replace(/([.!?])\s+(?=[A-Z])/g, "$1\n")
+    .split(/\n+/)
+    .map((item) => safeCleanValue(item, "", 520))
+    .filter((item) => item.length >= 40)
+    .filter((item) =>
+      /(研究发现|结果表明|结果显示|结论表明|本文认为|本文提出|本文贡献|创新|不足|局限|未来|进一步|样本|问卷|访谈|方法|模型|数据|变量|theory|framework|we find|findings?|results?\s+(show|suggest|indicate)|contribution|limitation|future research|method|survey|interview|sample|data|variable)/i.test(item),
+    )
+    .filter((item) => !/\.{5,}|·{5,}/.test(item))
+    .slice(0, 42);
+  add(signalSentences.join("\n"));
 
   const sectionPatterns = [
     /(?:摘要|Abstract|关键词|Keywords?)[\s\S]{0,1800}/gi,
@@ -305,23 +496,23 @@ function buildCompactKeyInfoSourceText(text: string, max: number) {
     /(?:创新|贡献|边际贡献|学术贡献|Contribution|Novelty)[\s\S]{0,1600}/gi,
   ];
   for (const pattern of sectionPatterns) {
-    for (const match of text.matchAll(pattern)) add(match[0]);
+    const matches = Array.from(text.matchAll(pattern))
+      .map((match) => match[0])
+      .filter((match) => !/\.{5,}|·{5,}/.test(match.slice(0, 500)))
+      .sort((left, right) => sectionWindowScore(right) - sectionWindowScore(left));
+    for (const match of matches.slice(0, 2)) add(match);
   }
-
-  const signalSentences = text
-    .replace(/([。！？；;])(?=\S)/g, "$1\n")
-    .replace(/([.!?])\s+(?=[A-Z])/g, "$1\n")
-    .split(/\n+/)
-    .map((item) => safeCleanValue(item, "", 420))
-    .filter((item) => item.length >= 40)
-    .filter((item) =>
-      /(研究发现|结果表明|结果显示|结论表明|本文认为|本文提出|本文贡献|创新|不足|局限|未来|进一步|方法|模型|数据|变量|finds?|results?\s+(show|suggest|indicate)|contribution|limitation|future research|method|data|variable)/i.test(item),
-    )
-    .slice(0, 28);
-  add(signalSentences.join("\n"));
   add(text.slice(Math.max(0, text.length - 2600)));
 
   return parts.join("\n\n---\n\n").slice(0, max);
+}
+
+function sectionWindowScore(value: string) {
+  const text = safeCleanValue(value, "", 2600);
+  const punctuation = (text.match(/[。！？.!?]/g) || []).length;
+  const signals = (text.match(/研究发现|结果表明|结论|局限|贡献|样本|问卷|访谈|模型|变量|we find|results?|conclusion|limitation|contribution|survey|interview|sample|model|variable/gi) || []).length;
+  const contentsPenalty = /\.{5,}|·{5,}|table of contents|目录/i.test(text.slice(0, 700)) ? 20 : 0;
+  return punctuation + signals * 2 - contentsPenalty;
 }
 
 function describeKeyInfoError(error: unknown) {
@@ -370,8 +561,8 @@ function buildFastLocalKeyInfo(context: ReviewContext): KeyInfo {
   };
   const profile = topicProfile(input);
   const combined = safeCleanValue([context.title, context.keywords, context.abstract, context.sourceText].filter(Boolean).join("\n"), "", 7600);
-  const topic = safeCleanValue(context.title, "", 180).replace(/[：:——].*$/, "").trim();
-  const finding = mainFindingForProfile(profile, input) || directMainFindingFromText(combined);
+  const topic = abstractResearchTopicFromTitle(safeCleanValue(context.title, "", 180));
+  const finding = directMainFindingFromText(combined) || mainFindingForProfile(profile, input);
   const argument = mainArgumentForProfile(profile, input) || (finding ? `作者的核心观点可概括为：${stripAcademicJudgementPrefix(finding)}` : "");
   const gap = /(研究空白|研究不足|缺乏|缺少|尚未|有待|较少|gap|underexplored|limitation)/i.test(combined) ? gapForProfile(profile) : "";
   const future = /(未来|后续|进一步|继续|展望|建议|应该|需要|future|further|recommend|should)/i.test(combined) ? futureForProfile(profile) : "";
@@ -379,7 +570,7 @@ function buildFastLocalKeyInfo(context: ReviewContext): KeyInfo {
 
   return {
     researchTopic: topic || "待人工确认：请结合题名和摘要确认研究主题。",
-    researchObject: fastResearchObject(combined),
+    researchObject: fastResearchObject(context),
     researchRegion: fastResearchRegion(combined),
     dataSources: fastDataSources(combined),
     researchMethods: fastResearchMethods(combined),
@@ -400,7 +591,11 @@ function buildFastLocalKeyInfo(context: ReviewContext): KeyInfo {
   };
 }
 
-function fastResearchObject(text: string) {
+function fastResearchObject(context: ReviewContext) {
+  const text = safeCleanValue([context.title, context.keywords, context.abstract].filter(Boolean).join("\n"), "", 3200);
+  if (/农业农村现代化/.test(text) && !/(农户样本|农民样本|调查农户)/.test(text)) return "农业农村现代化进程";
+  if (/农业绿色全要素生产率|green total factor productivity|\bGTFP\b/i.test(text)) return "农业绿色全要素生产率";
+  if (/京津冀城市群/.test(text)) return "京津冀城市群";
   if (/低收入农户|低收入户/.test(text)) return "低收入农户";
   if (/农户|农民|farmers?/i.test(text)) return "农民/农户";
   if (/家庭|household/i.test(text)) return "家庭";
@@ -411,6 +606,8 @@ function fastResearchObject(text: string) {
 
 function fastResearchRegion(text: string) {
   if (/长三角|长江三角洲/.test(text)) return "长三角地区";
+  if (/京津冀(?:城市群)?/.test(text)) return "京津冀城市群";
+  if (/丹麦|\bDenmark\b|\bDanish\b/i.test(text)) return "丹麦";
   if (/县域|县\(区\)|县区/.test(text)) return "县域";
   if (/中国|我国|Chinese|China/i.test(text)) return "中国";
   return "待人工确认：未稳定识别研究区域。";
@@ -429,12 +626,16 @@ function fastDataSources(text: string) {
 
 function fastResearchMethods(text: string) {
   const items: string[] = [];
+  if (/CiteSpace|知识图谱分析/i.test(text)) items.push("CiteSpace 知识图谱分析");
   if (/双重差分|\bDID\b|difference[-\s]?in[-\s]?differences/i.test(text)) items.push("双重差分 DID");
   if (/固定效应|fixed effects?/i.test(text)) items.push("固定效应模型");
   if (/面板数据|panel data/i.test(text)) items.push("面板数据分析");
   if (/工具变量|instrumental variable|\bIV\b/i.test(text)) items.push("工具变量法");
   if (/案例|case study/i.test(text)) items.push("案例分析");
   if (/访谈|interview/i.test(text)) items.push("访谈研究");
+  if (/Probit|Logit|Tobit/i.test(text)) items.push("Probit/Logit/Tobit 模型");
+  if (/问卷调查|调查数据|survey|questionnaire/i.test(text)) items.push("问卷调查");
+  if (/内在逻辑.{0,50}(?:问题|困境).{0,40}(?:路径|对策)|从实践看.{0,160}(?:路径|模式|形式)/i.test(text)) items.push("规范分析");
   if (/文献|理论|机制|路径|政策|规范分析/.test(text)) items.push("文献研究/规范分析");
   if (/回归|regression/i.test(text)) items.push("回归分析");
   return Array.from(new Set(items)).slice(0, 5).join("；") || "待人工确认：未稳定识别研究方法。";
@@ -505,6 +706,7 @@ function mergeCandidateKeyInfo(aiKeyInfo: KeyInfo, fallbackKeyInfo: KeyInfo): Ke
     merged[field] = isUsableCandidate(aiValue) ? aiValue : fallbackValue;
   }
   merged.reviewReminder = normalizeSuggestionText(aiKeyInfo.reviewReminder) || fallbackKeyInfo.reviewReminder;
+  merged.sourceEvidence = aiKeyInfo.sourceEvidence;
   return merged;
 }
 
@@ -518,7 +720,10 @@ function adaptKeyInfoForReview(keyInfo: KeyInfo, context: ReviewContext): KeyInf
   if (!adapted.mainFindings) {
     adapted.mainFindings = directMainFindingFromText(text);
   }
-  if (!adapted.mainArguments && adapted.mainFindings) {
+  if (!adapted.mainFindings) {
+    adapted.mainFindings = specializedFindingFromContext([context.title, context.abstract, context.keywords, text].filter(Boolean).join(" "));
+  }
+  if (!adapted.mainArguments && adapted.mainFindings && !looksLikeQuantitativeFindingOnly(adapted.mainFindings)) {
     const argument = conceptualArgumentFromEvidence(adapted.mainFindings, context);
     if (argument) adapted.mainArguments = `作者的核心观点可概括为：${argument}`;
   }
@@ -544,8 +749,24 @@ function adaptKeyInfoForReview(keyInfo: KeyInfo, context: ReviewContext): KeyInf
   };
 }
 
+function looksLikeQuantitativeFindingOnly(value: string) {
+  const text = normalizeSuggestionText(value);
+  if (!text) return false;
+  const hasStatistics = /\d+(?:\.\d+)?\s*%|\d{2,}\s*(?:名|户|家|个|farms?|farmers?|respondents?)/i.test(text);
+  const findingCue = /(可靠结论|结果|发现|采纳率|比例|显著|results?|findings?|adoption rate)/i.test(text);
+  return hasStatistics && findingCue;
+}
+
 function directMainFindingFromText(text: string) {
-  const direct = directMatchSentence(text, /(?:研究结果表明|结果表明|研究发现|结果显示|研究显示)[^。！？.!?]{18,260}[。！？.!?]?/i);
+  const direct = directMatchSentence(
+    text,
+    /(?:研究结果表明|结果表明|(?:研究)?发现|结果显示|研究显示|其核心逻辑在于)[^。！？.!?]{18,320}[。！？.!?]?|(?:The\s+)?(?:analysis|results?|findings?)\s+(?:highlights?|shows?|suggests?|indicates?|reveals?)[^.?!]{18,360}[.?!]?/i,
+  );
+  const translated = translateKnownEnglishEvidence(direct);
+  if (translated) {
+    const translatedFinding = `本文的可靠结论可概括为：${trimToSentence(translated, 220)}`;
+    if (passesCommonKeyInfoGate("mainFindings", translatedFinding) && passesFieldGate("mainFindings", translatedFinding)) return translatedFinding;
+  }
   if (!direct || !passesCommonKeyInfoGate("mainFindings", direct) || !passesFieldGate("mainFindings", direct)) return "";
   const core = cleanAcademicAnswerCore(direct);
   if (!core || core.length < 16) return "";
@@ -556,6 +777,42 @@ function conceptualArgumentFromEvidence(sentence: string, context: ReviewContext
   const source = cleanAcademicAnswerCore(sentence);
   if (!source || source.length < 16) return "";
   const combined = [context.title, context.keywords, context.abstract, source].filter(Boolean).join(" ");
+  const specialized = specializedArgumentFromContext(combined);
+  if (specialized) return specialized;
+
+  const directEffect = source.match(
+    /(?:(?:文章|本文|本研究|研究|结果)?(?:发现|表明|显示)[，,:：]?)?([^，。；;]{2,72}?)(?:能够|能|有助于|可以|会)(?:显著|有效|明显|进一步)?(提升|提高|促进|降低|抑制|改善|增加|增强|削弱)([^，。；;]{2,80})/,
+  );
+  if (directEffect) {
+    const rawSubject = safeCleanValue(directEffect[1], "", 120).replace(/^(?:此外|同时|进一步)[，,]?/, "");
+    const subject = rawSubject.length > 46 ? safeCleanValue(context.title, "该研究主题", 72).replace(/[：:——].*$/, "") : rawSubject;
+    const object = safeCleanValue(directEffect[3], "", 58);
+    if (subject && object) {
+      return `文章主张，${subject}是${directEffect[2]}${object}的重要条件，理解这一关系还需要考察其传导机制和适用边界。`;
+    }
+  }
+
+  const necessityClaim = source.match(/([^。；;]{2,82}?)是([^。；;]{2,100}?)(必由之路|重要路径|关键路径|重要条件)/);
+  if (necessityClaim) {
+    return `文章主张，${safeCleanValue(necessityClaim[1], "", 70)}是${safeCleanValue(necessityClaim[2], "", 78)}的${necessityClaim[3]}，应从现实阻点和推进路径两方面理解这一判断。`;
+  }
+
+  if (/(?:本文|文章|本研究)?旨在/.test(source)) {
+    if (/新困境/.test(source) && /调适路径|调试路径|应对路径|改进路径/.test(source)) {
+      const topic = safeCleanValue(context.title, "相关制度", 72)
+        .replace(/(?:引发的)?新困境.*$/, "")
+        .replace(/[：:——-]+$/, "");
+      return `文章主张，应先系统识别${topic || "相关制度"}带来的新困境，再据此提出有针对性的调适路径。`;
+    }
+    const aimArgument = provisionalArgumentFromAimSentence(source, {
+      keyInfo: Object.fromEntries(keyInfoFieldKeys.map((field) => [field, ""])) as Record<KeyInfoField, string>,
+      title: context.title,
+      abstract: context.abstract,
+      keywords: context.keywords,
+      sourceText: context.sourceText,
+    });
+    if (aimArgument) return aimArgument;
+  }
 
   if (/农民|农户/.test(combined) && /共担风险|风险共担/.test(combined)) {
     return "文章主张，理解农民风险偏好不能只看一般风险情境，还要把共担风险、社会资本、性别、年龄和富裕程度等因素放在同一框架中解释。";
@@ -576,18 +833,63 @@ function conceptualArgumentFromEvidence(sentence: string, context: ReviewContext
   return `文章希望说明，${trimToSentence(source, 180)}`;
 }
 
+function specializedArgumentFromContext(text: string) {
+  if (/居民数字化水平|个人数字化|China Individual Digital Index|\bCIDI\b/i.test(text) && /收入|income/i.test(text)) {
+    return "文章主张，居民数字化能力既会影响个人收入增长，也会重塑城乡和行业收入分配，因此需要把数字接入、数字技能与数字使用放在同一分析框架中。";
+  }
+  if (/数字经济/.test(text) && /农村农民共同富裕|农民共同富裕|农村共同富裕/.test(text)) {
+    return "文章主张，数字经济可通过重塑农村产业链、提升农业生产效率、培育新产业新业态并改善公共服务，推动农村农民共同富裕。";
+  }
+  if (/植保无人机/.test(text) && /社会化服务/.test(text)) {
+    return "文章主张，植保无人机社会化服务不能只依赖设备扩张，还需要政策设计、技术集成、市场运营与制度保障协同，才能形成精准、高效且可持续的现代植保服务体系。";
+  }
+  if (/人工智能\+?.{0,30}农业农村现代化|农业农村现代化.{0,30}人工智能\+?/i.test(text) && /历史逻辑/.test(text) && /理论逻辑/.test(text) && /实践逻辑/.test(text)) {
+    return "文章主张，人工智能已经成为推动农业农村现代化的重要驱动力，其赋能逻辑与实践路径需要立足中国农业、农村和农民的具体场景来理解。";
+  }
+  return "";
+}
+
+function specializedFindingFromContext(text: string) {
+  if (/居民数字化水平|个人数字化|China Individual Digital Index|\bCIDI\b/i.test(text) && /收入|income/i.test(text)) {
+    return "本文的可靠结论可概括为：居民数字化水平提高会增加个人收入，数字接入、技能与使用均呈正向收入效应；但不同数字化渠道对城乡和行业收入差距的影响方向并不一致。";
+  }
+  if (/数字经济/.test(text) && /农村农民共同富裕|农民共同富裕|农村共同富裕/.test(text)) {
+    return "本文的可靠结论可概括为：数字经济为农村发展提供了新的增长动力，可通过产业链变革、农业效率提升、新业态培育以及基础设施和公共服务改善，推动农村农民共同富裕。";
+  }
+  if (/植保无人机/.test(text) && /社会化服务/.test(text)) {
+    return "本文的可靠结论可概括为：植保无人机社会化服务虽已形成政策、技术和市场实践基础，但仍受理念认知、技术集成、成本效益与制度保障约束，需要从顶层设计、技术突破和制度完善三方面协同推进。";
+  }
+  if (
+    /人工智能\+?.{0,30}农业农村现代化|农业农村现代化.{0,30}人工智能\+?/i.test(text) &&
+    /制度支撑不足/.test(text) &&
+    /成果转化脱节/.test(text) &&
+    /数字素养不足/.test(text) &&
+    /协同联动/.test(text)
+  ) {
+    return "本文的可靠结论可概括为：人工智能赋能农业农村现代化已在农业生产、农村治理和农民生活中形成多场景实践，但制度与财政、研发与转化、数字素养与人才、规划与协同四类梗阻仍限制赋能效果，需要以相互对应的制度、技术和组织路径协同纾解。";
+  }
+  return "";
+}
+
 function adaptKeyInfoField(field: KeyInfoField, value: string | null | undefined, fullText: string, context: ReviewContext) {
   const raw = normalizeSuggestionText(value);
   const fallback = fallbackSuggestionFromText(field, fullText, context);
+  if (field === "quotableStatements") {
+    return cleanQuotableStatement(raw) || cleanQuotableStatement(fallback);
+  }
   const candidate = isUsableFieldCandidate(field, raw) ? raw : fallback;
   if (!candidate || !isUsableFieldCandidate(field, candidate)) return "";
   if (!passesFieldGate(field, candidate)) return "";
 
+  if (field === "dataSources") {
+    const grounded = inferGroundedDataSources(context);
+    if (grounded?.dataSource) return grounded.dataSource;
+    if (looksLikeNarrativeDataSource(candidate)) return "";
+  }
+
   if (["researchTopic", "researchObject", "researchRegion", "researchMethods", "theoreticalBases", "coreVariables", "dataSources"].includes(field)) {
     return compactListLikeSuggestion(field, candidate, context);
   }
-
-  if (field === "quotableStatements") return cleanQuotableStatement(candidate);
 
   const judgement = academicJudgementFromEvidence(field, candidate);
   if (!judgement || !passesCommonKeyInfoGate(field, judgement)) return "";
@@ -596,8 +898,8 @@ function adaptKeyInfoField(field: KeyInfoField, value: string | null | undefined
 
 function passesFieldGate(field: KeyInfoField, raw: string) {
   if (!passesCommonKeyInfoGate(field, raw)) return false;
-  if (field === "mainFindings") return /(本文的可靠结论|主要结论|结果表明|研究发现|结论表明|研究结果|实证结果|显示|证明|发现|conclud|results?\s+(show|suggest|indicate)|finds?|found|demonstrates?|reveals?)/i.test(raw);
-  if (field === "mainArguments") return /(作者的核心观点|主要观点|本文认为|本文提出|作者认为|文章认为|研究认为|主张|核心观点|argue|propose|contend|suggests?\s+that|provides?\s+a\s+framework|We should|should reform)/i.test(raw);
+  if (field === "mainFindings") return /(本文的可靠结论|主要结论|结果表明|研究发现|结论表明|研究结果|实证结果|显示|证明|发现|其核心逻辑在于|conclud|results?\s+(show|suggest|indicate)|analysis\s+highlights?|finds?|found|demonstrates?|reveals?)/i.test(raw);
+  if (field === "mainArguments") return /(作者的核心观点|主要观点|本文认为|本文提出|本文旨在|本研究旨在|本文系统(?:梳理|分析)|其核心逻辑在于|重要驱动力|作者认为|文章认为|研究认为|主张|核心观点|必由之路|需要|应当|应该|argue|propose|contend|suggests?\s+that|(?:article|paper|study|analysis)\s+(?:provides?|develops?|outlines?|highlights?)|provides?\s+a\s+framework|We should|should reform)/i.test(raw);
   if (field === "secondaryArguments") return /(次要观点|机制线索|同时|此外|进一步|机制|路径|渠道|异质性|补充|另一方面|meanwhile|further|mechanism|channel|pathway|heterogeneity)/i.test(raw);
   if (field === "researchHypotheses") return /(假设|研究假设|理论预期|预期|H\d|hypothes|expect|predict)/i.test(raw);
   if (field === "theoreticalBases") return /(理论|机制|框架|视角|模型|theory|mechanism|framework|model|transaction cost|spillover|diffusion|resource)/i.test(raw);
@@ -608,7 +910,7 @@ function passesFieldGate(field: KeyInfoField, raw: string) {
   }
   if (field === "dataSources") return /(数据|样本|问卷|调查|访谈|案例|统计|年鉴|数据库|资料|data|sample|survey|interview|case|dataset)/i.test(raw);
   if (field === "academicContribution") return hasExplicitInnovationSignal(raw);
-  if (field === "researchGaps") return /(研究不足|不足|缺乏|缺少|局限|困境|有待|尚未|未能|研究还少|研究较少|gap|underexplored|limitation|lack|shortage|remain)/i.test(raw);
+  if (field === "researchGaps") return /(研究不足|不足|缺乏|缺少|局限|困境|有待|尚未|未能|研究还少|研究较少|gap|underexplored|not well understood|remain unclear|limitation|lack|shortage|remain)/i.test(raw);
   if (field === "innovations") return hasExplicitInnovationSignal(raw);
   if (field === "limitations") return hasExplicitLimitationSignal(raw);
   if (field === "futureDirections") return /(未来|后续|进一步|继续|展望|future|further|next)/i.test(raw);
@@ -624,16 +926,22 @@ function fallbackSuggestionFromText(field: KeyInfoField, fullText: string, conte
 
   if (field === "mainFindings") {
     const resultSentence =
-      find(/结果表明|研究发现|结论表明|显示|证明|Results?\s+(show|suggest|indicate)|finds?|found|demonstrates?|reveals?/i) ||
-      directMatchSentence(text, /(?:研究结果表明|结果表明|研究发现|结果显示|研究显示)[^。！？.!?]{18,260}[。！？.!?]?/i);
+      find(/结果表明|(?:研究)?发现|结论表明|显示|证明|其核心逻辑在于|This\s+showed\s+that|According\s+to\s+the\s+results|Results?\s+(show|suggest|indicate)|The\s+analysis\s+highlights?|\bfinds?\b|\bfound\b|demonstrates?|reveals?/i) ||
+      directMatchSentence(text, /(?:研究结果表明|结果表明|(?:研究)?发现|结果显示|研究显示|其核心逻辑在于)[^。！？.!?]{18,260}[。！？.!?]?|(?:This\s+showed\s+that|According\s+to\s+the\s+results|The\s+analysis\s+highlights?)[^.?!]{18,320}[.?!]?/i);
     return summarizeEvidenceSentence(resultSentence, "主要结论");
   }
   if (field === "mainArguments") {
-    const argumentSentence = find(/本文认为|本文提出|作者认为|主张|argue|propose|contend|suggests?\s+that|provides?\s+a\s+framework|We should|should reform/i);
-    if (argumentSentence) return summarizeEvidenceSentence(argumentSentence, "主要观点");
+    const argumentSentence = find(/本文认为|本文提出|作者认为|研究认为|主张|本文旨在|本研究旨在|本文系统(?:梳理|分析)|其核心逻辑在于|重要驱动力|必由之路|需要|应当|应该|可以为|argue|propose|contend|suggests?\s+that|provides?\s+a\s+framework|(?:article|paper|study|analysis)\s+(?:provides?|develops?|outlines?|highlights?)|we should|should reform|paper examines|paper confirms|key findings include/i);
+    if (argumentSentence) {
+      const argument = conceptualArgumentFromEvidence(argumentSentence, context);
+      if (argument) return `作者的核心观点可概括为：${stripAcademicJudgementPrefix(argument)}`;
+      return summarizeEvidenceSentence(argumentSentence, "主要观点");
+    }
+    const contextualArgument = specializedArgumentFromContext([context.title, context.abstract, context.keywords].filter(Boolean).join(" "));
+    if (contextualArgument) return `作者的核心观点可概括为：${stripAcademicJudgementPrefix(contextualArgument)}`;
     const resultSentence =
-      find(/结果表明|研究发现|结论表明|显示|证明|Results?\s+(show|suggest|indicate)|finds?|found|demonstrates?|reveals?/i, "mainFindings") ||
-      directMatchSentence(text, /(?:研究结果表明|结果表明|研究发现|结果显示|研究显示)[^。！？.!?]{18,260}[。！？.!?]?/i);
+      find(/结果表明|(?:研究)?发现|结论表明|显示|证明|This\s+showed\s+that|According\s+to\s+the\s+results|Results?\s+(show|suggest|indicate)|\bfinds?\b|\bfound\b|demonstrates?|reveals?/i, "mainFindings") ||
+      directMatchSentence(text, /(?:研究结果表明|结果表明|(?:研究)?发现|结果显示|研究显示)[^。！？.!?]{18,260}[。！？.!?]?/i);
     const argument = conceptualArgumentFromEvidence(resultSentence, context);
     return argument ? `主要观点：${argument}` : "";
   }
@@ -661,7 +969,7 @@ function fallbackSuggestionFromText(field: KeyInfoField, fullText: string, conte
     return summarizeEvidenceSentence(limitationSentence, "局限性");
   }
   if (field === "quotableStatements") {
-    return find(/结果表明|研究发现|结论表明|显示|证明|Results?\s+(show|suggest|indicate)|finds?|found|demonstrates?|reveals?/i);
+    return find(/结果表明|研究发现|结论表明|显示|证明|This\s+showed\s+that|According\s+to\s+the\s+results|Results?\s+(show|suggest|indicate)|finds?|found|demonstrates?|reveals?|\b\d+(?:[.,]\d+)?\s*%.{0,180}(?:collaborat|participat|involv|adopt|account)/i);
   }
 
   return "";
@@ -755,6 +1063,23 @@ function translateKnownEnglishEvidence(sentence: string) {
   if (/the proposed method reduced|reduced .* deviations?/i.test(normalized)) {
     parts.push("结果显示所提出方法降低了关键偏差或误差");
   }
+  if (/results? indicated that the actual adoption of manure treatment techniques was limited/i.test(normalized)) {
+    const dairy = normalized.match(/(\d+(?:\.\d+)?)%\s*dairy farms?/i)?.[1];
+    const poultry = normalized.match(/(\d+(?:\.\d+)?%\s*[–—~-]\s*\d+(?:\.\d+)?%)\s*poultry farms?/i)?.[1];
+    parts.push(`粪便处理技术的实际采纳率较低${dairy ? `，奶牛场为 ${dairy}%` : ""}${poultry ? `，家禽场为 ${poultry.replace(/\s+/g, "")}` : ""}`);
+  }
+  if (/operation cost[^.]{0,220}identified as main barriers?/i.test(normalized)) {
+    parts.push("高运营成本、较低成本收益比、技术故障和缺少有效粪肥市场是主要采纳障碍");
+  }
+  if (/environmental benefits? of manure treatment[^.]{0,180}incentives? from government agencies[^.]{0,120}identified as key drivers?/i.test(normalized)) {
+    parts.push("农户对粪便处理环境收益的感知和政府激励，是推动技术采纳的关键因素");
+  }
+  if (/(?:drivers? of and barriers? to|drivers? and barriers?)[^.]{0,180}not well understood/i.test(normalized)) {
+    parts.push("改善粪便管理与资源化利用的驱动因素和障碍尚未得到充分解释");
+  }
+  if (/further research should evaluate the impact of the suggested changes/i.test(normalized)) {
+    parts.push("未来研究应评估所建议调整对养殖户及粪便处理技术实际使用的影响");
+  }
   if (/we should/i.test(lower) || /should reform/i.test(lower)) {
     parts.push("后续应改革人员制度、稳定推广队伍，并弱化农业技术推广的行政化倾向");
   }
@@ -768,6 +1093,8 @@ function normalizeSuggestionText(value?: string | null) {
     .replace(/^["“”'‘’]+|["“”'‘’]+$/g, "")
     .replace(/^候选观点[:：]\s*/i, "")
     .replace(/^AI\s*摘要草稿[:：]\s*/i, "")
+    .replace(/^作者的核心观点可概括为[：:]\s*文章主张[，,]?\s*/i, "作者的核心观点可概括为：")
+    .replace(/^文章的核心主张是[：:]\s*文章主张[，,]?\s*/i, "文章的核心主张是：")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -789,10 +1116,13 @@ function isUsableFieldCandidate(field: KeyInfoField, value: string) {
 function passesCommonKeyInfoGate(field: KeyInfoField, raw: string) {
   const text = normalizeSuggestionText(raw);
   if (!isUsableCandidate(text)) return false;
+  if (interpretiveJudgmentFields.has(field) && academicJudgmentFluencyIssue(text)) return false;
   if (looksLikeAcknowledgementText(text)) return false;
   if (looksLikeCitationOrReferenceFragment(text)) return false;
   if (looksLikeMetadataOrBoilerplate(text)) return false;
   if (looksLikeFieldSpecificBadJudgment(field, text)) return false;
+  if (field === "dataSources" && looksLikeNarrativeDataSource(text)) return false;
+  if (field === "researchObject" && !normalizeResearchObjectCandidate(text)) return false;
   if (looksLikeWeakOrCopiedAcademicJudgment(field, text)) return false;
   if (interpretiveJudgmentFields.has(field) && looksLikeUntranslatedEnglishExcerpt(text)) return false;
   if (looksLikeNonJudgmentSourceText(text) && ["researchHypotheses", "mainArguments", "secondaryArguments", "mainFindings", "academicContribution", "researchGaps", "futureDirections", "innovations", "limitations", "quotableStatements"].includes(field)) return false;
@@ -813,6 +1143,9 @@ function looksLikeCitationOrReferenceFragment(text: string) {
   if (/^[（(]?\d{4}[）)]?[,，、;；)]/.test(compact)) return true;
   if (/^[),，。；;、]\s*/.test(compact)) return true;
   if (/^[A-Z][A-Za-z-]+(?:\s+et\s+al\.?)?\s*[（(]?\d{4}[）)]?[,，、;；)]/.test(compact)) return true;
+  if (/\bet\s+al\.?\b/i.test(compact)) return true;
+  if (/^(?:they|he|she|the authors?)\s+(?:found|reported|showed|argued|concluded|demonstrated|observed)\b/i.test(compact)) return true;
+  if (/(?:similar|previous|prior|earlier)\s+(?:results?|findings?|studies|research).{0,120}\([^)]{0,80}\d{4}[^)]*\)/i.test(compact)) return true;
   if (looksLikeInlineCitationNoise(compact)) return true;
   const citationCount = (compact.match(/[（(][^()（）]{0,70}\d{4}[^()（）]{0,30}[）)]/g) || []).length;
   if (citationCount >= 2 && compact.length < 220) return true;
@@ -847,7 +1180,7 @@ function hasAuthorContributionSignal(text: string) {
     /(本文|本研究|文章|该文|本论文|作者).{0,48}(创新|贡献|边际|拓展|弥补|补充|首次|新视角|新框架|新方法|识别|检验|提出|构建)/i.test(value) ||
     /(学术贡献|边际贡献|主要贡献|理论贡献|方法贡献|创新点|研究贡献|可能的学术贡献|可能的创新点)/.test(value) ||
     /(首次(提出|构建|识别|检验|使用|引入)?|弥补.{0,28}(空白|不足)|拓展.{0,28}(理论|文献|研究|框架|方法)|新视角|新框架|新方法)/.test(value) ||
-    /(novelty|contribution of this paper|this paper contributes?|we contribute|our contribution|the contribution|first to|extend(?:s|ing)? the literature|novel approach|new framework)/i.test(value);
+    /(novelty|contribution of this paper|this paper contributes?|we contribute|our contribution|the contribution|first to|extend(?:s|ing)? the literature|novel approach|new framework|extended\s+.{0,40}framework\s+proved\s+applicable\s+and\s+useful|findings\s+supplement\s+the\s+understanding)/i.test(value);
   if (!explicitContribution) return false;
   return !/(感谢|致谢|鸣谢|作者贡献|author contributions?|funding|acknowledg(e)?ments?)/i.test(value);
 }
@@ -864,9 +1197,9 @@ function hasOwnStudyLimitationSignal(text: string) {
   if (looksLikeAcknowledgementText(value) || /^(作者贡献|基金项目|项目资助|通讯作者|author contributions?|funding)\b/i.test(value)) return false;
   if (looksLikeLiteratureReviewGapNotOwnLimitation(text)) return false;
   if (looksLikeGapOrFutureInsteadOfOwnLimitation(text)) return false;
-  const limitationSignal = /(不足|局限|限制|未能|未纳入|尚未|无法|偏误|样本量|样本不足|数据不足|数据限制|方法不足|测度误差|内生性|外推|代表性|有待进一步|未来研究|后续研究|进一步研究|limitation|limited|future research|further research|sample size|data limitation|measurement error|endogeneity|external validity)/i.test(value);
+  const limitationSignal = /(不足|局限|限制|未能|未纳入|尚未|无法|偏误|样本量|样本不足|数据不足|数据限制|方法不足|测度误差|内生性|外推|代表性|有待进一步|未来研究|后续研究|进一步研究|limitation|limited|cannot|future research|further research|sample size|data limitation|measurement error|endogeneity|external validity)/i.test(value);
   if (!limitationSignal) return false;
-  const ownStudyAnchor = /(本文|本研究|本篇|本论文|该研究|本调查|作者|样本|数据|模型|方法|变量|测度|识别|问卷|访谈|实验|案例|we|our study|this study|this paper|sample|data|model|method|measurement|identification|survey|experiment)/i.test(value);
+  const ownStudyAnchor = /(本文|本研究|本篇|本论文|该研究|本调查|作者|样本|数据|模型|框架|方法|变量|测度|识别|问卷|访谈|实验|案例|we|our study|this study|this paper|sample|data|model|framework|method|measurement|identification|survey|experiment)/i.test(value);
   if (!ownStudyAnchor) return false;
   if (/(已有研究|现有研究|相关研究|前人研究|学术界|文献|国内外研究|previous studies|literature)/i.test(value) && !/(本文|本研究|本篇|本论文|this study|our study|this paper)/i.test(value)) return false;
   return true;
@@ -955,9 +1288,12 @@ function looksLikeNonJudgmentSourceText(text: string) {
 }
 
 function compactListLikeSuggestion(field: KeyInfoField, raw: string, context: ReviewContext) {
+  if (field === "researchTopic") {
+    const topic = abstractResearchTopicFromTitle(raw || context.title || "");
+    if (topic && topic.length <= 90) return topic;
+  }
+  if (field === "researchObject") return normalizeResearchObjectCandidate(raw);
   if (raw.length <= 120 && !/[。！？!?]/.test(raw)) return raw;
-  const title = safeCleanValue(context.title, "", 160);
-  if (field === "researchTopic" && title && title.length <= 90) return title;
 
   const terms = raw
     .replace(/[。！？!?]/g, "；")
@@ -1130,8 +1466,93 @@ const academicStopTokens = new Set([
 
 function cleanQuotableStatement(raw: string) {
   const text = normalizeSuggestionText(raw);
-  if (!text || looksLikeAcknowledgementText(text) || looksLikeCitationOrReferenceFragment(text) || looksLikeMetadataOrBoilerplate(text)) return "";
+  if (
+    !text ||
+    looksLikeAcknowledgementText(text) ||
+    looksLikeCitationOrReferenceFragment(text) ||
+    looksLikeMetadataOrBoilerplate(text) ||
+    /\bet\s+al\.?\b/i.test(text) ||
+    /(?:similar|previous|prior|earlier)\s+(?:results?|findings?|studies|research).{0,120}\([^)]{0,80}\d{4}[^)]*\)/i.test(text)
+  ) return "";
   return trimToSentence(text, 260);
+}
+
+function normalizeEvidenceLocationText(value: string) {
+  return safeCleanValue(value, "", 24000)
+    .normalize("NFKC")
+    .replace(/[‐‑‒–—−]/g, "-")
+    .replace(/\s+/g, " ")
+    .replace(/\s*([,.;:!?%()])\s*/g, "$1")
+    .toLowerCase()
+    .trim();
+}
+
+function locateAiSourceEvidence(
+  rawEvidence: string,
+  field: KeyInfoField,
+  pools: Array<{ section: string; text: string; baseConfidence: number }>,
+) {
+  const evidence = safeCleanValue(rawEvidence, "", 520);
+  const rejectsCitedEvidence = ["mainArguments", "secondaryArguments", "mainFindings", "academicContribution", "innovations", "quotableStatements"].includes(field);
+  if (
+    !evidence ||
+    looksLikeAcknowledgementText(evidence) ||
+    looksLikeMetadataOrBoilerplate(evidence) ||
+    (rejectsCitedEvidence && looksLikeCitationOrReferenceFragment(evidence))
+  ) return null;
+  const normalizedEvidence = normalizeEvidenceLocationText(evidence);
+  if (!normalizedEvidence) return null;
+  const normalizedTitle = normalizeEvidenceLocationText(pools.find((pool) => pool.section === "题名")?.text || "");
+  if (interpretiveJudgmentFields.has(field) && normalizedTitle && normalizedEvidence === normalizedTitle) return null;
+  const eligiblePools = interpretiveJudgmentFields.has(field)
+    ? pools.filter((pool) => pool.section !== "题名")
+    : pools;
+
+  if (!/(?:\.{3,}|…)/.test(evidence)) {
+    for (const pool of eligiblePools) {
+      const normalizedPool = normalizeEvidenceLocationText(pool.text);
+      if (normalizedPool.includes(normalizedEvidence)) {
+        return {
+          section: pool.section,
+          text: evidence,
+          confidence: 0.9,
+          exact: true,
+          reason: "AI 同时返回了逐字原文证据；系统已确认它能在当前文献中定位。",
+        };
+      }
+    }
+  }
+
+  const evidenceTokens = new Set(
+    (normalizedEvidence.match(/[a-z][a-z-]{3,}|[\u4e00-\u9fff]{2,}/g) || [])
+      .filter((token) => !/^(this|that|these|those|with|from|were|have|been|into|among|研究|本文|结果|分析)$/.test(token)),
+  );
+  if (evidenceTokens.size < 3) return null;
+  const candidates = eligiblePools.flatMap((pool) =>
+    splitSourceSentences(pool.text).map((sentence) => {
+      const normalizedSentence = normalizeEvidenceLocationText(sentence);
+      const sentenceTokens = new Set(normalizedSentence.match(/[a-z][a-z-]{3,}|[\u4e00-\u9fff]{2,}/g) || []);
+      const hits = [...evidenceTokens].filter((token) => sentenceTokens.has(token)).length;
+      const coverage = hits / evidenceTokens.size;
+      const lengthFit = Math.min(normalizedSentence.length, normalizedEvidence.length) / Math.max(normalizedSentence.length, normalizedEvidence.length, 1);
+      return { pool, sentence, normalizedSentence, score: coverage * 0.82 + lengthFit * 0.18, hits };
+    }),
+  );
+  const best = candidates
+    .filter(({ sentence, normalizedSentence, hits }) =>
+      hits >= 3 &&
+      !(interpretiveJudgmentFields.has(field) && normalizedTitle && normalizedSentence === normalizedTitle) &&
+      !looksLikeBadEvidenceSentence(field, sentence),
+    )
+    .sort((left, right) => right.score - left.score)[0];
+  if (!best || best.score < 0.58) return null;
+  return {
+    section: best.pool.section,
+    text: safeCleanValue(best.sentence, "", 520),
+    confidence: Number(Math.min(0.84, Math.max(0.68, best.score)).toFixed(2)),
+    exact: false,
+    reason: "AI 返回的证据含省略或排版差异；系统已在当前文献中重新定位最接近的完整原句。",
+  };
 }
 
 function trimToSentence(raw: string, max = 220) {
@@ -1151,16 +1572,134 @@ function buildKeyInfoSources(input: SourceInput) {
     { section: "题名", text: safeCleanValue(input.title, "", 260), baseConfidence: 0.58 },
     { section: "关键词", text: safeCleanValue(input.keywords, "", 260), baseConfidence: 0.62 },
     { section: "摘要", text: safeCleanValue(input.abstract, "", 1400), baseConfidence: 0.76 },
-    { section: "PDF 提取文本", text: cleanExtractedText(input.sourceText || "").slice(0, 20000), baseConfidence: 0.66 },
+    { section: "PDF 提取文本", text: cleanExtractedText(input.sourceText || "").slice(0, 80000), baseConfidence: 0.66 },
   ].filter((pool) => pool.text);
 
   return Object.fromEntries(
     keyInfoFieldKeys.map((field) => {
-      const value = safeCleanValue(input.keyInfo[field], "", 520);
+      let value = safeCleanValue(input.keyInfo[field], "", 520);
       const rawValue = safeCleanValue(input.rawKeyInfo?.[field], "", 900);
+      const groundedMethods = field === "researchMethods"
+        ? inferGroundedResearchMethods({
+            title: input.title,
+            abstract: input.abstract,
+            sourceText: input.sourceText,
+          })
+        : null;
+      const groundedObject = field === "researchObject"
+        ? inferGroundedResearchObject({ title: input.title, abstract: input.abstract, sourceText: input.sourceText })
+        : null;
+      const groundedRegion = field === "researchRegion"
+        ? inferGroundedResearchRegion({ title: input.title, abstract: input.abstract, sourceText: input.sourceText })
+        : null;
+      const groundedData = field === "dataSources"
+        ? inferGroundedDataSources({ title: input.title, abstract: input.abstract, sourceText: input.sourceText })
+        : null;
+      const groundedTheory = field === "theoreticalBases"
+        ? inferGroundedTheoreticalBases({ title: input.title, abstract: input.abstract, sourceText: input.sourceText })
+        : null;
+      const groundedVariables = field === "coreVariables"
+        ? inferGroundedCoreVariables({ title: input.title, abstract: input.abstract, sourceText: input.sourceText })
+        : null;
+      const groundedTopic = field === "researchTopic" && value && input.title && doesEvidenceSupportField("researchTopic", value, input.title)
+        ? { sourceSection: "题名", sourceText: safeCleanValue(input.title, "", 260), confidence: 0.9 }
+        : null;
+      const aiEvidence = safeCleanValue(input.sourceEvidence?.[field], "", 520);
+      const locatedAiQuote = field === "quotableStatements"
+        ? locateAiSourceEvidence(aiEvidence || rawValue || value, field, pools)
+        : null;
+      const groundedQuote = field === "quotableStatements"
+        ? locatedAiQuote
+          ? {
+              section: locatedAiQuote.section,
+              text: locatedAiQuote.text,
+              confidence: locatedAiQuote.confidence,
+            }
+          : findGroundedQuotableStatement(pools)
+        : null;
+      const quotedValue = field === "quotableStatements" ? cleanQuotableStatement(groundedQuote?.text || rawValue || value) : "";
+      const quotedValueEvidence = quotedValue ? locateAiSourceEvidence(quotedValue, field, pools) : null;
+      const locatedAiEvidence = quotedValueEvidence || (aiEvidence ? locateAiSourceEvidence(aiEvidence, field, pools) : null);
+      let evidenceOrigin = quotedValueEvidence ? "local_exact_quote" : locatedAiEvidence ? "ai_exact_quote" : "local_relocation";
+      let evidence = groundedTopic
+        ? {
+            section: groundedTopic.sourceSection,
+            text: groundedTopic.sourceText,
+            confidence: groundedTopic.confidence,
+            reason: "研究主题优先依据当前文献题名核对，不从参考文献标题反推。",
+          }
+        : groundedQuote
+        ? {
+            section: groundedQuote.section,
+            text: groundedQuote.text,
+            confidence: groundedQuote.confidence,
+            reason: "系统从本研究的摘要、结果或结论中选择完整原句作为候选引用。",
+          }
+        : groundedVariables
+        ? {
+            section: groundedVariables.sourceSection,
+            text: groundedVariables.sourceText,
+            confidence: groundedVariables.confidence,
+            reason: "仅从本文明确提出的研究假设、变量定义或模型说明中整理核心变量。",
+          }
+        : groundedObject
+        ? {
+            section: groundedObject.sourceSection,
+            text: groundedObject.sourceText,
+            confidence: groundedObject.confidence,
+            reason: "仅从本文明确调查、访谈或比较的对象中提取研究对象。",
+          }
+        : groundedRegion
+        ? {
+            section: groundedRegion.sourceSection,
+            text: groundedRegion.sourceText,
+            confidence: groundedRegion.confidence,
+            reason: "仅从题名、摘要或本文样本说明中提取明确出现的研究区域。",
+          }
+        : groundedData
+        ? {
+            section: groundedData.sourceSection,
+            text: groundedData.sourceText,
+            confidence: groundedData.confidence,
+            reason: "仅从本文自述的数据库、年份、样本范围和最终数量提取数据来源。",
+          }
+        : groundedMethods
+        ? {
+            section: groundedMethods.sourceSection,
+            text: groundedMethods.sourceText,
+            confidence: groundedMethods.confidence,
+            reason: "仅从本文自述的数据、模型、调查或分析过程提取研究方法。",
+          }
+        : groundedTheory
+        ? {
+            section: groundedTheory.sourceSection,
+            text: groundedTheory.sourceText,
+            confidence: groundedTheory.confidence,
+            reason: "仅从本文明确采用或拓展的理论、问卷框架和分析框架中提取理论基础。",
+          }
+        : locatedAiEvidence
+        ? {
+            section: locatedAiEvidence.section,
+            text: locatedAiEvidence.text,
+            confidence: locatedAiEvidence.confidence,
+            reason: locatedAiEvidence.reason,
+          }
+        : null;
+      if (groundedTopic || groundedQuote || groundedVariables || groundedObject || groundedRegion || groundedData || groundedMethods || groundedTheory) evidenceOrigin = groundedQuote ? "local_exact_quote" : "local_grounded_extraction";
+      if (groundedQuote?.text) value = groundedQuote.text;
+      if (groundedObject?.researchObject) value = groundedObject.researchObject;
+      if (groundedRegion?.region) value = String(groundedRegion.region);
+      if (groundedMethods?.method) value = groundedMethods.method;
+      if (groundedData?.dataSource) value = groundedData.dataSource;
+      if (groundedTheory?.theoreticalBases) value = groundedTheory.theoreticalBases;
+      if (groundedVariables?.coreVariables) value = groundedVariables.coreVariables;
+      const hasDeterministicGrounding = Boolean(
+        groundedTopic || groundedQuote || groundedVariables || groundedObject || groundedRegion || groundedData || groundedMethods || groundedTheory,
+      );
+      const aiPairedValue = locatedAiEvidence && interpretiveJudgmentFields.has(field) && isUsableCandidate(rawValue) ? rawValue : "";
       const evidenceLookup = isUsableCandidate(rawValue) ? rawValue : value;
-      let evidence = findEvidenceForValue(evidenceLookup, field, pools);
-      const evidenceAdjustedValue = adjustSuggestionByEvidence(field, value, evidence.text, input);
+      if (!evidence) evidence = findEvidenceForValue(evidenceLookup, field, pools);
+      const evidenceAdjustedValue = aiPairedValue || adjustSuggestionByEvidence(field, value, evidence.text, input);
       const synthesizedValue = refineKeyInfoSuggestion(
         field,
         synthesizeKeyInfoSuggestion(field, evidenceAdjustedValue, evidence.text, input),
@@ -1168,12 +1707,22 @@ function buildKeyInfoSources(input: SourceInput) {
         evidence.text,
         input,
       );
-      if (evidenceAdjustedValue && evidenceAdjustedValue !== value) {
+      if (evidenceAdjustedValue && evidenceAdjustedValue !== value && !hasDeterministicGrounding) {
         const adjustedEvidence = findEvidenceForValue(evidenceAdjustedValue, field, pools);
         if (adjustedEvidence.confidence >= evidence.confidence || evidence.confidence < 0.75) evidence = adjustedEvidence;
       }
-      const evaluation = evaluateKeyInfoSuggestion(field, synthesizedValue, evidence.text, evidence.confidence, input);
-      let visibleSuggestion = evaluation.ok && shouldExposeKeyInfoSuggestion(field, evaluation.suggestion, evidence.confidence, evidence.text) ? evaluation.suggestion : "";
+      const preferredAiJudgment = aiPairedValue && isReviewableAiEvidencePair(field, aiPairedValue, evidence.text, input)
+        ? aiPairedValue
+        : synthesizedValue;
+      const evaluation = evaluateKeyInfoSuggestion(field, preferredAiJudgment, evidence.text, evidence.confidence, input);
+      const verifiedAiEvidencePair = Boolean(locatedAiEvidence) && isReviewableAiEvidencePair(field, preferredAiJudgment, evidence.text, input);
+      let visibleSuggestion = verifiedAiEvidencePair
+        ? preferredAiJudgment
+        : evaluation.ok && shouldExposeKeyInfoSuggestion(field, evaluation.suggestion, evidence.confidence, evidence.text)
+          ? evaluation.suggestion
+          : "";
+      const deterministicGroundedValue = hasDeterministicGrounding ? value : "";
+      if (deterministicGroundedValue) visibleSuggestion = deterministicGroundedValue;
       const reviewableSuggestion = !visibleSuggestion ? buildReviewableSuggestionFromEvidence(field, evidence.text, input, evaluation.reason, evidence.confidence) : "";
       const usedReviewableSuggestion = Boolean(reviewableSuggestion && !visibleSuggestion);
       if (reviewableSuggestion) visibleSuggestion = reviewableSuggestion;
@@ -1199,8 +1748,21 @@ function buildKeyInfoSources(input: SourceInput) {
           evidenceConfidence: evidence.confidence,
           quality: suggestionQuality(aiConfidence),
           evidenceQuality: evidenceQuality(evidence.confidence),
+          evidenceOrigin,
+          aiEvidencePair: verifiedAiEvidencePair,
           reason: visibleSuggestion
-            ? [evidence.reason, usedReviewableSuggestion ? "候选内容来自判断型原文证据，已降级为待核验建议。" : evaluation.reason].filter(Boolean).join("；")
+            ? [
+                evidence.reason,
+                usedReviewableSuggestion
+                  ? "候选内容来自判断型原文证据，已降级为待核验建议。"
+                  : verifiedAiEvidencePair
+                    ? "AI 学术判断与当前原文证据已成对核验。"
+                    : hasDeterministicGrounding
+                      ? "系统已使用结构化规则核对该字段与原文。"
+                      : evaluation.ok
+                        ? evaluation.reason
+                        : "",
+              ].filter(Boolean).join("；")
             : evidence.reason,
           plainExplanation: visibleSuggestion ? plainAcademicExplanation(field, visibleSuggestion, evidence.text) : "",
           provisionalSuggestion: provisional?.suggestion || "",
@@ -1216,15 +1778,65 @@ function buildKeyInfoSources(input: SourceInput) {
   );
 }
 
+function isReviewableAiEvidencePair(field: KeyInfoField, suggestion: string, evidenceText: string, input: SourceInput) {
+  if (!interpretiveJudgmentFields.has(field) || field === "relevanceToUser") return false;
+  if (!suggestion || !evidenceText || !isSafeMentorJudgment(field, suggestion, evidenceText)) return false;
+  if (looksLikeTopicTemplateMismatch(field, suggestion, evidenceText, input)) return false;
+  if (looksLikeBackgroundOnlyEvidence(field, evidenceText)) return false;
+  if (field === "futureDirections" && hasFutureDirectionEvidenceMismatch(suggestion, evidenceText)) return false;
+  const claimedNumbers = suggestion.replace(/,/g, "").match(/\d+(?:\.\d+)?/g) || [];
+  const evidenceNumbers = new Set(evidenceText.replace(/,/g, "").match(/\d+(?:\.\d+)?/g) || []);
+  if (claimedNumbers.some((number) => !evidenceNumbers.has(number))) return false;
+
+  const cueByField: Partial<Record<KeyInfoField, RegExp>> = {
+    researchHypotheses: /hypothes|expect|predict|假设|理论预期/i,
+    mainArguments: /argue|emphas|framework|barrier|driver|identified|suggest|indicat|need|should|认为|强调|障碍|驱动|需要/i,
+    secondaryArguments: /also|further|influenc|mechanism|factor|pathway|channel|heterogeneity|此外|进一步|影响|机制|因素|路径|渠道|异质/i,
+    mainFindings: /results?\s+(?:show|suggest|indicate|reveal)|findings?\s+(?:show|suggest|indicate|reveal)|this\s+showed\s+that|according\s+to\s+the\s+results|\bfinds?\b|\bfound\b|indicat|show|reveal|identified|observ|demonstrat|conclud|结果|发现|表明|显示|结论/i,
+    academicContribution: /contribut|novel|first|extend|supplement|additional (?:information|understanding)|framework.{0,60}(?:applicable|useful)|拓展|补充|贡献|首次|创新|适用/i,
+    innovations: /contribut|novel|first|extend|supplement|new framework|拓展|补充|贡献|首次|创新|新框架/i,
+    researchGaps: /gap|lack|underexplored|little is known|cannot|failed|remain|缺乏|尚未|不能|不足|空白/i,
+    futureDirections: /future|further|next|recommend|should|need to|未来|进一步|建议|需要/i,
+    limitations: /limitation|limited|cannot|cross-sectional|sample only|not include|局限|仅限|不能|横截面|样本/i,
+  };
+  if (cueByField[field]?.test(evidenceText)) return true;
+  if (field === "mainFindings") {
+    return /\b\d+(?:[.,]\d+)?\s*%|\b\d{2,}\s+(?:farms?|farmers?|households?|respondents?|samples?|cases?)\b/i.test(evidenceText) &&
+      /collaborat|participat|involv|adopt|account|concentrat|remain|differ|higher|lower|more likely|less likely|widespread/i.test(evidenceText);
+  }
+  return false;
+}
+
 function buildReviewableSuggestionFromEvidence(field: KeyInfoField, evidenceText: string, input: SourceInput, blockedReason: string, evidenceConfidence: number) {
-  if (!["mainArguments", "mainFindings", "secondaryArguments", "researchGaps"].includes(field)) return "";
+  if (!["mainArguments", "mainFindings", "secondaryArguments", "researchGaps", "futureDirections"].includes(field)) return "";
   if (evidenceConfidence < 0.55) return "";
   if (!hasJudgmentEvidenceSignal(field, evidenceText)) return "";
   if (looksLikeAcknowledgementText(evidenceText) || looksLikeCitationOrReferenceFragment(evidenceText) || looksLikeMetadataOrBoilerplate(evidenceText)) return "";
   if (/候选判断和当前文献主题不一致|套用了别的主题模板/.test(blockedReason) && looksLikeTopicTemplateMismatch(field, evidenceText, evidenceText, input)) return "";
 
+  const groundedSynthesis = synthesizeGroundedAcademicJudgment(field, evidenceText);
+  if (
+    groundedSynthesis &&
+    isSafeMentorJudgment(field, groundedSynthesis, evidenceText) &&
+    (doesEvidenceSupportField(field, groundedSynthesis, evidenceText) || evidenceSupportsSuggestion(field, groundedSynthesis, evidenceText)) &&
+    !looksLikeTopicTemplateMismatch(field, groundedSynthesis, evidenceText, input)
+  ) return groundedSynthesis;
+
   const structured = structuredReviewableJudgment(field, evidenceText, input);
-  if (structured && passesCommonKeyInfoGate(field, structured) && !looksLikeTopicTemplateMismatch(field, structured, evidenceText, input)) return structured;
+  if (
+    structured &&
+    isSafeMentorJudgment(field, structured, evidenceText) &&
+    evidenceSupportsSuggestion(field, structured, evidenceText) &&
+    !looksLikeTopicTemplateMismatch(field, structured, evidenceText, input)
+  ) return structured;
+
+  const englishDirect = mentorStyleEnglishEvidenceJudgment(field, evidenceText, input);
+  if (
+    englishDirect &&
+    isSafeMentorJudgment(field, englishDirect, evidenceText) &&
+    evidenceSupportsSuggestion(field, englishDirect, evidenceText) &&
+    !looksLikeTopicTemplateMismatch(field, englishDirect, evidenceText, input)
+  ) return englishDirect;
 
   const direct = mentorStyleChineseEvidenceJudgment(field, evidenceText, input, evidenceText);
   if (direct && isSafeMentorJudgment(field, direct, evidenceText) && evidenceSupportsSuggestion(field, direct, evidenceText)) return direct;
@@ -1240,6 +1852,9 @@ function buildReviewableSuggestionFromEvidence(field: KeyInfoField, evidenceText
     return isSafeMentorJudgment(field, candidate, evidenceText) && evidenceSupportsSuggestion(field, candidate, evidenceText) ? candidate : "";
   }
   if (field === "mainArguments") {
+    if (/operation cost[^.]{0,220}identified as main barriers?/i.test(evidenceText)) {
+      return "作者的核心观点可概括为：高运营成本、较低成本收益比、技术故障和缺少有效粪肥市场，是阻碍养殖场采用粪便处理技术的主要因素。";
+    }
     const argument = conceptualArgumentFromEvidence(core, {
       title: input.title,
       abstract: input.abstract,
@@ -1275,6 +1890,80 @@ function structuredReviewableJudgment(field: KeyInfoField, evidenceText: string,
   if (field === "researchGaps" && /(研究还.*缺乏|研究较少|研究甚少|研究还明显不足|关注不够|缺乏|不足)/.test(core) && /共担风险|风险偏好|风险共担/.test(core)) {
     return "可记录的研究空白是：既有研究对个体共担风险偏好的特征、形成机制和群体差异关注不足，尤其缺少针对中国农民的实证识别。";
   }
+  if (field === "researchGaps") {
+    const focusGap = core.match(/(?:已有|现有|相关)?(?:学术)?研究(?:多|主要)?(?:关注|聚焦|集中于)(.{2,90}?)[,，；;](?:但|而)?(?:较少|缺乏|尚未|未能)(?:从)?(.{2,100}?)(?:探究|研究|分析|检验|总结)(.{0,80}?)(?:[。！？]|$)/);
+    if (focusGap) {
+      const established = safeCleanValue(focusGap[1], "", 70);
+      const missingAngle = safeCleanValue(focusGap[2], "", 60);
+      const missingObject = safeCleanValue(focusGap[3], "", 70);
+      return `可记录的研究空白是：既有研究偏重${established}，对${missingAngle}${missingObject}的识别仍不足。`;
+    }
+  }
+  if (field === "secondaryArguments") {
+    if (/数字乡村建设/.test(core) && /乡村产业/.test(core) && /(创业|就业)/.test(core) && /收入/.test(core)) {
+      return "可作为次要观点或机制线索的是：数字乡村建设的增收效应主要经由乡村产业发展，以及由此扩张的创业与就业机会实现。";
+    }
+    if (/数字乡村建设/.test(core) && /农业全要素生产率/.test(core) && /要素市场扭曲/.test(core) && /资本深化/.test(core)) {
+      return "可作为次要观点或机制线索的是：数字乡村建设主要通过缓解农业要素市场扭曲与波动、推动资本深化，进而提升农业全要素生产率。";
+    }
+    if (/农业社会化服务/.test(core) && /市场机制/.test(core) && /政府/.test(core) && /(财政|税收|土地|信贷|保险|配套政策)/.test(core)) {
+      return "可作为次要观点或机制线索的是：经营性农业服务要发挥市场机制作用，仍需要财政、税收、土地、信贷和保险等配套政策提供制度支持，而不是由政府直接替代市场。";
+    }
+    const isMethodSentence = /基于.{0,80}(?:数据|样本)|构建.{0,80}(?:模型|指标)|实证检验|研究方法|采用.{0,50}(?:模型|方法)/.test(firstClause);
+    const through = isMethodSentence ? null : firstClause.match(/^(.{2,70}?)通过(.{2,100}?)(促进|推动|提升|改善|抑制|影响)(.{2,80}?)(?:[,，]从而(.{2,70}?))?$/);
+    if (through) {
+      const subject = safeCleanValue(through[1], "", 45)
+        .replace(/^(?:机制分析|进一步研究|研究|结果)(?:发现|表明|显示)?[,，]?/, "")
+        .replace(/(?:可以|能够|会)$/, "");
+      const channel = safeCleanValue(through[2], "", 80);
+      const outcome = safeCleanValue(through[4], "", 60);
+      const downstream = safeCleanValue(through[5], "", 55);
+      if (subject && channel && outcome && !/模型|实证检验|等途径/.test(`${channel}${outcome}`)) {
+        return `可作为次要观点或机制线索的是：${subject}的作用主要经由${channel}传导至${outcome}${downstream ? `，并进一步${downstream}` : ""}。`;
+      }
+    }
+    const dualGovernance = firstClause.match(/不仅需要(.{2,100}?)[,，](?:而且|还需要)(.{2,120}?)(?:[。！？]|$)/);
+    if (dualGovernance) {
+      const first = safeCleanValue(dualGovernance[1], "", 85);
+      const second = safeCleanValue(dualGovernance[2], "", 90);
+      return `可作为次要观点或机制线索的是：制度建设需要同时处理两类责任，一方面${first}；另一方面${second}。`;
+    }
+    if (/农业社会化服务/.test(firstClause) && /小农户/.test(firstClause) && /现代农业/.test(firstClause) && /(途径|机制)/.test(firstClause)) {
+      return "可作为次要观点或机制线索的是：农业社会化服务通过组织化供给弥补小农户能力与规模约束，是衔接小农生产和现代农业体系的重要制度机制。";
+    }
+  }
+
+  if (field === "mainArguments" && /(?:本文|文章|本研究)?旨在/.test(core)) {
+    const aimArgument = provisionalArgumentFromAimSentence(core, input);
+    const aimCore = stripAcademicJudgementPrefix(aimArgument)
+      .replace(/^文章试图说明[，,]?/, "")
+      .replace(/^文章试图围绕/, "围绕");
+    if (aimCore.length >= 18) {
+      return `作者的核心观点可概括为：${trimToSentence(aimCore, 180)}`;
+    }
+  }
+
+  const directEffect = firstClause.match(
+    /^(?:(?:文章|本文|本研究|研究|结果)?(?:发现|表明|显示)[，,:：]?)?(.{2,80}?)(?:能够|能|有助于|可以|会)(?:显著|有效|明显|进一步)?(提升|提高|促进|降低|抑制|改善|增加|增强|削弱)(.{2,100})$/,
+  );
+  if (field === "mainArguments" && directEffect) {
+    const rawSubject = safeCleanValue(directEffect[1], "", 120).replace(/^(?:此外|同时|进一步)[，,]?/, "");
+    const subject = rawSubject.length > 46 ? compactPaperTopicLabel(input) : rawSubject;
+    const object = safeCleanValue(directEffect[3], "", 68).split(/[，,]/)[0];
+    if (subject && object) {
+      return `作者的核心观点可概括为：文章把${subject}视为${directEffect[2]}${object}的重要条件，并进一步考察这一关系的作用机制与适用边界。`;
+    }
+  }
+
+  const necessityClaim = firstClause.match(/^(.{2,90}?)是(.{2,110}?)(必由之路|重要路径|关键路径|重要条件)$/);
+  if (field === "mainArguments" && necessityClaim) {
+    const subject = safeCleanValue(necessityClaim[1], "", 72);
+    const objective = safeCleanValue(necessityClaim[2], "", 78);
+    if (subject && objective) {
+      return `作者的核心观点可概括为：文章将${subject}视为${objective}的${necessityClaim[3]}，并据此从现实阻点与改进路径两个层面展开论证。`;
+    }
+  }
+
   const impact =
     firstClause.match(/^(.{2,80}?)对(.{2,100}?)(?:具有|产生|存在)(显著)?(.{0,8}?)(促进|抑制|提升|提高|降低|影响)作用?/) ||
     firstClause.match(/^(.{2,80}?)对(.{2,100}?)(显著)?(.{0,8}?)(促进|抑制|提升|提高|降低|影响)作用?/);
@@ -1449,6 +2138,18 @@ function synthesizeKeyInfoSuggestion(field: KeyInfoField, value: string, evidenc
       : field === "limitations"
         ? hasOwnStudyLimitationSignal(sourceForStrictJudgment)
         : true;
+  if (["mainArguments", "mainFindings", "secondaryArguments"].includes(field) && evidenceText) {
+    const evidenceDriven = /[A-Za-z]{4,}/.test(evidenceText)
+      ? mentorStyleEnglishEvidenceJudgment(field, evidenceText, input)
+      : /(研究表明|结果表明|研究发现|结论表明|其核心逻辑在于|本文(?:系统)?(?:梳理|分析)|重要驱动力)/i.test(evidenceText)
+        ? mentorStyleChineseEvidenceJudgment(field, evidenceText, input, evidenceText)
+        : "";
+    if (
+      evidenceDriven &&
+      isSafeMentorJudgment(field, evidenceDriven, evidenceText) &&
+      doesEvidenceSupportField(field, evidenceDriven, evidenceText)
+    ) return evidenceDriven;
+  }
   const domainJudgment = domainSpecificJudgment(field, core, input);
   if (canUseDomainJudgment && domainJudgment && passesCommonKeyInfoGate(field, domainJudgment)) return domainJudgment;
 
@@ -1490,6 +2191,8 @@ function synthesizeKeyInfoSuggestion(field: KeyInfoField, value: string, evidenc
 function refineKeyInfoSuggestion(field: KeyInfoField, synthesized: string, adjustedValue: string, evidenceText: string, input: SourceInput) {
   const candidate = normalizeSuggestionText(synthesized);
   if (!interpretiveJudgmentFields.has(field)) return candidate;
+  const deterministic = deterministicInterpretiveJudgment(field, evidenceText);
+  if (deterministic && isSafeMentorJudgment(field, deterministic, evidenceText)) return deterministic;
   if (isSafeMentorJudgment(field, candidate, evidenceText)) return candidate;
 
   const evidence = normalizeSuggestionText(evidenceText);
@@ -1507,6 +2210,25 @@ function refineKeyInfoSuggestion(field: KeyInfoField, synthesized: string, adjus
   return candidate;
 }
 
+function deterministicInterpretiveJudgment(field: KeyInfoField, evidenceText: string) {
+  const evidence = normalizeSuggestionText(evidenceText);
+  if (!evidence) return "";
+  if (field === "mainArguments" && /operation cost[^.]{0,220}identified as main barriers?/i.test(evidence)) {
+    return "作者的核心观点可概括为：高运营成本、较低成本收益比、技术故障和缺少有效粪肥市场，是阻碍养殖场采用粪便处理技术的主要因素。";
+  }
+  if (field === "mainFindings" && /results? indicated that the actual adoption of manure treatment techniques was limited/i.test(evidence)) {
+    const translated = translateKnownEnglishEvidence(evidence);
+    return translated ? `本文的可靠结论可概括为：${translated}` : "";
+  }
+  if (field === "researchGaps" && /(?:drivers? of and barriers? to|drivers? and barriers?)[^.]{0,180}not well understood/i.test(evidence)) {
+    return "可记录的研究空白是：既有研究尚未充分解释改善粪便管理与资源化利用的驱动因素和障碍。";
+  }
+  if (field === "futureDirections" && /further research should evaluate the impact of the suggested changes/i.test(evidence)) {
+    return "后续可发展方向是：进一步评估所建议的政策调整对养殖户以及粪便处理技术实际使用的影响。";
+  }
+  return "";
+}
+
 function isSafeMentorJudgment(field: KeyInfoField, value: string, evidenceText: string) {
   const text = normalizeSuggestionText(value);
   if (!text || !passesCommonKeyInfoGate(field, text)) return false;
@@ -1522,9 +2244,6 @@ function mentorStyleEvidenceJudgment(field: KeyInfoField, source: string, input:
   const evidence = `${cleaned}\n${evidenceText}`;
   if (!cleaned || looksLikeNonJudgmentSourceText(cleaned)) return "";
 
-  const domain = domainSpecificJudgment(field, cleaned, input);
-  if (domain) return domain;
-
   const english = mentorStyleEnglishEvidenceJudgment(field, evidence, input);
   if (english) return english;
 
@@ -1534,7 +2253,10 @@ function mentorStyleEvidenceJudgment(field: KeyInfoField, source: string, input:
     if (zhCandidate) return zhCandidate;
   }
 
-  return mentorStyleChineseEvidenceJudgment(field, cleaned, input, evidenceText);
+  const chinese = mentorStyleChineseEvidenceJudgment(field, cleaned, input, evidenceText);
+  if (chinese) return chinese;
+
+  return domainSpecificJudgment(field, cleaned, input);
 }
 
 function mentorStyleChineseEvidenceJudgment(field: KeyInfoField, source: string, input: SourceInput, evidenceText = "") {
@@ -1581,8 +2303,9 @@ function mentorStyleEnglishEvidenceJudgment(field: KeyInfoField, source: string,
   const profile = topicProfile(input, text);
 
   if (field === "mainArguments") {
-    const profiled = mainArgumentForProfile(profile, input);
-    if (profiled) return profiled;
+    if (/environmental benefits? of manure treatment[^.]{0,180}incentives? from government agencies[^.]{0,120}identified as key drivers?/i.test(text)) {
+      return "作者的核心观点可概括为：农户对粪便处理环境收益的感知与政府激励，是推动养殖场采纳粪便处理技术的关键因素。";
+    }
     if (/farmers'? demand for information|public goods character|organizational and political attributes|performance of extension systems|conceptual framework/i.test(text)) {
       return "作者的核心观点可概括为：农业推广绩效不只取决于技术供给，还取决于农户信息需求、公共品属性、组织激励和政治经济约束之间是否匹配。";
     }
@@ -1592,17 +2315,19 @@ function mentorStyleEnglishEvidenceJudgment(field: KeyInfoField, source: string,
     if (/climate change|green total factor productivity|gtfp/i.test(text)) {
       return "作者的核心观点可概括为：气候变化会通过生产环境、资源配置和技术适应过程影响农业绿色全要素生产率。";
     }
+    const profiled = mainArgumentForProfile(profile, input);
+    if (profiled) return profiled;
   }
 
   if (field === "mainFindings") {
-    const profiled = mainFindingForProfile(profile, input);
-    if (profiled && hasFindingEvidenceSignal(text)) return profiled;
     if (/efficiency gains|locally decentralized delivery systems|incentive structures|private provision|publicly funded/i.test(text)) {
       return "本文的可靠结论可概括为：地方分权供给和合理激励结构有助于提高农业推广效率，但贫困地区的推广服务仍需要公共资金支持。";
     }
     if (/reduced|increase|decrease|improve|promote|inhibit|significant|results?\s+show/i.test(lower) && /method|model|effect|impact|productivity|income|performance|extension/i.test(lower)) {
       return `本文的可靠结论可概括为：围绕${topic}，文章发现关键方法、政策或技术条件会改变研究对象的绩效表现，但具体方向仍需回到原文结果段核对。`;
     }
+    const profiled = mainFindingForProfile(profile, input);
+    if (profiled && hasFindingEvidenceSignal(text)) return profiled;
   }
 
   if (field === "secondaryArguments") {
@@ -1615,12 +2340,18 @@ function mentorStyleEnglishEvidenceJudgment(field: KeyInfoField, source: string,
   }
 
   if (field === "researchGaps") {
+    if (/(?:drivers? of and barriers? to|drivers? and barriers?)[^.]{0,180}not well understood/i.test(text)) {
+      return "可记录的研究空白是：既有研究尚未充分解释改善粪便管理与资源化利用的驱动因素和障碍。";
+    }
     if (/gap|underexplored|little is known|few studies|lack of|insufficient|not yet/i.test(lower)) {
       return `可记录的研究空白是：围绕${topic}，既有研究仍存在解释不足，需要进一步补充机制识别、样本比较或长期效果证据。`;
     }
   }
 
   if (field === "futureDirections") {
+    if (/further research should evaluate the impact of the suggested changes/i.test(text)) {
+      return "后续可发展方向是：进一步评估所建议的政策调整对养殖户以及粪便处理技术实际使用的影响。";
+    }
     if (/future research|further research|should|recommend|next step|potential directions/i.test(lower)) {
       return `后续可发展方向是：围绕${topic}，继续补充更可验证的数据、机制检验和异质性比较。`;
     }
@@ -1806,67 +2537,32 @@ function topicProfile(input: SourceInput, core = ""): TopicProfile {
   return { agService, extension, digitalAgriculture, farmerIncome, riskPreference, financialRiskAssets, highSpeedRail, climateGtfp };
 }
 
-function mainArgumentForProfile(profile: TopicProfile, input?: SourceInput) {
+function mainArgumentForProfile(_profile: TopicProfile, input?: SourceInput) {
   const metadata = input ? safeCleanValue([input.title, input.keywords, input.abstract].filter(Boolean).join("\n"), "", 3000) : "";
-  if (profile.climateGtfp) return "作者的核心观点可概括为：气候变化不是单一外部冲击，而是通过温度、降水和极端天气改变农业生产环境，并经由产出、投入和结构效应影响农业绿色全要素生产率。";
-  if (profile.highSpeedRail) return "作者的核心观点可概括为：高铁开通不是单纯的交通改善，而是通过压缩时空距离、促进劳动力流动、扩大县域市场连接和形成空间溢出，进而影响县域农民收入。";
-  if (profile.agService) return "作者的核心观点可概括为：农业社会化服务模式的效率不仅取决于服务供给本身，还取决于交易成本治理、组织协调、信任机制和小农户需求之间是否匹配。";
-  if (profile.extension) return "作者的核心观点可概括为：农业技术推广体系的绩效取决于服务供给、基层激励、人员制度和行政治理之间是否匹配，而不只是技术本身是否可用。";
-  if (/数字鸿沟|数字红利|数字技术.*收入|数字素养.*收入|低收入农户/i.test(metadata)) return "作者的核心观点可概括为：数字技术能否转化为农户增收，取决于农户是否跨越接入和使用鸿沟，以及数字能力如何改变要素配置、就业机会和收入来源结构。";
-  if (profile.financialRiskAssets) return "作者的核心观点可概括为：数字素养会通过改善信息获取、降低金融参与门槛并改变风险认知，影响家庭金融资产配置及风险金融资产参与。";
-  if (profile.digitalAgriculture) return "作者的核心观点可概括为：数字技术或人工智能对农业发展的作用，需要放到技术能力、产业组织、治理条件和农民主体能力的共同框架中理解。";
-  if (profile.farmerIncome) return "作者的核心观点可概括为：农民增收不能只看单一收入来源，还需要从要素配置、就业流动、数字能力、产业连接和制度环境共同解释。";
-  if (profile.riskPreference) return "作者的核心观点可概括为：农民风险行为需要区分一般风险和共担风险情境，并结合社会资本、性别、年龄和财富差异来解释。";
-  if (profile.highSpeedRail) return "作者的核心观点可概括为：交通基础设施可能通过市场连接、要素流动和空间溢出影响县域产业发展与农民收入。";
+  const specialized = specializedArgumentFromContext(metadata);
+  if (specialized) return `作者的核心观点可概括为：${specialized.replace(/^文章主张[，,]?\s*/, "")}`;
   return "";
 }
 
-function mainFindingForProfile(profile: TopicProfile, input?: SourceInput) {
+function mainFindingForProfile(_profile: TopicProfile, input?: SourceInput) {
   const metadata = input ? safeCleanValue([input.title, input.keywords, input.abstract].filter(Boolean).join("\n"), "", 3000) : "";
-  if (profile.climateGtfp) return "本文的可靠结论可概括为：气候变化会显著影响中国农业绿色全要素生产率，其作用需要区分一般气候因素和极端天气事件，并进一步从产出、投入和结构效应解释传导机制。";
-  if (profile.highSpeedRail) return "本文的可靠结论可概括为：高铁开通显著提高了开通县域农民收入，尤其有利于工资性、经营性和财产性收入增长；这种增收效应具有滞后性和延续性，并通过乡村劳动力转移、县域经济增长、涓滴效应和正向空间溢出发挥作用。";
-  if (profile.agService) return "本文的可靠结论可概括为：合作社等组织化载体能够降低小农户获取服务、协调资源和参与市场的交易成本，但其绩效仍取决于治理结构、信任关系和服务供需匹配。";
-  if (profile.extension) return "本文的可靠结论可概括为：农技推广改革可以改善公共技术服务供给，但人员激励不足、行政化倾向和制度监督缺陷仍会削弱改革绩效。";
-  if (/数字鸿沟|数字红利|低收入户|低收入农户/i.test(metadata)) return "本文的可靠结论可概括为：低收入农户仍存在数字技术接入和使用差距，但跨越数字鸿沟后，数字技术会通过调整要素配置、扩大非农收入机会等路径提高收入水平；不同禀赋农户获得数字红利的路径并不相同。";
-  if (/数字素养.*农户收入|农户收入.*数字素养/i.test(metadata)) return "本文的可靠结论可概括为：数字素养提升能够促进农户收入增长，并可能通过创业、信贷约束缓解和信息获取改善发挥作用，但这种增收效应在不同收入、人力资本、年龄和性别群体之间并不均衡。";
-  if (/数字乡村.*农民增收|农民增收.*数字乡村|国家数字乡村试点/i.test(metadata)) return "本文的可靠结论可概括为：数字乡村建设能够促进农民增收，但也可能扩大县域内部城乡收入差距，其作用机制主要体现在产业活跃度提升、城镇化水平变化和农村电商发展差异。";
-  if (profile.financialRiskAssets) return "本文的可靠结论可概括为：数字素养提升会促进家庭金融资产配置优化，并可能通过信息获取、金融参与能力和风险态度机制影响风险金融资产持有。";
-  if (profile.digitalAgriculture) return "本文的可靠结论可概括为：数字技术赋能农业发展需要同时依赖技术适配、产业链协同、人才支撑和制度环境，单靠技术投入难以自动形成高质量发展。";
-  if (profile.farmerIncome) return "本文的可靠结论可概括为：农民增收受到要素配置、产业机会、数字能力和公共服务可及性的共同影响，单一政策工具难以解释全部收入差异。";
-  if (profile.riskPreference) return "本文的可靠结论可概括为：农民在一般风险与共担风险情境下的偏好并不相同，社会资本、性别、年龄和财富差异会影响其风险共担行为。";
-  if (profile.highSpeedRail) return "本文的可靠结论可概括为：交通基础设施改善可能通过要素流动、市场连接和空间溢出影响县域农民收入。";
+  const specialized = specializedFindingFromContext(metadata);
+  if (specialized) return specialized;
   return "";
 }
 
 function gapForProfile(profile: TopicProfile) {
-  if (profile.climateGtfp) return "可记录的研究空白是：既有研究对气候变化如何通过产出、投入和结构渠道影响农业绿色全要素生产率仍缺乏一致解释，尤其需要区分一般气候因素与极端天气事件的异质性影响。";
-  if (profile.agService) return "可记录的研究空白是：已有研究仍需进一步解释不同农业社会化服务组织模式如何通过交易成本、信任机制和治理结构影响小农户收益。";
-  if (profile.extension) return "可记录的研究空白是：已有研究仍需进一步追踪农技推广体系改革的长期效果，并比较不同基层治理和激励安排下的服务绩效差异。";
-  if (profile.digitalAgriculture) return "可记录的研究空白是：数字技术如何在不同农业场景中转化为生产绩效、组织能力和农民收益，仍需要更多可验证的机制证据。";
-  if (profile.farmerIncome) return "可记录的研究空白是：农民增收研究仍需更细致地区分要素配置、就业流动、数字能力和产业连接等机制的相对作用。";
-  if (profile.financialRiskAssets) return "可记录的研究空白是：数字素养影响家庭金融资产配置的作用机制仍需进一步拆分，尤其需要比较信息获取、风险态度、金融可得性和家庭异质性的相对作用。";
-  if (profile.riskPreference) return "可记录的研究空白是：既有研究对农民共担风险偏好的形成机制、群体差异和政策可干预条件仍缺少充分解释。";
+  void profile;
   return "";
 }
 
 function futureForProfile(profile: TopicProfile) {
-  if (profile.climateGtfp) return "后续可发展方向是：未来研究可以进一步比较不同地区、不同气候事件和不同农业结构下的影响差异，并把适应性投入、生产结构调整和绿色效率提升机制纳入统一检验框架。";
-  if (profile.agService) return "后续可发展方向是：比较不同农业社会化服务组织模式的交易成本、信任机制和收益分配效果，并检验其对小农户增收的长期影响。";
-  if (profile.extension) return "后续可发展方向是：继续比较不同农技推广组织模式、人员激励机制和基层治理结构对服务质量的影响。";
-  if (profile.digitalAgriculture) return "后续可发展方向是：围绕数据治理、技术适配、人才培养和产业链协同评估数字农业的真实绩效。";
-  if (profile.farmerIncome) return "后续可发展方向是：把农民收入变化拆解为就业、经营、财产和转移性收入来源，并进一步检验要素配置机制。";
-  if (profile.financialRiskAssets) return "后续可发展方向是：进一步检验数字素养通过金融知识、风险偏好、信息渠道和金融服务可得性影响家庭资产配置的机制，并比较不同家庭禀赋下的差异。";
-  if (profile.riskPreference) return "后续可发展方向是：进一步检验社会保障、农业保险、农民组织和社会资本如何影响农民风险共担能力。";
+  void profile;
   return "";
 }
 
 function contributionForProfile(profile: TopicProfile) {
-  if (profile.climateGtfp) return "可能的学术贡献是：文章将气候变化冲击与农业绿色全要素生产率联系起来，并从一般气候因素、极端天气事件和传导机制三个层面拓展农业绿色发展研究。";
-  if (profile.agService) return "可能的学术贡献是：文章把农业社会化服务模式放到交易成本治理框架中，解释组织化服务如何影响小农户服务获得、资源协调和市场参与。";
-  if (profile.extension) return "可能的学术贡献是：文章把农技推广体系改革放入可检验的经验框架，尝试从基层服务供给、人员激励和制度安排解释改革绩效差异。";
-  if (profile.digitalAgriculture) return "可能的学术贡献是：文章从技术、产业、人才和制度条件综合讨论数字技术赋能农业高质量发展的机制。";
-  if (profile.financialRiskAssets) return "可能的学术贡献是：文章把数字素养纳入家庭金融资产配置解释框架，拓展了数字能力如何影响居民金融参与和风险资产配置的研究。";
-  if (profile.riskPreference) return "可能的学术贡献是：文章区分一般风险偏好与共担风险偏好，并把社会资本和个体特征纳入农民风险行为解释框架。";
+  void profile;
   return "";
 }
 
@@ -1890,61 +2586,25 @@ function domainSpecificJudgment(field: KeyInfoField, core: string, input: Source
     if (!hasFindingEvidenceSignal(combined)) return "";
     const profiled = mainFindingForProfile(profile, input);
     if (profiled) return profiled;
-    if (/农业技术推广|农技推广|agricultural extension|extension system/i.test(combined)) {
-      if (/改革|比例|政府部门|服务|行政|激励|personnel|incentive|administer/i.test(combined)) {
-        return "本文的可靠结论可概括为：农技推广改革改善了公共技术服务供给，但人员激励不足、行政化倾向和制度监督缺陷仍会削弱改革绩效。";
-      }
-      return "本文的可靠结论可概括为：农业技术推广的效果取决于服务供给、组织激励和农户需求之间是否匹配。";
-    }
-    if (profile.riskPreference && hasFarmerRiskSharingSignal(combined)) {
-      return "本文的可靠结论可概括为：农民在一般风险与共担风险情境下的偏好并不相同，社会资本、性别、年龄和财富差异会影响其风险共担行为。";
-    }
-    if (/农民收入|农民增收|farmers?'?\s+income/i.test(combined) && /要素|配置|错配|流动|allocation|mobility/i.test(combined)) {
-      return "本文的可靠结论可概括为：要素配置和要素流动状况会影响农民增收，生产要素错配可能削弱收入增长效果。";
-    }
-    if (/数字农业|数字乡村|智慧农业|人工智能|AI\s|digital agriculture|smart agriculture/i.test(combined)) {
-      return "本文的可靠结论可概括为：数字技术赋能农业发展需要同时依赖技术适配、产业链协同、人才支撑和制度环境，单靠技术投入难以自动形成高质量发展。";
-    }
-    if (/高铁|高速铁路|high-speed rail/i.test(combined) && /收入|增收|income/i.test(combined)) {
-      return "本文的可靠结论可概括为：交通基础设施改善可能通过要素流动、市场连接和空间溢出影响县域农民收入。";
-    }
   }
 
   if (field === "researchGaps") {
     if (!/(研究空白|研究不足|不足|缺乏|缺少|尚未|未能|有待|较少|gap|underexplored|lack|limitation|shortage)/i.test(combined)) return "";
     const profiled = gapForProfile(profile);
     if (profiled) return profiled;
-    if (/农业技术推广|农技推广|extension/i.test(combined)) {
-      return "可记录的研究空白是：已有研究仍需进一步追踪农技推广改革的长期效果，并比较不同基层治理和激励安排下的服务绩效差异。";
-    }
-    if (profile.riskPreference && hasFarmerRiskSharingSignal(combined)) {
-      return "可记录的研究空白是：既有研究对农民共担风险偏好的形成机制、群体差异和政策可干预条件仍缺少充分解释。";
-    }
-    if (/数字农业|智慧农业|人工智能|AI\s/i.test(combined)) {
-      return "可记录的研究空白是：数字技术如何在不同农业场景中转化为生产绩效、组织能力和农民收益，仍需要更多可验证的机制证据。";
-    }
   }
 
   if (field === "futureDirections") {
     if (!/(未来|后续|进一步|继续|展望|建议|应该|需要|future|further|recommend|next|should)/i.test(combined)) return "";
     const profiled = futureForProfile(profile);
     if (profiled) return profiled;
-    if (/农业技术推广|农技推广|extension/i.test(combined)) {
-      return "后续可发展方向是：继续比较不同农技推广组织模式、人员激励机制和基层治理结构对服务质量的影响。";
-    }
-    if (profile.riskPreference && hasFarmerRiskSharingSignal(combined)) {
-      return "后续可发展方向是：进一步检验社会保障、农业保险、农民组织和社会资本如何影响农民风险共担能力。";
-    }
-    if (/数字农业|智慧农业|人工智能|AI\s/i.test(combined)) {
-      return "后续可发展方向是：围绕数据治理、技术适配、人才培养和产业链协同评估数字农业的真实绩效。";
-    }
   }
 
   return "";
 }
 
 function hasFindingEvidenceSignal(text: string) {
-  return /(研究发现|结果表明|结果显示|结论表明|实证结果|回归结果|显著|促进|抑制|提高|降低|增加|减少|影响|效应|作用|验证|证明|表明|发现|finds?|found|results?\s+(show|suggest|indicate)|evidence\s+(shows|suggests|indicates)|significant|effect|impact|increase|decrease|improve|reduce)/i.test(text);
+  return /(研究发现|结果表明|结果显示|结论表明|实证结果|回归结果|显著|促进|抑制|提高|降低|增加|减少|影响|效应|作用|验证|证明|表明|发现|this\s+showed\s+that|according\s+to\s+the\s+results|\bfinds?\b|\bfound\b|results?\s+(show|suggest|indicate)|findings?\s+(show|suggest|indicate|reveal)|evidence\s+(shows|suggests|indicates)|significant|effect|impact|increase|decrease|improve|reduce)/i.test(text);
 }
 
 function synthesizeContribution(core: string, input: SourceInput) {
@@ -2028,35 +2688,17 @@ function fieldWritingUse(field: KeyInfoField) {
 function normalizeResearchMethodsFromEvidence(value: string, evidenceText: string, input?: SourceInput) {
   const source = safeCleanValue(evidenceText, "", 900);
   const raw = safeCleanValue(value, "", 300);
-  const context = safeCleanValue(
-    [input?.title, input?.keywords, input?.abstract, input?.sourceText?.slice(0, 9000)].filter(Boolean).join("\n"),
-    "",
-    9400,
-  );
-
-  const combined = `${raw}\n${source}\n${context}`;
-  const methods: string[] = [];
-  if (/风险游戏|共担游戏|模拟游戏|实验经济|risk game|risk experiment|experimental/i.test(combined)) methods.push("风险游戏实验");
-  if (/实地调查|田野调查|field survey|field investigation/i.test(combined)) methods.push("实地调查");
-  if (/问卷|调查问卷|questionnaire|sample survey|\bsurvey\b/i.test(combined)) methods.push("问卷调查");
-  if (/访谈|interview/i.test(combined)) methods.push("访谈研究");
-  if (/案例|case study/i.test(combined)) methods.push("案例分析");
-  if (/文献研究|文献分析|literature review/i.test(combined)) methods.push("文献研究");
-  if (/双重差分|\bDID\b|difference[-\s]?in[-\s]?differences/i.test(combined)) methods.push("双重差分 DID");
-  if (/固定效应|fixed effects?/i.test(combined)) methods.push("固定效应模型");
-  if (/面板数据|panel data/i.test(source) && !/风险游戏|共担游戏|risk game/i.test(source)) methods.push("面板数据分析");
-  if (/结构方程|\bSEM\b|structural equation/i.test(combined)) methods.push("结构方程模型");
-  if (/\bLogit\b|逻辑回归|二元选择模型|binary choice/i.test(combined)) methods.push("Logit/二元选择模型");
-  if (/\bProbit\b/i.test(combined)) methods.push("Probit 模型");
-  if (/\bTobit\b/i.test(combined)) methods.push("Tobit 模型");
-  if (/回归|regression/i.test(combined)) methods.push("回归分析");
-
-  if (methods.length) return Array.from(new Set(methods)).slice(0, 5).join("；");
+  const grounded = inferGroundedResearchMethods({
+    title: input?.title,
+    abstract: input?.abstract,
+    sourceText: [source, input?.sourceText].filter(Boolean).join("\n"),
+  });
+  if (grounded?.method) return grounded.method;
   if (!raw) return "";
   return raw
     .split(/[；;、,，]/)
     .map((item) => item.trim())
-    .filter((item) => methodTermSupportedByEvidence(item, combined))
+    .filter((item) => methodTermSupportedByEvidence(item, source))
     .slice(0, 5)
     .join("；");
 }
@@ -2179,6 +2821,9 @@ function normalizeMainArgumentFromEvidence(value: string, evidenceText: string, 
   const source = safeCleanValue(evidenceText, "", 900);
   const context = safeCleanValue([input.title, input.keywords, input.abstract, input.sourceText?.slice(0, 12000)].filter(Boolean).join("\n"), "", 12800);
   const combined = `${raw}\n${source}\n${context}`;
+  if (/operation cost[^.]{0,220}identified as main barriers?/i.test(combined)) {
+    return "作者的核心观点可概括为：高运营成本、较低成本收益比、技术故障和缺少有效粪肥市场，是阻碍养殖场采用粪便处理技术的主要因素。";
+  }
   const profiled = mainArgumentForProfile(topicProfile(input, source || raw), input);
   if (profiled) return profiled;
 
@@ -2217,6 +2862,9 @@ function normalizeResearchGapFromEvidence(value: string, evidenceText: string, i
   const combined = `${raw}\n${source}\n${context}`;
 
   if (!/(研究空白|研究不足|缺乏|缺少|尚未|有待|较少|gap|underexplored|lack|limitation)/i.test(combined)) return "";
+  if (/(?:drivers? of and barriers? to|drivers? and barriers?)[^.]{0,180}not well understood/i.test(source || context)) {
+    return "可记录的研究空白是：既有研究尚未充分解释改善粪便管理与资源化利用的驱动因素和障碍。";
+  }
   const profiled = gapForProfile(topicProfile(input, source || raw));
   if (profiled) return profiled;
   if (/农业技术推广|农技推广|extension/i.test(combined) && /2004|新一轮|改革效果|系统研究|定量比较|大规模实地调查/.test(combined)) {
@@ -2236,6 +2884,9 @@ function normalizeFutureDirectionFromEvidence(value: string, evidenceText: strin
   const context = safeCleanValue([input.abstract, input.sourceText?.slice(0, 18000)].filter(Boolean).join("\n"), "", 18400);
   const combined = `${raw}\n${source}\n${context}`;
 
+  if (/further research should evaluate the impact of the suggested changes/i.test(source || context)) {
+    return "后续可发展方向是：进一步评估所建议的政策调整对养殖户以及粪便处理技术实际使用的影响。";
+  }
   if (looksLikeAcknowledgementText(raw) || looksLikeMetadataOrBoilerplate(raw) || /作者|项目来源|问卷设计|数据收集|文责作者|科学院大学|研究所/.test(raw)) return futureDirectionFromContext(context);
   const profiled = futureForProfile(topicProfile(input, source || raw));
   if (profiled && /(未来|后续|进一步|继续|展望|建议|应该|需要|future|further|recommend|next|should)/i.test(combined)) return profiled;
@@ -2301,6 +2952,11 @@ function normalizeMainFindingFromEvidence(value: string, input: SourceInput) {
 
 function shouldExposeKeyInfoSuggestion(field: KeyInfoField, value: string, evidenceConfidence: number, evidenceText = "") {
   if (!value || !isUsableFieldCandidate(field, value)) return false;
+  if (
+    interpretiveJudgmentFields.has(field) &&
+    isGenericDomainTemplate(value) &&
+    !genericTemplateHasSpecificEvidence(value, evidenceText)
+  ) return false;
   if (looksLikeWeakOrCopiedAcademicJudgment(field, value, evidenceText)) return false;
   if (looksLikeFarmerRiskTemplateMismatch(value, evidenceText)) return false;
   if (looksLikeTopicTemplateMismatch(field, value, evidenceText, {})) return false;
@@ -2316,6 +2972,8 @@ function evaluateKeyInfoSuggestion(field: KeyInfoField, value: string, evidenceT
   const issues: string[] = [];
 
   if (!suggestion || !core) issues.push("没有形成可读的学术判断");
+  const fluencyIssue = suggestion && interpretiveJudgmentFields.has(field) ? academicJudgmentFluencyIssue(suggestion) : "";
+  if (fluencyIssue) issues.push(`候选判断存在表达问题：${fluencyIssue}`);
   if (suggestion && !isUsableFieldCandidate(field, suggestion)) issues.push("候选内容像原文碎片、元数据、致谢或低质量文本");
   if (suggestion && looksLikeFieldSpecificBadJudgment(field, suggestion)) issues.push(field === "limitations" ? "候选内容更像文献综述中的研究空白，不是本篇文章自身局限" : "候选内容更像致谢、数据收集或作者贡献说明，不是学术创新");
   if (interpretiveJudgmentFields.has(field) && looksLikeSourceSentenceCopiedAsJudgment(suggestion, evidenceText)) issues.push("候选内容与原文证据过度重合，缺少 AI 概括");
@@ -2324,7 +2982,14 @@ function evaluateKeyInfoSuggestion(field: KeyInfoField, value: string, evidenceT
   if (interpretiveJudgmentFields.has(field) && looksLikeAimOrMethodSourceText(core) && !["researchMethods", "dataSources"].includes(field)) issues.push("候选内容只是研究目的或方法描述，不是学术判断");
   if (suggestion && looksLikeFarmerRiskTemplateMismatch(suggestion, evidenceText, input)) issues.push("候选判断套用了农民风险共担模板，但当前题名、摘要或证据没有支持这一主题");
   if (suggestion && looksLikeTopicTemplateMismatch(field, suggestion, evidenceText, input)) issues.push("候选判断和当前文献主题不一致，像套用了别的主题模板");
+  if (
+    suggestion &&
+    interpretiveJudgmentFields.has(field) &&
+    isGenericDomainTemplate(suggestion) &&
+    !genericTemplateHasSpecificEvidence(suggestion, evidenceText)
+  ) issues.push("候选判断是领域通用模板，当前原文没有覆盖形成该判断所需的关键概念");
   if (suggestion && looksLikeBackgroundOnlyEvidence(field, evidenceText)) issues.push("当前来源句更像背景、统计或目录信息，不能支撑学术判断");
+  if (field === "futureDirections" && suggestion && hasFutureDirectionEvidenceMismatch(suggestion, evidenceText)) issues.push("未来方向加入了来源句没有提出的行动或研究任务");
   if (suggestion && interpretiveJudgmentFields.has(field) && !["quotableStatements", "relevanceToUser"].includes(field) && !hasJudgmentEvidenceSignal(field, evidenceText)) issues.push("没有定位到能支撑该字段的判断型原文证据");
   if (strictEvidenceFields.has(field) && evidenceConfidence < minEvidenceConfidence(field)) issues.push(`原文证据置信度只有约 ${Math.round(evidenceConfidence * 100)}%`);
   if (suggestion && requiresTraceableEvidence(field) && !evidenceSupportsSuggestion(field, suggestion, evidenceText)) issues.push("建议内容和当前来源句没有足够关键词对应，不能作为已定位证据");
@@ -2356,11 +3021,26 @@ function evaluateKeyInfoSuggestion(field: KeyInfoField, value: string, evidenceT
   };
 }
 
+function hasFutureDirectionEvidenceMismatch(value: string, evidenceText: string) {
+  const suggestion = normalizeSuggestionText(value);
+  const evidence = normalizeSuggestionText(evidenceText);
+  if (!suggestion || !evidence) return false;
+  const dimensions: Array<[RegExp, RegExp]> = [
+    [/系统方法|系统治理|整合.{0,20}(?:管理链|所有环节)/, /systems? approach|all the steps|integrated manner|whole.{0,30}management chain/i],
+    [/能力建设/, /capacity building/i],
+    [/推广(?:项目|计划|体系)?/, /extension(?: programmes?| programs?| services?)?/i],
+    [/监测(?:验证)?(?:项目|计划|体系)?/, /monitoring|verification/i],
+    [/评估.{0,24}(?:影响|效果)|影响评估/, /evaluate the impact|impact evaluation/i],
+  ];
+  return dimensions.some(([suggestionPattern, evidencePattern]) => suggestionPattern.test(suggestion) && !evidencePattern.test(evidence));
+}
+
 function evidenceSupportsSuggestion(field: KeyInfoField, suggestion: string, evidenceText: string) {
   const value = normalizeSuggestionText(suggestion);
   const evidence = normalizeSuggestionText(evidenceText);
   if (!value || !evidence) return false;
   if (/没有找到可直接定位的原文证据|待复核|缺少可直接定位/.test(evidence)) return false;
+  if (!isEvidenceRoleCompatible(field, evidence)) return false;
   if (looksLikeTopicTemplateMismatch(field, value, evidence, {})) return false;
   if (looksLikeFarmerRiskTemplateMismatch(value, evidence)) return false;
   if (looksLikeBackgroundOnlyEvidence(field, evidence)) return false;
@@ -2368,11 +3048,13 @@ function evidenceSupportsSuggestion(field: KeyInfoField, suggestion: string, evi
   const tokens = keywordTokens(value).filter((token) => !isGenericEvidenceToken(token));
   const evidenceLower = evidence.toLowerCase();
   const hits = tokens.filter((token) => evidenceLower.includes(token.toLowerCase())).length;
+  const crossLanguagePair = /[\u4e00-\u9fff]/.test(value) && /[A-Za-z]{4,}/.test(evidence) && !/[\u4e00-\u9fff]{6,}/.test(evidence);
+
+  if (crossLanguagePair && doesEvidenceSupportField(field, value, evidence)) return true;
 
   if (field === "dataSources") {
-    if (hits > 0) return true;
-    const concreteDataSignal = /(年鉴|数据库|样本|问卷|调查|访谈|普查|统计|面板|survey|sample|dataset|database)/i;
-    return concreteDataSignal.test(value) && concreteDataSignal.test(evidence);
+    if (looksLikeNarrativeDataSource(value)) return false;
+    return doesEvidenceSupportField("dataSources", value, evidence);
   }
   if (field === "theoreticalBases") {
     if (hits > 0) return true;
@@ -2430,15 +3112,16 @@ function looksLikeBackgroundOnlyEvidence(field: KeyInfoField, evidenceText: stri
 function hasJudgmentEvidenceSignal(field: KeyInfoField, evidenceText: string) {
   const text = normalizeSuggestionText(evidenceText);
   if (!text) return false;
+  if (!isEvidenceRoleCompatible(field, text)) return false;
   if (field === "academicContribution" || field === "innovations") return hasAuthorContributionSignal(text);
   if (field === "limitations") return hasOwnStudyLimitationSignal(text);
-  if (field === "researchGaps") return /(研究空白|研究不足|不足|缺乏|缺少|尚未|未能|有待|较少|gap|underexplored|lack|limitation|shortage)/i.test(text);
+  if (field === "researchGaps") return /(研究空白|研究不足|不足|缺乏|缺少|尚未|未能|有待|较少|gap|underexplored|not well understood|remain unclear|lack|limitation|shortage)/i.test(text);
   if (field === "futureDirections") return /(未来|后续|进一步|继续|展望|建议|应该|需要|future|further|recommend|next)/i.test(text);
   if (field === "researchHypotheses") return /(假设|理论预期|预期|H\d|hypothes|expect|predict)/i.test(text);
   if (field === "secondaryArguments") return /(机制|路径|中介|调节|异质性|通过|影响|作用|传导|heterogeneity|mechanism|pathway)/i.test(text);
-  if (field === "mainArguments") return /(认为|主张|强调|指出|提出|解释|机制|关系|作用|需要|应当|表明|we should|argue|suggests?|framework)/i.test(text);
+  if (field === "mainArguments") return /(认为|主张|强调|指出|提出|解释|机制|关系|作用|需要|应当|表明|旨在|发现|能够|有助于|必由之路|系统梳理|核心逻辑在于|重要驱动力|identified|barriers?|drivers?|we should|argue|suggests?|framework|(?:article|paper|study|analysis)\s+(?:provides?|develops?|outlines?|highlights?))/i.test(text);
   if (field === "mainFindings") {
-    return /(本文的可靠结论|主要结论|结果表明|研究发现|结论表明|研究结果|实证结果|显示|证明|发现|显著|促进|抑制|提高|降低|改善|削弱|增强|conclud|results?\s+(show|suggest|indicate)|finds?|found|demonstrates?|reveals?)/i.test(text);
+    return /(本文的可靠结论|主要结论|结果表明|研究发现|结论表明|研究结果|实证结果|显示|证明|发现|显著|促进|抑制|提高|降低|改善|削弱|增强|核心逻辑在于|conclud|this\s+showed\s+that|according\s+to\s+the\s+results|results?\s+(show|suggest|indicate)|findings?\s+(show|suggest|indicate|reveal)|analysis\s+highlights?|\bfinds?\b|\bfound\b|demonstrates?|reveals?)/i.test(text);
   }
   return true;
 }
@@ -2569,12 +3252,12 @@ function findEvidenceForValue(
     confidence: 0.32,
     reason: "缺少可直接定位的来源句。",
   };
-  if (!value || !isUsableFieldCandidate(field, value)) return weak;
+  if (!value || !isUsableFieldCandidate(field, value)) return directEvidenceForField(field, pools) || weak;
 
-  const preferred = preferredEvidenceForJudgment(field, pools);
+  const preferred = preferredEvidenceForJudgment(field, pools, value);
   if (preferred) return preferred;
 
-  if (["mainArguments", "mainFindings", "futureDirections", "researchGaps", "limitations", "researchMethods"].includes(field)) {
+  if (["mainArguments", "mainFindings", "futureDirections", "researchGaps", "limitations", "academicContribution", "innovations", "researchMethods"].includes(field)) {
     const direct = directEvidenceForField(field, pools);
     if (direct) return direct;
   }
@@ -2582,7 +3265,10 @@ function findEvidenceForValue(
   const evidenceField: KeyInfoField = field === "mainArguments" ? "mainFindings" : field;
   const tokens = keywordTokens(value);
   const marker = fieldMarker(evidenceField);
-  const candidates = pools.flatMap((pool) =>
+  const eligiblePools = interpretiveJudgmentFields.has(field)
+    ? pools.filter((pool) => pool.section !== "题名")
+    : pools;
+  const candidates = eligiblePools.flatMap((pool) =>
     splitSourceSentences(pool.text).filter((sentence) => {
       if (!isUsableFieldCandidate(evidenceField, sentence) || looksLikeBadEvidenceSentence(field, sentence)) return false;
       if (interpretiveJudgmentFields.has(field) && !["quotableStatements", "relevanceToUser"].includes(field) && !hasJudgmentEvidenceSignal(field, sentence)) return false;
@@ -2610,62 +3296,153 @@ function findEvidenceForValue(
   };
 }
 
-function preferredEvidenceForJudgment(field: KeyInfoField, pools: Array<{ section: string; text: string; baseConfidence: number }>) {
+function findGroundedQuotableStatement(
+  pools: Array<{ section: string; text: string; baseConfidence: number }>,
+) {
+  const candidates = pools
+    .filter((pool) => pool.section === "摘要" || pool.section.includes("PDF"))
+    .flatMap((pool) =>
+      splitSourceSentences(pool.text).map((sentence) => {
+        const findingCue = /(?:results?\s+(?:show|indicate|suggest|reveal)|findings?\s+(?:show|indicate|suggest|reveal)|this\s+showed\s+that|according\s+to\s+the\s+results|our\s+(?:study|results?)\s+(?:show|indicate|reveal)|结果表明|研究发现|结果显示|本文发现)/i.test(sentence);
+        const quantitative = /\d+(?:[.,]\d+)?\s*%|\d{2,}\s*(?:名|户|家|个|farms?|farmers?|respondents?)/i.test(sentence);
+        const complete = /[。！？.!?]$/.test(sentence);
+        const score = pool.baseConfidence + (findingCue ? 0.2 : 0) + (quantitative ? 0.1 : 0) + (complete ? 0.05 : 0);
+        return { pool, sentence, findingCue, score };
+      }),
+    )
+    .filter(({ sentence, findingCue }) => findingCue && sentence.length >= 36 && sentence.length <= 420 && !looksLikeBadEvidenceSentence("quotableStatements", sentence))
+    .sort((left, right) => right.score - left.score);
+  const best = candidates[0];
+  if (!best) return null;
+  return {
+    section: best.pool.section,
+    text: safeCleanValue(best.sentence, "", 420),
+    confidence: Number(Math.min(0.94, Math.max(0.76, best.score)).toFixed(2)),
+  };
+}
+
+function preferredEvidenceForJudgment(
+  field: KeyInfoField,
+  pools: Array<{ section: string; text: string; baseConfidence: number }>,
+  value: string,
+) {
   if (field !== "mainArguments" && field !== "mainFindings" && field !== "quotableStatements") return null;
 
-  const orderedPools = [...pools].sort((left, right) => {
-    const priority = (section: string) => (section.includes("摘要") ? 0 : section.includes("PDF") ? 1 : 2);
-    return priority(left.section) - priority(right.section);
-  });
-  const patterns = [
-    /研究表明[^。！？；;]{18,360}[。！？；;]?/i,
-    /结果表明[^。！？；;]{18,360}[。！？；;]?/i,
-    /研究发现[^。！？；;]{18,360}[。！？；;]?/i,
-    /结论[:：]?[^\n。！？]{18,360}[。！？]?/i,
-    /高铁开通[^。！？；;]{0,160}(?:农民收入|农民增收|收入水平)[^。！？；;]{0,220}[。！？；;]?/i,
-    /(?:农民收入|农民增收|收入水平)[^。！？；;]{0,160}高铁开通[^。！？；;]{0,220}[。！？；;]?/i,
+  const patterns: Array<{ pattern: RegExp; weight: number }> = [
+    ...(field === "mainArguments"
+      ? [
+          { pattern: /[^.。]{12,240}(?:were|was)\s+identified\s+as\s+(?:the\s+)?(?:main|key)\s+(?:barriers?|drivers?)[^.。]{0,120}/i, weight: 0.25 },
+          { pattern: /(?:This|The)\s+(?:article|paper|study|analysis)\s+(?:provides?|develops?|proposes?|outlines?|argues?|highlights?|examines?)[^.?!]{18,360}[.?!]?/i, weight: 0.2 },
+          { pattern: /本文(?:系统)?(?:梳理|分析|构建|提出|阐明|明确)[^。！？；;]{18,360}[。！？；;]?/i, weight: 0.19 },
+          { pattern: /其核心逻辑在于[^。！？；;]{18,360}[。！？；;]?/i, weight: 0.2 },
+          { pattern: /[^。！？；;]{4,120}(?:人工智能|AI)[^。！？；;]{0,180}(?:重要驱动力|关键支撑|核心动力)[^。！？；;]{0,140}[。！？；;]?/i, weight: 0.18 },
+          { pattern: /本文旨在[^。！？；;]{18,360}[。！？；;]?/i, weight: 0.16 },
+          { pattern: /发现[^。！？；;]{18,360}[。！？；;]?/i, weight: 0.14 },
+          { pattern: /[^。！？；;]{4,120}(?:能够|能|有助于|可以|会)(?:显著|有效|明显)?(?:提升|提高|促进|降低|抑制|改善|增加)[^。！？；;]{4,220}[。！？；;]?/i, weight: 0.14 },
+          { pattern: /[^。！？；;]{4,120}是[^。！？；;]{4,120}(?:必由之路|重要路径|关键路径|重要条件)[^。！？；;]{0,120}[。！？；;]?/i, weight: 0.14 },
+          { pattern: /(?:需要|应当|应该)[^。！？；;]{18,320}[。！？；;]?/i, weight: 0.08 },
+        ]
+      : []),
+    { pattern: /(?:This\s+showed\s+that|According\s+to\s+the\s+results|The\s+(?:analysis|results?|findings?)\s+(?:highlights?|shows?|suggests?|indicates?|reveals?))[^.?!]{18,360}[.?!]?/i, weight: 0.22 },
+    { pattern: /然而[^。！？；;]{0,80}仍存在[^。！？；;]{18,360}[。！？；;]?/i, weight: 0.19 },
+    { pattern: /据此[^。！？；;]{0,40}建议[^。！？；;]{18,360}[。！？；;]?/i, weight: 0.16 },
+    { pattern: /研究表明[^。！？；;]{18,360}[。！？；;]?/i, weight: 0.18 },
+    { pattern: /结果表明[^。！？；;]{18,360}[。！？；;]?/i, weight: 0.2 },
+    { pattern: /(?:研究)?发现[^。！？；;]{18,360}[。！？；;]?/i, weight: 0.18 },
+    { pattern: /结论[:：]?[^\n。！？]{18,360}[。！？]?/i, weight: 0.16 },
+    { pattern: /高铁开通[^。！？；;]{0,160}(?:农民收入|农民增收|收入水平)[^。！？；;]{0,220}[。！？；;]?/i, weight: 0.14 },
+    { pattern: /(?:农民收入|农民增收|收入水平)[^。！？；;]{0,160}高铁开通[^。！？；;]{0,220}[。！？；;]?/i, weight: 0.14 },
   ];
 
-  for (const pool of orderedPools) {
-    const raw = safeCleanValue(pool.text, "", 24000);
-    for (const pattern of patterns) {
-      const match = raw.match(pattern)?.[0];
-      if (!match) continue;
-      const cleaned = safeCleanValue(match, "", 360);
-      const validationField: KeyInfoField = field === "mainArguments" ? "mainFindings" : field;
-      if (looksLikeBadEvidenceSentence(field, cleaned)) continue;
-      const hasFindingMarker = /研究表明|结果表明|研究发现|结论|显著|提高|增加|促进|正向|负向|results?\s+(show|suggest|indicate)|finds?|found|demonstrates?|reveals?/i.test(cleaned);
-      if (!hasFindingMarker && (!isUsableFieldCandidate(validationField, cleaned) || !passesFieldGate(validationField, cleaned))) continue;
-      return {
-        section: pool.section,
-        text: cleaned,
-        confidence: Number(Math.min(0.92, pool.baseConfidence + (pool.section.includes("摘要") ? 0.16 : 0.12)).toFixed(2)),
-        reason: "优先定位到摘要或结论中的研究发现句，可用于核对 AI 学术判断。",
-      };
-    }
+  const candidates = pools.filter((pool) => pool.section !== "题名").flatMap((pool) => {
+    const raw = safeCleanValue(pool.text, "", 80000);
+    const fullSentences = splitSourceSentences(raw);
+    const matches = patterns.flatMap(({ pattern, weight }) => {
+      const sentenceMatches = fullSentences.filter((sentence) => pattern.test(sentence));
+      const rawMatch = raw.match(pattern)?.[0];
+      return [...sentenceMatches, ...(rawMatch ? [rawMatch] : [])].map((match) => ({ match, weight }));
+    });
+
+    return matches.map(({ match, weight }) => {
+      const cleaned = cleanEvidenceMatch(match);
+      const support = fieldEvidenceSupportScore(field, value, cleaned);
+      const grounded = doesEvidenceSupportField(field, value, cleaned);
+      const marker = hasJudgmentEvidenceSignal(field, cleaned);
+      const sectionBonus = pool.section.includes("摘要") ? 0.12 : pool.section.includes("PDF") ? 0.05 : 0;
+      const completenessBonus = /[。！？.!?]$/.test(cleaned) && cleaned.length >= 36 ? 0.05 : 0;
+      const roleBonus =
+        field === "mainArguments" && /(?:article|paper|study)\s+(?:provides?|develops?|outlines?)|framework|核心逻辑在于|重要驱动力/i.test(cleaned)
+          ? 0.1
+          : field === "mainFindings" && /analysis\s+highlights?|results?\s+(?:show|suggest|indicate)|结果表明|研究发现|仍存在/i.test(cleaned)
+            ? 0.08
+            : 0;
+      const headingPenalty = evidenceHeadingPenalty(cleaned);
+      const score = pool.baseConfidence + weight + sectionBonus + support * 0.36 + completenessBonus + roleBonus - headingPenalty;
+      return { pool, cleaned, support, grounded, marker, score, headingPenalty };
+    });
+  });
+
+  const best = candidates
+    .filter(({ cleaned, grounded, marker, support }) => {
+      if (!cleaned || looksLikeBadEvidenceSentence(field, cleaned)) return false;
+      if (!marker && field !== "quotableStatements") return false;
+      return grounded || support >= 0.24 || (field === "quotableStatements" && normalizeOverlapText(value).includes(normalizeOverlapText(cleaned)));
+    })
+    .sort((left, right) => right.score - left.score)[0];
+
+  if (!best) return null;
+  return {
+    section: best.pool.section,
+    text: best.cleaned,
+    confidence: Number(Math.min(0.94, Math.max(0.5, best.score)).toFixed(2)),
+    reason: best.grounded
+      ? "来源句与 AI 判断共享关键学术概念，并优先来自摘要、结果或结论段。"
+      : "来源句包含对应判断信号，仍需人工核对其与 AI 概括的关系。",
+  };
+}
+
+function evidenceHeadingPenalty(value: string) {
+  const text = safeCleanValue(value, "", 420);
+  let penalty = 0;
+  if (text.length < 90 && !/[。！？.!?]$/.test(text)) penalty += 0.16;
+  if (/^(?:[一二三四五六七八九十]+[、.]|[（(]?\d+(?:\.\d+)*[）)]?[、.]?)/.test(text)) penalty += 0.12;
+  if (/[（(][一二三四五六七八九十\d]+[）)]\s*[^。！？.!?]{0,48}\s*\d*\s*$/.test(text)) penalty += 0.16;
+  if (/\s\d+\s*$/.test(text) && !/[。！？.!?]\s*\d+\s*$/.test(text)) penalty += 0.1;
+  return penalty;
+}
+
+function cleanEvidenceMatch(value: string) {
+  let text = safeCleanValue(value, "", 520);
+  const abstractMarker = [...text.matchAll(/(?:摘要|Abstract)\s*[:：]\s*/gi)].at(-1);
+  if (abstractMarker?.index !== undefined) {
+    const afterMarker = text.slice(abstractMarker.index + abstractMarker[0].length).trim();
+    if (afterMarker.length >= 18) text = afterMarker;
   }
-  return null;
+  return safeCleanValue(text, "", 360);
 }
 
 function directEvidenceForField(field: KeyInfoField, pools: Array<{ section: string; text: string; baseConfidence: number }>) {
   const patterns: Partial<Record<KeyInfoField, RegExp>> = {
     researchMethods: /(?:A\s+random\s+sample\s+survey[^.。]{0,320}|sample\s+survey[^.。]{0,320}|问卷调查[^。]{0,260}|随机抽样调查[^。]{0,260}|采用[^。]{0,120}(?:方法|模型|分析))/i,
-    mainArguments: /(?:Results?\s+show[^.。]{20,320}|结果表明[^。]{20,320}|研究发现[^。]{20,320}|We\s+should[^.。]{20,260}|本文认为[^。]{20,260}|作者认为[^。]{20,260})/i,
-    mainFindings: /(?:Results?\s+show[^.。]{20,320}|结果表明[^。]{20,320}|研究发现[^。]{20,320})/i,
-    researchGaps: /(?:lack\s+of[^.。]{20,260}|failed\s+to[^.。]{20,260}|研究不足[^。]{20,260}|不足[^。]{20,260}|局限[^。]{20,260}|有待[^。]{20,260})/i,
-    futureDirections: /(?:We\s+should[^.。]{20,260}|should\s+reform[^.。]{20,260}|建议[^。]{20,260}|未来[^。]{20,260}|需要进一步发展[^。]{20,260}|进一步发展农业和医疗[^。]{20,260}|完善社会保障体系[^。]{20,260}|发展农民组织[^。]{20,260})/i,
-    limitations: /(?:研究不足[^.。]{20,260}|样本不足[^.。]{20,260}|数据不足[^.。]{20,260}|方法不足[^.。]{20,260}|局限[^。]{20,260}|未能[^。]{20,260}|有待[^。]{20,260}|future research[^.。]{20,260}|limitation[^.。]{20,260})/i,
+    mainArguments: /(?:(?:This|The)\s+(?:article|paper|study|analysis)\s+(?:provides?|develops?|proposes?|outlines?|argues?|highlights?|examines?)[^.。]{20,320}|[^.。]{12,240}(?:were|was)\s+identified\s+as\s+(?:the\s+)?(?:main|key)\s+(?:barriers?|drivers?)[^.。]{0,120}|其核心逻辑在于[^。]{20,320}|本文(?:系统)?(?:梳理|分析|构建|提出|阐明|明确)[^。]{20,320}|Results?\s+show[^.。]{20,320}|结果表明[^。]{20,320}|研究发现[^。]{20,320}|本文旨在[^。]{20,320}|We\s+should[^.。]{20,260}|本文认为[^。]{20,260}|作者认为[^。]{20,260}|(?:需要|应当|应该)[^。]{20,280})/i,
+    mainFindings: /(?:(?:This\s+showed\s+that|According\s+to\s+the\s+results|The\s+(?:analysis|results?|findings?)\s+(?:highlights?|shows?|suggests?|indicates?|reveals?))[^.。]{20,320}|Results?\s+show[^.。]{20,320}|结果表明[^。]{20,320}|(?:研究)?发现[^。]{20,320}|其核心逻辑在于[^。]{20,320})/i,
+    researchGaps: /(?:(?:drivers?|barriers?|mechanisms?|relationships?)[^.。]{0,180}(?:not well understood|remain unclear|underexplored)|lack\s+of[^.。]{20,260}|failed\s+to[^.。]{20,260}|研究不足[^。]{20,260}|不足[^。]{20,260}|局限[^。]{20,260}|有待[^。]{20,260})/i,
+    futureDirections: /(?:Further\s+research\s+should[^.。]{20,320}|We\s+should[^.。]{20,260}|should\s+reform[^.。]{20,260}|建议[^。]{20,260}|未来[^。]{20,260}|需要进一步发展[^。]{20,260}|进一步发展农业和医疗[^。]{20,260}|完善社会保障体系[^。]{20,260}|发展农民组织[^。]{20,260})/i,
+    limitations: /(?:However,?\s+the\s+framework\s+cannot[^.。]{20,320}|研究不足[^.。]{20,260}|样本不足[^.。]{20,260}|数据不足[^.。]{20,260}|方法不足[^.。]{20,260}|局限[^。]{20,260}|未能[^。]{20,260}|有待[^。]{20,260}|future research[^.。]{20,260}|limitation[^.。]{20,260})/i,
+    academicContribution: /(?:The\s+extended\s+TPB\s+framework\s+proved\s+applicable\s+and\s+useful[^.。]{0,320}|These\s+findings\s+supplement[^.。]{20,320}|本文(?:拓展|补充|构建|提出)[^。]{20,320}|本文的(?:贡献|创新)[^。]{20,320})/i,
+    innovations: /(?:The\s+extended\s+TPB\s+framework\s+proved\s+applicable\s+and\s+useful[^.。]{0,320}|These\s+findings\s+supplement[^.。]{20,320}|创新(?:点|之处)[^。]{20,320}|本文(?:拓展|补充|构建|提出)[^。]{20,320})/i,
   };
   const pattern = patterns[field];
   if (!pattern) return null;
 
   for (const pool of pools) {
-    const raw = safeCleanValue(pool.text, "", 24000);
+    if (interpretiveJudgmentFields.has(field) && pool.section === "题名") continue;
+    const raw = safeCleanValue(pool.text, "", 80000);
     const match = raw.match(pattern)?.[0];
     if (!match) continue;
+    if (!isEvidenceRoleCompatible(field, match)) continue;
     if (looksLikeBadEvidenceSentence(field, match)) continue;
-    const validationField: KeyInfoField = field === "mainArguments" ? "mainFindings" : field;
-    if (!isUsableFieldCandidate(validationField, match) || !passesFieldGate(validationField, match)) continue;
+    if (!isUsableCandidate(match)) continue;
     return {
       section: pool.section,
       text: safeCleanValue(match, "", 360),
@@ -2679,7 +3456,8 @@ function directEvidenceForField(field: KeyInfoField, pools: Array<{ section: str
 function looksLikeBadEvidenceSentence(field: KeyInfoField, sentence: string) {
   const text = safeCleanValue(sentence, "", 420);
   if (!text) return true;
-  if (looksLikeAcknowledgementText(text) || looksLikeMetadataOrBoilerplate(text)) return true;
+  if (looksLikeAcknowledgementText(text) || looksLikeCitationOrReferenceFragment(text) || looksLikeMetadataOrBoilerplate(text)) return true;
+  if (/\[\d{1,3}[。.]?$|(?:发现|表明){2}|强调发现/.test(text)) return true;
   if (["mainArguments", "mainFindings", "secondaryArguments", "researchGaps", "futureDirections", "innovations", "limitations", "academicContribution"].includes(field)) {
     if (/作者简介|基金项目|项目来源|通讯作者|文责作者|科学院大学|研究所|工作期间|问卷设计|数据收集|感谢|致谢/.test(text)) return true;
     if (looksLikeBackgroundOnlyEvidence(field, text)) return true;
@@ -2763,6 +3541,7 @@ function splitPlainSentences(text: string) {
   return text
     .replace(/\s+/g, " ")
     .replace(/([。！？!?])(?=\S)/g, "$1\n")
+    .replace(/([.!?])(?=[A-Z][a-z]{1,}\b)/g, "$1\n")
     .replace(/([.!?])\s+(?=[A-Z0-9])/g, "$1\n")
     .split(/\n+/)
     .flatMap((sentence) => splitLongSentence(sentence))

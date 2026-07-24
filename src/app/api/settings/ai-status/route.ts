@@ -4,10 +4,22 @@ import { getAiProviderPresets, testAiProviderConnection, testConfiguredAiProvide
 import { getOcrRuntimeStatus } from "@/lib/ocr-service";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const revalidate = 0;
+
+function noStoreJson(payload: unknown) {
+  return NextResponse.json(payload, {
+    headers: {
+      "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",
+      Expires: "0",
+      Pragma: "no-cache",
+    },
+  });
+}
 
 export async function GET() {
   const [ai, ocr] = await Promise.all([Promise.resolve(getAiServiceStatus()), getOcrRuntimeStatus()]);
-  return NextResponse.json({ ai, ocr, presets: getAiProviderPresets() });
+  return noStoreJson({ ai, ocr, presets: getAiProviderPresets() });
 }
 
 export async function POST(request: Request) {
@@ -15,7 +27,7 @@ export async function POST(request: Request) {
   const [ai, ocr] = await Promise.all([Promise.resolve(getAiServiceStatus()), getOcrRuntimeStatus()]);
   if (body?.action === "testAll") {
     const testAll = await testConfiguredAiProviders();
-    return NextResponse.json({
+    return noStoreJson({
       ai,
       ocr,
       presets: getAiProviderPresets(),
@@ -24,7 +36,7 @@ export async function POST(request: Request) {
   }
 
   const test = await testAiProviderConnection(body?.connection || {});
-  return NextResponse.json({
+  return noStoreJson({
     ai,
     ocr,
     presets: getAiProviderPresets(),

@@ -1,10 +1,57 @@
 import { NextResponse } from "next/server";
-import { getDefaultUserId } from "@/lib/bootstrap";
+import { getCurrentWorkspaceId, getDefaultUserId } from "@/lib/bootstrap";
 import { runAiJson } from "@/lib/ai-provider";
 import { prisma } from "@/lib/prisma";
 import { analyzePaperHealth, type Tone } from "@/lib/research-intelligence";
+import { resolveBackgroundTask, updateBackgroundTask } from "@/lib/background-tasks";
+import { buildCoreVerificationPlan } from "@/lib/review-verification.mjs";
+import { buildCrossPaperSynthesis } from "@/lib/review-synthesis.mjs";
+import { buildSubmissionCandidate } from "@/lib/submission-candidate.mjs";
+import { buildUnifiedReviewGate } from "@/lib/review-overall-gate.mjs";
+import { buildReviewAuditCopy } from "@/lib/review-audit-copy.mjs";
+import { buildCrossPaperAnalysis } from "@/lib/cross-paper-analysis.mjs";
+import { buildReviewAiContext } from "@/lib/review-ai-context.mjs";
+import {
+  applyAiEvidenceSuggestionMarker,
+  assessEvidenceSupportQuality,
+  extractAiEvidenceSuggestion,
+  normalizeEvidenceDecision,
+} from "@/lib/evidence-confirmation.mjs";
+import {
+  buildGroundingCorpus,
+  classifyPaperEvidenceMode,
+  doesEvidenceSupportField,
+  isAuthenticSourceEvidence,
+  syntheticEvidenceReason,
+} from "@/lib/key-info-grounding.mjs";
+import { hasExactTag } from "@/lib/tag-state.mjs";
+import {
+  buildEvidenceBoundHypotheses,
+  buildReviewCorpusBoundary,
+  buildCompactReviewGapPresentation,
+  buildReviewGapTitle,
+  classifyReviewCluster,
+  ensureReviewGapActionability,
+  filterReviewLabelsForCluster,
+  findReviewGapMatch,
+  harmonizeGapAssessment,
+  isUsableReviewDataSource,
+  isUsableReviewHypothesis,
+  isGeneratedReviewEvidencePlaceholder,
+  isReadableReviewEvidenceText,
+  normalizeReviewPaperTitle,
+  paperTitleFitsReviewGap,
+  reviewClusterFitsTopic,
+  reviewPaperFitsTopic,
+  sanitizeReviewContributionClaim,
+  uniqueReviewPaperTitles,
+} from "@/lib/review-quality.mjs";
 
 type ReviewPaper = Awaited<ReturnType<typeof loadReviewPapers>>[number];
+type ReviewClaim = Awaited<ReturnType<typeof loadReviewClaims>>[number];
+type CrossPaperSynthesis = ReturnType<typeof buildCrossPaperSynthesis> & { generationNote?: string };
+type CrossPaperAnalysis = ReturnType<typeof buildCrossPaperAnalysis>;
+type PaperStudyType = "empirical" | "theoretical" | "review" | "unknown";
 
 type PaperCard = {
   id: string;
@@ -12,19 +59,23 @@ type PaperCard = {
   authors: string;
   year: string;
   journal: string;
+  scopeText: string;
   topic: string;
   theory: string;
   method: string;
   data: string;
   variables: string;
+  hypothesis: string;
   finding: string;
   contribution: string;
   limitation: string;
   explicitGap: string;
   future: string;
+  studyType: PaperStudyType;
   evidenceCount: number;
   score: number;
   reviewed: boolean;
+  pendingKeyInfo: boolean;
   excellent: boolean;
   textQuality: "good" | "usable" | "weak";
   evidenceCandidates: EvidenceCandidate[];
@@ -34,7 +85,7 @@ type EvidenceCandidate = {
   id: string;
   paperId: string;
   paperTitle: string;
-  type: "excerpt" | "evidence" | "claim_link";
+  type: "excerpt" | "evidence" | "claim_link" | "key_info";
   text: string;
   explanation: string;
   pageNumber?: number | null;
@@ -65,10 +116,25 @@ type GapMaturity = {
   nextAction: string;
 };
 
+type ReviewOutputAudit = {
+  score: number;
+  level: "pass" | "warning" | "fail";
+  summary: string;
+  nextAction: string;
+  checks: Array<{
+    id: "evidence_boundary" | "local_sources" | "readability" | "actionability" | "review_state";
+    label: string;
+    status: "pass" | "warning" | "fail";
+    detail: string;
+  }>;
+};
+
 type TopJournalPackage = {
   type: "top_journal_review_package";
   meta: {
     paperCount: number;
+    selectedPaperCount?: number;
+    excludedPaperCount?: number;
     evidenceCount: number;
     generatedAt: string;
     source: string;
@@ -76,7 +142,13 @@ type TopJournalPackage = {
     provider?: string;
     fallbackReason?: string;
   };
+  verificationPlan: ReturnType<typeof buildCoreVerificationPlan>;
   readiness: ReturnType<typeof buildReadiness>;
+  crossPaperSynthesis: CrossPaperSynthesis;
+  crossPaperAnalysis: CrossPaperAnalysis;
+  submissionCandidate: ReturnType<typeof buildSubmissionCandidate>;
+  outputAudit?: ReviewOutputAudit;
+  overallGate?: ReturnType<typeof buildUnifiedReviewGate>;
   thesis: ReturnType<typeof buildThesis>;
   sections: ReturnType<typeof buildReviewSections>;
   researchGaps: ReturnType<typeof buildResearchGaps>;
@@ -116,6 +188,7 @@ const pendingPattern = /^(待确认|未识别|未定位|暂无|未填写|不适�
 
 export async function POST(request: Request) {
   const userId = await getDefaultUserId();
+  const workspaceId = await getCurrentWorkspaceId();
   const body = await request.json().catch(() => ({}));
   const paperIds = Array.isArray(body.paperIds) ? body.paperIds.filter((id: unknown) => typeof id === "string" && id.trim()) : [];
   const researchTopic = typeof body.researchTopic === "string" ? body.researchTopic.trim() : "";
@@ -125,30 +198,123 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "请先选择至少一篇文献。" }, { status: 400 });
   }
 
+  const backgroundTask = await resolveBackgroundTask(request, {
+    userId,
+    workspaceId,
+    kind: "review_generation",
+    title: `生成 ${papers.length} 篇文献的综述材料`,
+    totalItems: papers.length,
+    resultUrl: "/review",
+  });
+
+  try {
+    await updateBackgroundTask(backgroundTask.id, userId, {
+      status: "running",
+      stage: "metadata",
+      totalItems: papers.length,
+      message: `正在检查 ${papers.length} 篇文献的题录、精读字段与原文证据。`,
+    });
+
   const cards = papers.map(toPaperCard);
-  const clusters = buildThemeClusters(cards, researchTopic);
-  const gaps = buildResearchGaps(clusters, cards, researchTopic);
-  const directions = buildWritingDirections(clusters, cards, gaps, researchTopic);
-  const proposalBlueprint = buildProposalBlueprint(gaps, directions, clusters, cards, researchTopic);
-  const sections = buildReviewSections(clusters, cards, gaps, researchTopic);
-  const readiness = buildReadiness(cards, clusters, gaps);
+  const paperLevelMatches = researchTopic ? cards.filter((card) => reviewPaperFitsTopic(card, researchTopic)) : cards;
+  if (researchTopic && !paperLevelMatches.length) {
+    await updateBackgroundTask(backgroundTask.id, userId, {
+      status: "failed",
+      stage: "failed",
+      processedItems: papers.length,
+      totalItems: papers.length,
+      resultUrl: "/review",
+      message: `所选文献中没有找到与“${researchTopic}”直接匹配的题名、关键词或摘要。`,
+    });
+    return NextResponse.json(
+      {
+        code: "NO_TOPIC_MATCH",
+        error: `所选文献中没有找到与“${researchTopic}”直接匹配的文献。请调整研究方向，或先上传相关文献；系统不会改用无关文献凑出综述。`,
+        selectedPaperCount: cards.length,
+      },
+      { status: 422 },
+    );
+  }
+  const scopeCandidates = paperLevelMatches;
+  const allClusters = buildThemeClusters(scopeCandidates, researchTopic);
+  const topicMatchedClusters = allClusters.filter((cluster) => reviewClusterFitsTopic(cluster.label, researchTopic));
+  const clusters = topicMatchedClusters.length ? topicMatchedClusters : allClusters;
+  const scopedPaperIds = new Set(clusters.flatMap((cluster) => cluster.papers.map((paper) => paper.id)));
+  const scopedCards = cards.filter((card) => scopedPaperIds.has(card.id));
+  const activeCards = scopedCards.length ? scopedCards : scopeCandidates;
+  const excludedPaperCount = Math.max(0, cards.length - activeCards.length);
+  const activePaperIds = activeCards.map((card) => card.id);
+  let reviewClaims = filterReviewClaimsByAuthenticEvidence(await loadReviewClaims(userId, activePaperIds), papers);
+  const roleSuggestionResult = await ensureReviewEvidenceRoleSuggestions({ reviewClaims });
+  if (roleSuggestionResult.updated) {
+    reviewClaims = filterReviewClaimsByAuthenticEvidence(await loadReviewClaims(userId, activePaperIds), papers);
+  }
+  let baseCrossPaperSynthesis = buildCrossPaperSynthesis(reviewClaims, activePaperIds);
+  let crossPaperSuggestionNote = roleSuggestionResult.note;
+  if (activeCards.length >= 2 && !baseCrossPaperSynthesis.confirmedCount && !baseCrossPaperSynthesis.pendingCount) {
+    const suggestionResult = await ensureReviewCrossPaperSuggestions({
+      userId,
+      workspaceId,
+      cards: activeCards,
+      clusters,
+      researchTopic,
+    });
+    crossPaperSuggestionNote = [crossPaperSuggestionNote, suggestionResult.note].filter(Boolean).join("；");
+    if (suggestionResult.created || suggestionResult.updated) {
+      reviewClaims = filterReviewClaimsByAuthenticEvidence(await loadReviewClaims(userId, activePaperIds), papers);
+      baseCrossPaperSynthesis = buildCrossPaperSynthesis(reviewClaims, activePaperIds);
+    }
+  }
+  const crossPaperSynthesis: CrossPaperSynthesis = {
+    ...baseCrossPaperSynthesis,
+    generationNote: crossPaperSuggestionNote,
+  };
+  const crossPaperAnalysis = buildCrossPaperAnalysis(
+    reviewClaims,
+    activePaperIds,
+    papers.filter((paper) => activePaperIds.includes(paper.id)),
+  );
+  const submissionCandidate = buildSubmissionCandidate(crossPaperSynthesis);
+  const gaps = ensureReviewGapActionability(
+    applyCrossPaperBoundaryToGaps(buildResearchGaps(clusters, activeCards, researchTopic), crossPaperSynthesis),
+  );
+  const directions = buildWritingDirections(clusters, activeCards, gaps, researchTopic);
+  const proposalBlueprint = buildProposalBlueprint(gaps, directions, clusters, activeCards, researchTopic);
+  const sections = buildReviewSections(clusters, activeCards, gaps, researchTopic, crossPaperSynthesis);
+  const verificationPlan = buildCoreVerificationPlan(activeCards, clusters);
+  const readiness = buildReadiness(activeCards, clusters, gaps, verificationPlan, crossPaperSynthesis);
   const thesis = buildThesis(clusters, gaps, researchTopic);
-  const mentorDashboard = buildMentorDashboard({ cards, clusters, gaps, directions, readiness, researchTopic });
-  const draft = buildDraft(thesis, sections, gaps, directions, cards);
+  const mentorDashboard = buildMentorDashboard({ cards: activeCards, clusters, gaps, directions, readiness, researchTopic });
+  const draft = buildDraft(thesis, sections, gaps, directions, activeCards);
   const structuredDraft = {
     ...draft,
-    fullDraft: composeStructuredReviewDraft({ thesis, sections, gaps, directions, proposalBlueprint, cards }),
+    fullDraft: composeStructuredReviewDraft({
+      thesis,
+      sections,
+      gaps,
+      directions,
+      proposalBlueprint,
+      cards: activeCards,
+      crossPaperSynthesis,
+      crossPaperAnalysis,
+    }),
   };
   const localPackage: TopJournalPackage = {
     type: "top_journal_review_package",
     meta: {
-      paperCount: cards.length,
-      evidenceCount: cards.reduce((sum, card) => sum + card.evidenceCount, 0),
+      paperCount: activeCards.length,
+      selectedPaperCount: cards.length,
+      excludedPaperCount,
+      evidenceCount: activeCards.reduce((sum, card) => sum + card.evidenceCount, 0),
       generatedAt: new Date().toISOString(),
       source: "local_library",
       aiEnhanced: false,
     },
+    verificationPlan,
     readiness,
+    crossPaperSynthesis,
+    crossPaperAnalysis,
+    submissionCandidate,
     thesis,
     sections,
     researchGaps: gaps,
@@ -156,18 +322,67 @@ export async function POST(request: Request) {
     proposalBlueprint,
     mentorDashboard,
     reviewDraft: structuredDraft,
-    qualityWarnings: buildQualityWarnings(cards, clusters),
+    qualityWarnings: unique([
+      ...buildQualityWarnings(activeCards, clusters),
+      excludedPaperCount
+        ? `${excludedPaperCount} 篇文献与当前研究主题不匹配，未用于本次结论、空白和综述草稿。`
+        : "",
+    ]).filter(Boolean),
   };
+  enforcePackageEvidenceBoundary(localPackage, activeCards);
+  localPackage.outputAudit = auditReviewOutput(localPackage, activeCards);
+  localPackage.overallGate = buildUnifiedReviewGate(localPackage);
 
-  if (cards.length > 30 && !body.forceAi) {
+  await updateBackgroundTask(backgroundTask.id, userId, {
+    status: "running",
+    stage: "verifying",
+    processedItems: papers.length,
+    totalItems: papers.length,
+    message: "本地证据矩阵已经生成，正在检查研究空白、引用边界和段落可读性。",
+  });
+
+  if (activeCards.length > 30 && !body.forceAi) {
     localPackage.qualityWarnings = unique([
       ...localPackage.qualityWarnings,
-      `本次覆盖 ${cards.length} 篇文献：系统先做全库聚类和质量筛选，再把最核心的文献卡压缩给真实 AI，避免长文献包导致模型跑偏。`,
+      `本次覆盖 ${activeCards.length} 篇主题匹配文献：系统先做聚类和质量筛选，再把最核心的文献卡压缩给真实 AI，避免长文献包导致模型跑偏。`,
     ]).slice(0, 8);
   }
 
-  const enhancedPackage = await enhanceWithRealAi({ localPackage, cards, clusters, researchTopic });
-  return NextResponse.json(enhancedPackage || localPackage);
+  await updateBackgroundTask(backgroundTask.id, userId, {
+    status: "running",
+    stage: "ai_analysis",
+    processedItems: papers.length,
+    totalItems: papers.length,
+    message: "正在用 AI 比较跨文献观点、方法差异和可验证研究空白。",
+  });
+  const enhancedPackage = await enhanceWithRealAi({
+    localPackage,
+    cards: activeCards,
+    clusters,
+    researchTopic,
+    userId,
+    workspaceId,
+  });
+  const result = enhancedPackage || localPackage;
+  await updateBackgroundTask(backgroundTask.id, userId, {
+    status: "completed",
+    stage: "completed",
+    processedItems: papers.length,
+    totalItems: papers.length,
+    resultUrl: "/review",
+    message: `综述材料已经生成，总体准备度 ${result.overallGate?.score ?? result.readiness.score} 分；请先处理未通过的质量门槛。`,
+  });
+  return NextResponse.json({ ...result, backgroundTaskId: backgroundTask.id });
+  } catch (error) {
+    await updateBackgroundTask(backgroundTask.id, userId, {
+      status: "failed",
+      stage: "failed",
+      resultUrl: "/review",
+      message: "综述材料没有完成，已选择的文献和原始证据不会丢失。",
+      error: error instanceof Error ? error.message : "综述生成失败",
+    });
+    return NextResponse.json({ error: error instanceof Error ? error.message : "综述生成失败" }, { status: 500 });
+  }
 }
 
 async function loadReviewPapers(userId: string, paperIds: string[]) {
@@ -176,8 +391,10 @@ async function loadReviewPapers(userId: string, paperIds: string[]) {
     select: {
       id: true,
       title: true,
+      fileName: true,
       abstract: true,
       journal: true,
+      publisher: true,
       year: true,
       keywords: true,
       status: true,
@@ -220,7 +437,7 @@ async function loadReviewPapers(userId: string, paperIds: string[]) {
       keyInfoExtractions: {
         orderBy: { createdAt: "desc" },
         take: 5,
-        select: { resultJson: true, status: true },
+        select: { id: true, resultJson: true, status: true },
       },
       _count: {
         select: {
@@ -235,11 +452,97 @@ async function loadReviewPapers(userId: string, paperIds: string[]) {
   });
 }
 
+async function loadReviewClaims(userId: string, paperIds: string[]) {
+  if (!paperIds.length) return [];
+  return prisma.claim.findMany({
+    where: {
+      userId,
+      OR: [
+        { evidences: { some: { paperId: { in: paperIds } } } },
+        { evidenceLinks: { some: { paperId: { in: paperIds } } } },
+      ],
+    },
+    select: {
+      id: true,
+      title: true,
+      topic: true,
+      statement: true,
+      explanation: true,
+      tags: true,
+      applicableSection: true,
+      evidences: {
+        select: {
+          id: true,
+          originalText: true,
+          explanationZh: true,
+          pageNumber: true,
+          writingUse: true,
+          tags: true,
+          credibilityNote: true,
+          excerpt: { select: { pageNumber: true } },
+          paper: {
+            select: {
+              id: true,
+              title: true,
+              year: true,
+              journal: true,
+              doi: true,
+              authors: { select: { author: { select: { name: true } } }, orderBy: { order: "asc" } },
+            },
+          },
+        },
+      },
+      evidenceLinks: {
+        select: {
+          id: true,
+          originalText: true,
+          chineseExplanation: true,
+          paperPosition: true,
+          relevanceNote: true,
+          excerpt: { select: { pageNumber: true } },
+          paper: {
+            select: {
+              id: true,
+              title: true,
+              year: true,
+              journal: true,
+              doi: true,
+              authors: { select: { author: { select: { name: true } } }, orderBy: { order: "asc" } },
+            },
+          },
+        },
+      },
+    },
+    orderBy: { updatedAt: "desc" },
+  });
+}
+
+function buildPaperSourceCorpus(paper: Pick<ReviewPaper, "title" | "abstract" | "keywords" | "extractedText" | "pdfText">) {
+  return buildGroundingCorpus(paper.title, paper.abstract, paper.keywords, paper.extractedText, paper.pdfText);
+}
+
+function filterReviewClaimsByAuthenticEvidence(claims: ReviewClaim[], papers: ReviewPaper[]): ReviewClaim[] {
+  const corpora = new Map(papers.map((paper) => [paper.id, buildPaperSourceCorpus(paper)]));
+  return claims.map((claim) => ({
+    ...claim,
+    evidences: claim.evidences.filter((evidence) => {
+      const corpus = corpora.get(evidence.paper.id) || "";
+      return isAuthenticSourceEvidence(evidence.originalText, corpus);
+    }),
+    evidenceLinks: claim.evidenceLinks.filter((evidence) => {
+      const corpus = corpora.get(evidence.paper.id) || "";
+      return isAuthenticSourceEvidence(evidence.originalText, corpus);
+    }),
+  }));
+}
+
 function toPaperCard(paper: ReviewPaper): PaperCard {
   const keyInfo = parseKeyInfo(paper);
+  const frontMatterText = compactText([paper.title, paper.keywords, paper.abstract].filter(Boolean).join("\n"), 5200);
   const text = compactText([paper.title, paper.keywords, paper.abstract, paper.extractedText || paper.pdfText].filter(Boolean).join("\n"), 9000);
   const authors = paper.authors.map((item) => item.author.name).filter(Boolean).join("; ");
-  const evidenceCount = paper._count.excerpts + paper._count.evidenceLinks + paper._count.evidences;
+  const evidenceCandidates = buildPaperEvidenceCandidates(paper);
+  const evidenceCount = evidenceCandidates.length;
   const health = analyzePaperHealth({
     ...paper,
     authorNames: paper.authors.map((item) => item.author.name),
@@ -249,31 +552,68 @@ function toPaperCard(paper: ReviewPaper): PaperCard {
     knowledgeNodes: placeholder(paper._count.knowledgeNodes),
   });
   const reviewed = health.checks.some((item) => item.id === "reviewed" && item.ok);
+  const pendingKeyInfo = (paper.keyInfoExtractions || []).some(
+    (extraction) => (extraction.status === "pending" || extraction.status === "needs_review") && hasReviewableCoreSuggestion(extraction.resultJson),
+  );
 
   const card: PaperCard = {
     id: paper.id,
-    title: clean(paper.title, "未命名文献", 180),
+    title: clean(normalizeReviewPaperTitle(paper.title), "未命名文献", 180),
     authors: clean(authors, "作者待确认", 120),
     year: paper.year ? String(paper.year) : "年份待确认",
     journal: cleanJournal(paper.journal),
+    scopeText: frontMatterText,
     topic: safeFirstUseful([keyInfo.researchTopic, paper.researchTopic, inferTopic(text)], "topic"),
-    theory: safeFirstUseful([keyInfo.theoreticalBases, paper.theoreticalBases, inferTheory(text)], "theory"),
-    method: safeFirstUseful([keyInfo.researchMethods, paper.researchMethod, inferMethod(text)], "method"),
-    data: safeFirstUseful([keyInfo.dataSources, paper.dataSources, inferData(text)], "data"),
+    theory: safeFirstUseful([keyInfo.theoreticalBases, inferTheory(frontMatterText)], "theory"),
+    method: safeFirstUseful([keyInfo.researchMethods, inferMethod(frontMatterText)], "method"),
+    data: safeFirstUseful([keyInfo.dataSources, paper.dataSources, inferData(frontMatterText)], "data"),
     variables: safeFirstUseful([keyInfo.coreVariables, paper.coreVariables, inferVariables(text)], "variables"),
+    hypothesis: safeFirstUseful([keyInfo.researchHypotheses, paper.researchHypotheses], "hypothesis"),
     finding: safeFirstUseful([keyInfo.mainFindings, paper.mainFindings, paper.mainArguments, inferFinding(text)], "finding"),
     contribution: safeFirstUseful([keyInfo.academicContribution, paper.academicContribution, paper.innovations], "contribution"),
     limitation: safeFirstUseful([keyInfo.limitations, paper.limitations], "limitation"),
     explicitGap: safeFirstUseful([keyInfo.researchGaps, paper.researchGaps], "gap"),
     future: safeFirstUseful([keyInfo.futureDirections, paper.futureDirections], "future"),
+    studyType: normalizePaperStudyType(
+      keyInfo.studyType,
+      classifyPaperEvidenceMode({
+        title: paper.title,
+        abstract: paper.abstract,
+        sourceText: text,
+      }),
+    ),
     evidenceCount,
     score: health.score,
     reviewed,
+    pendingKeyInfo,
     excellent: health.isExcellent,
     textQuality: paper.ocrStatus === "needs_ocr" || health.score < 55 ? "weak" : health.score >= 82 ? "good" : "usable",
-    evidenceCandidates: buildPaperEvidenceCandidates(paper),
+    evidenceCandidates,
   };
   return sanitizePaperCardDomain(card, text);
+}
+
+function hasReviewableCoreSuggestion(resultJson: string) {
+  try {
+    const payload = JSON.parse(resultJson || "{}") as Record<string, unknown>;
+    const sources = payload.sources && typeof payload.sources === "object" && !Array.isArray(payload.sources) ? (payload.sources as Record<string, unknown>) : {};
+    return ["researchTopic", "researchMethods", "mainFindings"].some((field) => {
+      const source = sources[field] && typeof sources[field] === "object" && !Array.isArray(sources[field]) ? (sources[field] as Record<string, unknown>) : {};
+      const suggestion = clean(String(payload[field] ?? source.suggestion ?? ""), "", 360);
+      const reviewStatus = String(source.reviewStatus ?? "");
+      return Boolean(suggestion) && !/^(blocked|not_applicable|adopted)$/i.test(reviewStatus);
+    });
+  } catch {
+    return false;
+  }
+}
+
+function normalizePaperStudyType(value: unknown, fallback: unknown): PaperStudyType {
+  const normalized = String(value || fallback || "unknown").trim().toLowerCase();
+  if (normalized === "empirical") return "empirical";
+  if (normalized === "theoretical") return "theoretical";
+  if (normalized === "review") return "review";
+  return "unknown";
 }
 
 function sanitizePaperCardDomain(card: PaperCard, sourceText: string): PaperCard {
@@ -304,6 +644,8 @@ function filterCompatibleReviewTerms(terms: string[], card: PaperCard, sourceTex
 function isReviewTermCompatibleWithPaper(term: string, card: PaperCard, sourceText: string, kind: "method" | "data" | "variables") {
   const normalized = clean(term, "", 120).toLowerCase();
   const evidenceText = `${card.title} ${card.journal} ${card.topic} ${sourceText}`.toLowerCase();
+
+  if (kind === "data" && !isUsableReviewDataSource(normalized)) return false;
 
   if (/(风险游戏|共担游戏|模拟游戏|实验经济|risk game|risk experiment|risk-sharing experiment|risk sharing experiment)/i.test(normalized)) {
     return /(风险游戏|共担游戏|模拟游戏|黄球|白球|抽球|共担风险|风险共担|risk game|risk-sharing experiment|risk sharing experiment)/i.test(evidenceText);
@@ -362,6 +704,7 @@ function isReviewTermCompatibleWithPaper(term: string, card: PaperCard, sourceTe
 
 function buildPaperEvidenceCandidates(paper: ReviewPaper): EvidenceCandidate[] {
   const paperTitle = clean(paper.title, "未命名文献", 180);
+  const corpus = buildPaperSourceCorpus(paper);
   const excerpts = (paper.excerpts || []).map((excerpt) => ({
     id: `excerpt:${excerpt.id}`,
     paperId: paper.id,
@@ -395,10 +738,53 @@ function buildPaperEvidenceCandidates(paper: ReviewPaper): EvidenceCandidate[] {
     writingUse: evidence.writingUse,
     sourceSection: evidence.writingUse,
   }));
-  return uniqueEvidenceCandidates([...links, ...evidences, ...excerpts])
+  const keyInfoSources = buildKeyInfoSourceCandidates(paper, paperTitle);
+  return uniqueEvidenceCandidates([...links, ...evidences, ...excerpts, ...keyInfoSources])
+    .filter((candidate) => !isGeneratedReviewEvidencePlaceholder(candidate.text))
+    .filter((candidate) => isAuthenticSourceEvidence(candidate.text, corpus))
     .map(normalizeEvidenceCandidateForReview)
     .filter(isEvidenceCandidateUsable)
     .slice(0, 12);
+}
+
+function buildKeyInfoSourceCandidates(paper: ReviewPaper, paperTitle: string): EvidenceCandidate[] {
+  const fieldLabels: Record<string, string> = {
+    mainFindings: "主要结论",
+    mainArguments: "主要观点",
+    secondaryArguments: "次要观点",
+    researchMethods: "研究方法",
+    academicContribution: "学术贡献",
+    limitations: "局限性",
+    researchGaps: "研究空白",
+  };
+  const extraction = (paper.keyInfoExtractions || []).find((item) => /^(confirmed|pending|needs_review)$/i.test(item.status || ""));
+  if (!extraction) return [];
+  try {
+    const payload = JSON.parse(extraction.resultJson || "{}") as Record<string, unknown> & {
+      sources?: Record<string, { sourceText?: string; sourceSection?: string }>;
+    };
+    return Object.entries(fieldLabels).flatMap(([field, label]) => {
+      const source = payload.sources?.[field];
+      const sourceText = clean(source?.sourceText, "", 520);
+      const value = clean(String(payload[field] ?? ""), "", 320) || inferReviewSuggestionFromSource(field, sourceText);
+      if (!value || !sourceText || /待补证据|未定位|无法定位/.test(String(source?.sourceSection || ""))) return [];
+      if (syntheticEvidenceReason(sourceText) || !isAuthenticSourceEvidence(sourceText, buildPaperSourceCorpus(paper))) return [];
+      if (!doesEvidenceSupportField(field, value, sourceText)) return [];
+      return [{
+        id: `key_info:${extraction.id}:${field}`,
+        paperId: paper.id,
+        paperTitle,
+        type: "key_info" as const,
+        text: sourceText,
+        explanation: `该原文是 AI 候选“${label}：${value}”的定位依据，核验时应检查研究对象、方法和适用边界是否一致。`,
+        pageNumber: null,
+        writingUse: field === "researchMethods" ? "方法比较" : "文献综述",
+        sourceSection: clean(source?.sourceSection, "来源段待核", 80),
+      }];
+    });
+  } catch {
+    return [];
+  }
 }
 
 function normalizeEvidenceCandidateForReview(candidate: EvidenceCandidate): EvidenceCandidate {
@@ -414,10 +800,14 @@ function normalizeEvidenceCandidateForReview(candidate: EvidenceCandidate): Evid
 
 function isEvidenceCandidateUsable(candidate: EvidenceCandidate) {
   const text = clean(candidate.text, "", 420);
+  const explanation = clean(candidate.explanation, "", 260);
   if (text.length < 18) return false;
+  if (!isReadableReviewEvidenceText(text)) return false;
+  if (isGeneratedReviewEvidencePlaceholder(text)) return false;
   if (isReviewNoise(text) || looksLikeBrokenExtractionFragment(text)) return false;
   if (looksLikeEvidenceNoise(text)) return false;
   if (/^(候选观点|待确认观点|AI\s*建议|AI\s*核验任务)[：:]/i.test(text)) return false;
+  if (!assessEvidenceSupportQuality({ originalText: text, explanation }).ok) return false;
   const signalScore = scoreAcademicSignal(text);
   if (signalScore <= 0 && !/(农业|农户|农村|乡村|数字|服务|收入|风险|绿色|韧性|生产率|技术|制度|政策|方法|理论)/.test(text)) return false;
   return true;
@@ -484,11 +874,11 @@ function buildThemeClusters(cards: PaperCard[], researchTopic: string): ThemeClu
   return Array.from(groups.entries())
     .map(([label, papers], index) => {
       const evidenceCount = papers.reduce((sum, paper) => sum + paper.evidenceCount, 0);
-      const theories = canonicalReviewLabels(papers.map((paper) => paper.theory), "theory").slice(0, 5);
-      const methods = canonicalReviewLabels(papers.map((paper) => paper.method), "method").slice(0, 5);
-      const dataSources = canonicalReviewLabels(papers.map((paper) => paper.data), "data").slice(0, 5);
-      const findings = unique(papers.map((paper) => normalizeFieldForReview(paper.finding, "finding")).filter(isUseful)).slice(0, 5);
-      const gaps = unique([...papers.map((paper) => normalizeFieldForReview(paper.explicitGap, "gap")), ...papers.map((paper) => normalizeFieldForReview(paper.future, "future"))].filter(isUseful)).slice(0, 6);
+      const theories = filterReviewLabelsForCluster(canonicalReviewLabels(papers.map((paper) => paper.theory), "theory"), label, "theory", 3);
+      const methods = filterReviewLabelsForCluster(canonicalReviewLabels(papers.map((paper) => paper.method), "method"), label, "method", 4);
+      const dataSources = filterReviewLabelsForCluster(canonicalReviewLabels(papers.map((paper) => paper.data), "data"), label, "data", 4);
+      const findings = unique(papers.map((paper) => normalizeFieldForReview(paper.finding, "finding")).filter(isUseful)).slice(0, 4);
+      const gaps = unique([...papers.map((paper) => normalizeFieldForReview(paper.explicitGap, "gap")), ...papers.map((paper) => normalizeFieldForReview(paper.future, "future"))].filter(isUseful)).slice(0, 4);
       const score = Math.min(100, papers.length * 12 + evidenceCount * 5 + theories.length * 5 + methods.length * 4 + gaps.length * 4);
       return { id: `cluster-${index + 1}`, label, papers, theories, methods, dataSources, findings, gaps, evidenceCount, score };
     })
@@ -497,23 +887,29 @@ function buildThemeClusters(cards: PaperCard[], researchTopic: string): ThemeClu
 
 function buildResearchGaps(clusters: ThemeCluster[], cards: PaperCard[], researchTopic: string) {
   const strongClusters = clusters.slice(0, 6);
-  const gaps = strongClusters.map((cluster, index) => {
+  const gaps = strongClusters.flatMap((sourceCluster, index) => {
+    const title = gapTitle(sourceCluster.label, researchTopic);
+    const cluster = narrowThemeClusterForGap(sourceCluster, title);
+    if (!cluster.papers.length) return [];
     const weakMethods = cluster.methods.length <= 1;
     const weakTheory = cluster.theories.length <= 1;
     const maturity = assessGapMaturity(cluster);
     const cssciGate = evaluateCssciReviewGate(cluster, maturity);
-    const evidenceLevel = cssciGate.level === "ready" ? maturity.level : cssciGate.level === "candidate" && maturity.level !== "low" ? "medium" : "low";
-    const title = gapTitle(cluster.label, researchTopic, index);
+    const assessment = harmonizeGapAssessment(maturity, cssciGate);
+    const finalGate: ReturnType<typeof evaluateCssciReviewGate> = {
+      ...cssciGate,
+      score: assessment.score,
+      level: assessment.level as "ready" | "candidate" | "reading",
+      verdict: `${assessment.label}（${assessment.score}/100）：${assessment.decision}`,
+    };
+    const evidenceLevel: "high" | "medium" | "low" = assessment.level === "ready" ? "high" : assessment.level === "candidate" ? "medium" : "low";
     const whyGap = [
-      `系统判断：${maturity.label}（${maturity.score}/100），${maturity.decision}。`,
-      `CSSCI 闸门：${cssciGate.verdict}`,
-      `${cluster.label} 已有 ${cluster.papers.length} 篇文献进入本地库，但目前更像“主题堆积”，还没有形成清晰的机制、边界条件和可检验命题。`,
+      `${cluster.label}已有 ${cluster.papers.length} 篇文献进入本地库，但现有材料尚未形成清晰的机制比较、边界条件和可检验命题。`,
       weakTheory ? "理论解释线索偏薄，容易停留在政策或现象描述。" : `已有 ${cluster.theories.slice(0, 3).join("、")} 等理论线索，但它们之间的适用边界还没有被系统比较。`,
       weakMethods ? "方法路径较集中，缺少不同识别策略或数据口径之间的互证。" : `方法上已经出现 ${cluster.methods.slice(0, 3).join("、")}，可以进一步比较结论差异来自方法、数据还是研究对象。`,
-      cssciGate.fatalRisks.length ? `主要风险：${cssciGate.fatalRisks.join("；")}。` : "",
       `判断依据：${maturity.reasons.join("；")}。`,
     ].filter(Boolean).join("");
-    return {
+    return [{
       id: `gap-${index + 1}`,
       title,
       cluster: cluster.label,
@@ -523,7 +919,7 @@ function buildResearchGaps(clusters: ThemeCluster[], cards: PaperCard[], researc
       suggestedQuestion: buildResearchQuestion(cluster, researchTopic),
       feasibleDesign: buildFeasibleDesign(cluster, weakMethods, weakTheory),
       dataAndMethod: buildDataMethodSuggestion(cluster, cards),
-      risk: buildGapRisk(maturity, cssciGate),
+      risk: buildGapRisk(maturity, finalGate),
       nextEvidence: buildNextEvidence(cluster),
       evidenceSummary: buildGapEvidenceSummary(cluster),
       writableParagraph: buildGapWritableParagraph(cluster, title, evidenceLevel),
@@ -531,24 +927,110 @@ function buildResearchGaps(clusters: ThemeCluster[], cards: PaperCard[], researc
       counterEvidenceQueries: buildCounterEvidenceQueries(cluster, researchTopic),
       evidenceCandidates: findGapEvidenceCandidates(cluster, title),
       evidenceLevel,
-      maturityScore: maturity.score,
-      maturityLabel: maturity.label,
-      maturityDecision: maturity.decision,
+      formalParagraphReady: false,
+      verifiedSynthesisIds: [] as string[],
+      pendingSynthesisIds: [] as string[],
+      paragraphBoundary: "尚未绑定经过用户确认的跨文献判断，因此不能作为正式综述段落。",
+      maturityScore: assessment.score,
+      maturityLabel: assessment.label,
+      maturityDecision: assessment.decision,
       maturityReasons: maturity.reasons,
-      cssciReviewGate: cssciGate,
-      writability: `${cssciGate.verdict}。${maturity.decision}：${
+      cssciReviewGate: finalGate,
+      writability: `${finalGate.verdict}。${
         evidenceLevel === "high"
           ? "可作为综述段落主线，但正式写作前仍需核对原文页码和语境。"
           : evidenceLevel === "medium"
             ? "可作为综述段落候选，需要再补同主题证据或反例文献。"
             : "只适合作为选题线索，暂不建议写成确定结论。"
       }`,
-      verificationAction: cssciGate.upgradeActions[0] || maturity.nextAction,
+      verificationAction: finalGate.upgradeActions[0] || maturity.nextAction,
       relatedPapers: cluster.papers.slice(0, 8).map((paper) => ({ id: paper.id, title: paper.title, year: paper.year, journal: paper.journal })),
-    };
+    }];
   });
 
   return gaps.length ? gaps : [fallbackGap(cards, researchTopic)];
+}
+
+function applyCrossPaperBoundaryToGaps(gaps: ReturnType<typeof buildResearchGaps>, synthesis: CrossPaperSynthesis) {
+  return gaps.map((gap) => {
+    const confirmed = synthesis.confirmed.filter((item) => synthesisMatchesGap(item, gap));
+    const pending = synthesis.pending.filter((item) => synthesisMatchesGap(item, gap));
+    const formalParagraphReady = gap.evidenceLevel !== "low" && confirmed.length > 0;
+    const verifiedSynthesisIds = confirmed.map((item) => item.id);
+    const pendingSynthesisIds = pending.map((item) => item.id);
+    const paragraphBoundary = formalParagraphReady
+      ? `本段只使用 ${confirmed.length} 条已确认跨文献判断；覆盖 ${new Set(confirmed.flatMap((item) => item.evidence.map((source) => source.paperId))).size} 篇独立文献，仍需核对方法、样本与页码边界。`
+      : pending.length
+        ? `已匹配 ${pending.length} 条跨文献候选判断，但尚未由用户确认，系统不会把它们写成领域共识。`
+        : "尚未匹配到经过用户确认的跨文献判断，当前只能作为补证与核验任务。";
+    const writableParagraph = formalParagraphReady
+      ? confirmed.map((item) => item.paragraph).filter(Boolean).join("\n\n")
+      : buildGapVerificationTask(gap, pending, paragraphBoundary);
+
+    return {
+      ...gap,
+      formalParagraphReady,
+      verifiedSynthesisIds,
+      pendingSynthesisIds,
+      paragraphBoundary,
+      writableParagraph,
+      writability: formalParagraphReady
+        ? `可以进入可编辑综述草稿：已绑定 ${confirmed.length} 条用户确认的跨文献判断。${paragraphBoundary}`
+        : `暂不能作为正式综述段落。${paragraphBoundary}`,
+      verificationAction: formalParagraphReady
+        ? "打开已确认判断的原文来源，逐条核对页码、样本、方法和适用边界。"
+        : pending[0]?.verificationHref
+          ? `先打开“${pending[0].title}”核对判断、原文、来源和页码，确认后重新生成。`
+          : gap.verificationAction,
+    };
+  });
+}
+
+function synthesisMatchesGap(
+  item: CrossPaperSynthesis["confirmed"][number] | CrossPaperSynthesis["pending"][number],
+  gap: ReturnType<typeof buildResearchGaps>[number],
+) {
+  const gapText = `${gap.cluster} ${gap.title} ${gap.suggestedQuestion}`;
+  const synthesisText = `${item.topic} ${item.title} ${item.statement}`;
+  if (gap.cluster && (synthesisText.includes(gap.cluster) || item.topic.includes(gap.cluster))) return true;
+  return gapTitleSimilarity(gapText, synthesisText) >= 0.22;
+}
+
+function buildGapVerificationTask(
+  gap: ReturnType<typeof buildResearchGaps>[number],
+  pending: CrossPaperSynthesis["pending"],
+  boundary: string,
+) {
+  const firstPending = pending[0];
+  return [
+    "暂不生成正式综述段落。当前主题簇有文献和证据线索，但尚未通过跨文献人工确认闸门。",
+    `原因：${boundary}`,
+    firstPending
+      ? `核验任务 1：核对候选判断“${firstPending.title}”是否准确概括了 ${firstPending.paperCount} 篇文献，并检查每条原文与解释是否一致。`
+      : `核验任务 1：从“${gap.cluster}”相关文献中选出至少 2 篇独立文献，把相近发现整理为同一条候选观点。`,
+    "核验任务 2：为每篇支撑文献保留原文、页码、中文解释和研究情境；存在反例时一并加入。",
+    `核验任务 3：确认跨文献判断后重新生成，再决定“${gap.title}”能否进入综述正文。`,
+  ].join("\n");
+}
+
+function narrowThemeClusterForGap(cluster: ThemeCluster, gapTitleText: string): ThemeCluster {
+  const papers = cluster.papers.filter((paper) =>
+    supportPaperLooksRelatedToGap(paper.title, {
+      cluster: cluster.label,
+      title: gapTitleText,
+    }),
+  );
+  if (!papers.length) return { ...cluster, papers: [], evidenceCount: 0, score: 0 };
+  const evidenceCount = papers.reduce((sum, paper) => sum + paper.evidenceCount, 0);
+  const theories = filterReviewLabelsForCluster(canonicalReviewLabels(papers.map((paper) => paper.theory), "theory"), cluster.label, "theory", 3);
+  const methods = filterReviewLabelsForCluster(canonicalReviewLabels(papers.map((paper) => paper.method), "method"), cluster.label, "method", 4);
+  const dataSources = filterReviewLabelsForCluster(canonicalReviewLabels(papers.map((paper) => paper.data), "data"), cluster.label, "data", 4);
+  const findings = unique(papers.map((paper) => normalizeFieldForReview(paper.finding, "finding")).filter(isUseful)).slice(0, 4);
+  const gaps = unique(
+    [...papers.map((paper) => normalizeFieldForReview(paper.explicitGap, "gap")), ...papers.map((paper) => normalizeFieldForReview(paper.future, "future"))].filter(isUseful),
+  ).slice(0, 4);
+  const score = Math.min(100, papers.length * 12 + evidenceCount * 5 + theories.length * 5 + methods.length * 4 + gaps.length * 4);
+  return { ...cluster, papers, theories, methods, dataSources, findings, gaps, evidenceCount, score };
 }
 
 function assessGapMaturity(cluster: ThemeCluster): GapMaturity {
@@ -578,7 +1060,7 @@ function assessGapMaturity(cluster: ThemeCluster): GapMaturity {
 
   const reasons = [
     `${paperCount} 篇相关文献`,
-    `${evidenceCount} 条已保存证据`,
+    `${evidenceCount} 条可回溯证据线索`,
     theoryCount ? `${theoryCount} 条理论线索` : "理论线索不足",
     methodCount ? `${methodCount} 类方法线索` : "方法线索不足",
     findingCount ? `${findingCount} 条结论线索` : "结论线索不足",
@@ -665,7 +1147,7 @@ function evaluateCssciReviewGate(cluster: ThemeCluster, maturity: GapMaturity) {
     {
       name: "证据厚度",
       status: evidenceCount >= 8 && candidateEvidenceCount >= 4 ? "pass" : evidenceCount >= 3 || candidateEvidenceCount >= 2 ? "weak" : "fail",
-      finding: `已有 ${evidenceCount} 条保存证据，${candidateEvidenceCount} 条可定位证据候选。`,
+      finding: `已有 ${evidenceCount} 条可回溯证据线索，${candidateEvidenceCount} 条可定位候选；只有人工核对后才算正式证据。`,
       fix: "至少补摘要、方法、结果、结论四类原文摘录，重要判断要有两篇以上文献交叉支撑。",
     },
     {
@@ -691,7 +1173,10 @@ function evaluateCssciReviewGate(cluster: ThemeCluster, maturity: GapMaturity) {
   const passCount = checks.filter((check) => check.status === "pass").length;
   const weakCount = checks.filter((check) => check.status === "weak").length;
   const failCount = checks.filter((check) => check.status === "fail").length;
-  const score = Math.max(12, Math.min(94, passCount * 12 + weakCount * 6 - failCount * 8 + Math.round(maturity.score * 0.3)));
+  const rawScore = Math.max(12, Math.min(94, passCount * 12 + weakCount * 6 - failCount * 8 + Math.round(maturity.score * 0.3)));
+  // A gap cannot be more mature than its weakest evidence layer. This keeps the
+  // headline score and the detailed CSSCI gate from contradicting each other.
+  const score = Math.min(rawScore, maturity.score);
   const level: "ready" | "candidate" | "reading" = failCount === 0 && passCount >= 6 ? "ready" : failCount <= 2 && passCount + weakCount >= 6 ? "candidate" : "reading";
   const fatalRisks = checks.filter((check) => check.status === "fail").map((check) => `${check.name}未过关：${check.finding}`).slice(0, 4);
   const upgradeActions = checks
@@ -722,7 +1207,8 @@ function buildGapRisk(maturity: GapMaturity, gate: ReturnType<typeof evaluateCss
       : maturity.level === "medium"
         ? "可以作为候选方向，但还不能直接当作稳定学术空白。"
         : "已经具备综述主线雏形，但正式写作前仍需回原文核对页码、语境和引用格式。";
-  const gateRisk = gate.fatalRisks.length ? `审稿风险：${gate.fatalRisks.join("；")}。` : "主要风险在于证据边界、反例文献和适用场景仍需人工核对。";
+  const fatalRisks = gate.fatalRisks.map((item) => item.replace(/[。；;]+$/g, "")).filter(Boolean);
+  const gateRisk = fatalRisks.length ? `审稿风险：${fatalRisks.join("；")}。` : "主要风险在于证据边界、反例文献和适用场景仍需人工核对。";
   return `${base}${gateRisk}`;
 }
 
@@ -737,7 +1223,9 @@ function buildWritingDirections(clusters: ThemeCluster[], cards: PaperCard[], ga
       targetStyle: "CSSCI 中文综述型论文",
       coreMechanism: primary ? mechanismSentence(primary) : "先从高频主题中提炼核心机制。",
       empiricalPath: primary ? `围绕 ${primary.methods.join("、") || "现有方法"} 比较数据口径、识别策略和结论边界。` : "先补充方法和数据字段。",
-      novelty: gaps[0]?.title || "从本地文献库中提炼一个可检验的研究空白。",
+      novelty: gaps[0]
+        ? `潜在贡献在于围绕“${gaps[0].title}”系统比较机制、方法和边界条件，而不预设首创性。`
+        : "潜在贡献在于从本地文献库中提炼可检验问题，并明确证据边界。",
       neededPapers: primary?.papers.slice(0, 6).map((paper) => paper.title) || cards.slice(0, 6).map((paper) => paper.title),
       warning: "适合先写综述或开题报告，不要在没有原文证据时直接生成正式论文正文。",
     },
@@ -789,7 +1277,7 @@ function buildProposalBlueprint(
       theoreticalMechanism: theoryPool.length
         ? `可先以 ${theoryPool.join("、")} 为解释框架，围绕“${researchTopic || gap.cluster}”建立“理论机制-变量路径-边界条件”的分析链条。`
         : `理论机制仍需补强。建议先回到相关文献，查找作者如何解释“${gap.cluster}”与研究结果之间的关系。`,
-      hypotheses: buildProposalHypotheses(gap, researchTopic),
+      hypotheses: buildProposalHypotheses(gap, researchTopic, cards),
       dataAndMethod:
         gap.dataAndMethod ||
         (methodPool.length ? `可优先比较 ${methodPool.join("、")} 等方法的适配性，再根据数据可得性选择识别策略。` : "方法和数据尚不充分，需要补数据来源、样本范围和识别策略。"),
@@ -803,26 +1291,50 @@ function buildProposalBlueprint(
   });
 }
 
-function buildProposalHypotheses(gap: ReturnType<typeof buildResearchGaps>[number], researchTopic: string) {
-  const subject = researchTopic || gap.cluster || "该机制";
-  return [
-    `H1：${subject}可能对目标结果产生显著影响，但影响方向和强度取决于具体情境。`,
-    `H2：${subject}可能通过资源配置、能力提升、交易成本变化或制度环境改善等机制发挥作用。`,
-    `H3：不同地区、主体类型、数字化水平或服务供给条件可能导致异质性效应。`,
-  ];
+function buildProposalHypotheses(
+  gap: ReturnType<typeof buildResearchGaps>[number],
+  researchTopic: string,
+  cards: PaperCard[],
+) {
+  const relatedIds = new Set((gap.relatedPapers || []).map((paper) => paper.id));
+  const explicitHypotheses = unique(
+    cards
+      .filter((card) => relatedIds.has(card.id) && card.reviewed)
+      .map((card) => normalizeFieldForReview(card.hypothesis, "hypothesis"))
+      .filter(isUseful),
+  ).slice(0, 3);
+
+  const variables = unique(
+    cards
+      .filter((card) => relatedIds.has(card.id))
+      .flatMap((card) => splitReviewTerms(card.variables))
+      .filter((item) => item.length >= 2),
+  ).slice(0, 4);
+  return buildEvidenceBoundHypotheses({
+    formalParagraphReady: gap.formalParagraphReady,
+    scope: researchTopic || gap.cluster || gap.title,
+    explicitHypotheses,
+    variables,
+  });
 }
 
-function buildReviewSections(clusters: ThemeCluster[], cards: PaperCard[], gaps: ReturnType<typeof buildResearchGaps>, researchTopic: string) {
+function buildReviewSections(
+  clusters: ThemeCluster[],
+  cards: PaperCard[],
+  gaps: ReturnType<typeof buildResearchGaps>,
+  researchTopic: string,
+  crossPaperSynthesis: CrossPaperSynthesis,
+) {
   const main = clusters[0];
-  const allTheories = unique(clusters.flatMap((cluster) => cluster.theories)).slice(0, 8);
-  const allMethods = unique(clusters.flatMap((cluster) => cluster.methods)).slice(0, 8);
+  const allTheories = unique(clusters.flatMap((cluster) => cluster.theories)).slice(0, 3);
+  const allMethods = unique(clusters.flatMap((cluster) => cluster.methods)).slice(0, 4);
   const allFindings = unique(cards.map((card) => card.finding).filter(isUseful)).slice(0, 8);
   return [
     {
       title: "问题谱系：这批文献共同在回答什么",
       purpose: "把文献从单篇摘要提升为共同研究问题。",
       paragraph: researchTopic
-        ? `围绕“${researchTopic}”，当前文献主要集中在 ${clusters.slice(0, 4).map((cluster) => cluster.label).join("、")} 等方向。这说明你的文献库已经不是零散收藏，而是形成了可以讨论问题演化的主题群。`
+        ? `围绕“${researchTopic}”，当前文献主要集中在 ${clusters.slice(0, 4).map((cluster) => cluster.label).join("、")} 等方向。下一步应比较这些主题在理论解释、识别方法和结论边界上的联系，而不能仅凭文献数量形成领域判断。`
         : `当前文献主要集中在 ${clusters.slice(0, 4).map((cluster) => cluster.label).join("、")} 等方向。建议先选择一个最重要的主题作为综述主线，其余主题作为机制、情境或政策含义展开。`,
       evidence: main ? main.papers.slice(0, 4).map((paper) => `${paper.title}（${paper.year}）`) : [],
       gap: main ? `目前 ${main.label} 的文献数量较多，但仍需要区分“事实描述、机制解释、因果识别、政策启示”四类贡献。` : "文献主题尚未形成稳定聚类。",
@@ -851,10 +1363,14 @@ function buildReviewSections(clusters: ThemeCluster[], cards: PaperCard[], gaps:
     {
       title: "结论与争议：哪些发现可以写，哪些只能候选",
       purpose: "区分可写结论、候选结论和待核验判断。",
-      paragraph: buildFindingsSectionParagraph(clusters, cards, allFindings),
-      evidence: cards.filter((card) => card.evidenceCount > 0).slice(0, 6).map((card) => `${card.title}：${card.evidenceCount} 条证据`),
-      gap: "没有原文证据的发现只能作为阅读任务，不适合进入正式综述段落。",
-      nextAction: "为每个想写入的判断至少补一条原文摘录；重要结论最好有多篇文献交叉支撑。",
+      paragraph: buildFindingsSectionParagraph(clusters, cards, allFindings, crossPaperSynthesis),
+      evidence: crossPaperSynthesis.confirmed.length
+        ? crossPaperSynthesis.confirmed.flatMap((item) => item.evidence.slice(0, 3).map((source) => `${source.paperTitle}（${source.year}，${source.pageNumber ? `第 ${source.pageNumber} 页` : "页码待核"}）`)).slice(0, 8)
+        : cards.filter((card) => card.evidenceCount > 0).slice(0, 6).map((card) => `${card.title}：${card.evidenceCount} 条可回溯证据线索`),
+      gap: crossPaperSynthesis.confirmed.length
+        ? crossPaperSynthesis.confirmed.map((item) => item.boundary).slice(0, 2).join("；")
+        : "没有经过用户确认的跨文献判断时，单篇发现只能作为阅读任务，不适合写成领域共识。",
+      nextAction: crossPaperSynthesis.nextAction,
     },
     {
       title: "研究空白与未来方向：从综述走向选题",
@@ -869,14 +1385,29 @@ function buildReviewSections(clusters: ThemeCluster[], cards: PaperCard[], gaps:
   ];
 }
 
-function buildFindingsSectionParagraph(clusters: ThemeCluster[], cards: PaperCard[], allFindings: string[]) {
+function buildFindingsSectionParagraph(
+  clusters: ThemeCluster[],
+  cards: PaperCard[],
+  allFindings: string[],
+  crossPaperSynthesis: CrossPaperSynthesis,
+) {
+  if (crossPaperSynthesis.confirmed.length) {
+    return crossPaperSynthesis.confirmed
+      .slice(0, 2)
+      .map((item) => item.paragraph)
+      .filter(Boolean)
+      .join("\n\n");
+  }
+  if (crossPaperSynthesis.pending.length) {
+    return `系统找到了 ${crossPaperSynthesis.pending.length} 条由两篇以上文献支撑的候选判断，但它们还没有经过用户确认，因此本节暂不生成“已有研究普遍认为”式正文。下一步应先核对判断、原文、来源和页码，再决定是否写入综述。`;
+  }
   const evidenceBacked = cards.filter((card) => card.evidenceCount > 0).length;
   const reviewed = cards.filter((card) => card.reviewed).length;
   if (!allFindings.length) {
     return "当前可靠发现不足。系统不应该为了显得完整而编造结论，应先回原文保存结果段、结论段或关键表格说明。";
   }
   const topLabels = clusters.slice(0, 3).map((cluster) => cluster.label).filter(Boolean);
-  const base = `当前库中已有 ${allFindings.length} 条结论线索，其中 ${evidenceBacked} 篇文献带有原文证据，${reviewed} 篇达到复核状态。`;
+  const base = `当前库中已有 ${allFindings.length} 条结论线索，其中 ${evidenceBacked} 篇文献带有可回溯证据线索，${reviewed} 篇达到人工复核状态。`;
   const topicText = topLabels.length ? `这些发现主要分布在 ${topLabels.join("、")} 等主题上。` : "";
   const boundary = reviewed < Math.max(3, Math.round(cards.length * 0.2))
     ? "由于人工确认比例仍低，现阶段更适合把它们当作“候选共识”和“待验证争议”，不要直接写成领域定论。"
@@ -884,7 +1415,13 @@ function buildFindingsSectionParagraph(clusters: ThemeCluster[], cards: PaperCar
   return `${base}${topicText}${boundary}写作时应优先把发现整理成“共同结论—相反证据—适用边界”的结构，而不是逐条复述单篇文章。`;
 }
 
-function buildReadiness(cards: PaperCard[], clusters: ThemeCluster[], gaps: ReturnType<typeof buildResearchGaps>) {
+function buildReadiness(
+  cards: PaperCard[],
+  clusters: ThemeCluster[],
+  gaps: ReturnType<typeof buildResearchGaps>,
+  verificationPlan: ReturnType<typeof buildCoreVerificationPlan>,
+  crossPaperSynthesis: CrossPaperSynthesis,
+) {
   const strongPapers = cards.filter((card) => card.score >= 82 && card.evidenceCount > 0).length;
   const usableClusters = clusters.filter((cluster) => cluster.papers.length >= 2 && cluster.evidenceCount > 0).length;
   const weakText = cards.filter((card) => card.textQuality === "weak").length;
@@ -892,38 +1429,78 @@ function buildReadiness(cards: PaperCard[], clusters: ThemeCluster[], gaps: Retu
   const excellentPapers = cards.filter((card) => card.excellent).length;
   const reviewedRatio = cards.length ? reviewedPapers / cards.length : 0;
   const excellentRatio = cards.length ? excellentPapers / cards.length : 0;
-  const rawScore = Math.max(20, strongPapers * 5 + usableClusters * 12 + gaps.length * 8 + Math.min(cards.length, 30) - weakText * 4);
-  const reviewCap = cards.length === 0 ? 45 : reviewedRatio < 0.1 ? 82 : reviewedRatio < 0.35 ? 88 : reviewedRatio < 0.7 ? 93 : 98;
-  const excellentCap = cards.length === 0 ? 45 : excellentRatio < 0.1 ? 84 : excellentRatio < 0.3 ? 90 : excellentRatio < 0.6 ? 94 : 98;
-  const score = Math.max(20, Math.min(98, rawScore, reviewCap, excellentCap));
-  const canDraft = score >= 92 && reviewedRatio >= 0.7;
-  const tone = canDraft ? "green" : score >= 58 ? "amber" : "red";
+  const evidenceBackedRatio = cards.length ? cards.filter((card) => card.evidenceCount > 0).length / cards.length : 0;
+  const frameworkScore = Math.max(20, Math.min(98, strongPapers * 5 + usableClusters * 12 + gaps.length * 8 + Math.min(cards.length, 30) - weakText * 4));
+  const usableGapRatio = gaps.length ? gaps.filter((gap) => gap.evidenceLevel === "high" || gap.evidenceLevel === "medium").length / gaps.length : 0;
+  const coreReadyRatio = verificationPlan.targetCount ? verificationPlan.systemReadyCount / verificationPlan.targetCount : 0;
+  const coreReviewedRatio = verificationPlan.targetCount ? verificationPlan.completedCount / verificationPlan.targetCount : 0;
+  const crossPaperVerificationScore = Math.min(100, Math.round((crossPaperSynthesis.confirmedCount / 3) * 100));
+  const systemSynthesisScore = Math.round(
+    Math.max(
+      12,
+      Math.min(98, frameworkScore * 0.48 + evidenceBackedRatio * 18 + coreReadyRatio * 18 + usableGapRatio * 14),
+    ),
+  );
+  const humanVerificationScore = Math.round(
+    Math.max(
+      0,
+      Math.min(
+        100,
+        coreReviewedRatio * 55 + Math.min(reviewedPapers, 5) / 5 * 8 + excellentRatio * 7 + crossPaperVerificationScore * 0.3,
+      ),
+    ),
+  );
+  let verifiedWritingScore = Math.round(systemSynthesisScore * 0.42 + humanVerificationScore * 0.38 + crossPaperVerificationScore * 0.2);
+  if (!crossPaperSynthesis.confirmedCount) verifiedWritingScore = Math.min(verifiedWritingScore, crossPaperSynthesis.pendingCount ? 52 : 45);
+  else if (crossPaperSynthesis.confirmedCount < 2) verifiedWritingScore = Math.min(verifiedWritingScore, 72);
+  if (verificationPlan.completedCount < Math.min(3, verificationPlan.targetCount)) verifiedWritingScore = Math.min(verifiedWritingScore, 68);
+  else if (coreReviewedRatio < 0.5) verifiedWritingScore = Math.min(verifiedWritingScore, 82);
+  else if (verificationPlan.completedCount < verificationPlan.requiredForDraft) verifiedWritingScore = Math.min(verifiedWritingScore, 90);
+  verifiedWritingScore = Math.max(12, Math.min(98, verifiedWritingScore));
+  const score = verifiedWritingScore;
+  const canDraft = score >= 92 && verificationPlan.completedCount >= verificationPlan.requiredForDraft && crossPaperSynthesis.confirmedCount >= 3;
+  const tone = canDraft ? "green" : score >= 55 ? "amber" : "red";
   const label =
     canDraft
       ? "可以写高质量综述初稿"
-      : score >= 82
-        ? "可搭综述框架，需精读确认"
-        : score >= 58
+      : frameworkScore >= 82 && !crossPaperSynthesis.confirmedCount
+        ? "框架已成，跨文献共识待确认"
+        : frameworkScore >= 82
+          ? "框架已成，核心文献待核验"
+        : frameworkScore >= 58
           ? "可以搭框架，需补证据"
           : "先补基础信息和证据";
   const summary =
     canDraft
-      ? `已形成 ${usableClusters} 个可讨论主题簇、${strongPapers} 篇证据较稳的文献和 ${gaps.length} 个研究空白线索；其中 ${reviewedPapers} 篇已经人工精读确认，可以进入综述草稿阶段。`
-      : score >= 82
-        ? `系统已整理出 ${usableClusters} 个主题簇和 ${gaps.length} 个研究空白线索，但只有 ${reviewedPapers}/${cards.length} 篇经过人工精读确认。现在适合选方向和搭框架，正式写作前必须回到原文补证据。`
-      : score >= 58
+      ? `系统已形成 ${usableClusters} 个主题簇和 ${gaps.length} 个研究空白线索；${verificationPlan.completedCount}/${verificationPlan.targetCount} 篇核心文献已经人工核验，可以进入综述草稿阶段。`
+      : frameworkScore >= 82
+        ? `系统综合 ${systemSynthesisScore}/100，正文准备 ${verifiedWritingScore}/100。已确认 ${crossPaperSynthesis.confirmedCount} 条跨文献判断，另有 ${crossPaperSynthesis.pendingCount} 条待核验；核心文献完成 ${verificationPlan.completedCount}/${verificationPlan.targetCount} 篇核验。`
+        : frameworkScore >= 58
         ? `已有主题基础，但证据、方法或理论字段仍不均衡，且人工确认不足。建议先用本结果选方向，再回到阅读页补证据。`
         : `当前材料更适合做阅读清单，不适合直接写综述。请先修复 OCR、元数据和关键内容卡片。`;
   return {
     score,
+    frameworkScore,
+    systemSynthesisScore,
+    humanVerificationScore,
+    crossPaperVerificationScore,
+    confirmedCrossPaperCount: crossPaperSynthesis.confirmedCount,
+    pendingCrossPaperCount: crossPaperSynthesis.pendingCount,
+    verifiedParagraphCount: crossPaperSynthesis.verifiedParagraphCount,
+    verifiedWritingScore,
+    reviewedPapers,
+    reviewedRatio,
+    coreReviewedRatio,
     tone,
     label,
     summary,
     nextAction:
       canDraft
         ? "选择一个研究空白，复制综述草稿后按原文逐条核对。"
-        : score >= 82
-          ? "先挑 5-10 篇核心文献完成精读确认，再把高证据空白发展成综述段落。"
+        : crossPaperSynthesis.pendingCount
+          ? crossPaperSynthesis.nextAction
+          : frameworkScore >= 82
+            ? verificationPlan.nextAction
       : "先补证据、方法和理论，再重新生成。",
   };
 }
@@ -1045,9 +1622,9 @@ function buildDraft(
   directions: ReturnType<typeof buildWritingDirections>,
   cards: PaperCard[],
 ) {
-  const writableGaps = gaps.filter((gap) => gap.evidenceLevel === "high");
-  const candidateGaps = gaps.filter((gap) => gap.evidenceLevel === "medium");
-  const readingTasks = gaps.filter((gap) => gap.evidenceLevel === "low");
+  const writableGaps = gaps.filter((gap) => gap.formalParagraphReady);
+  const candidateGaps = gaps.filter((gap) => !gap.formalParagraphReady && gap.evidenceLevel !== "low");
+  const readingTasks = gaps.filter((gap) => !gap.formalParagraphReady && gap.evidenceLevel === "low");
   const sourceList = cards
     .slice(0, 12)
     .map((card, index) => `${index + 1}. ${card.title}（${card.year}，${card.journal}）`)
@@ -1058,7 +1635,8 @@ function buildDraft(
       `成熟度：${gap.maturityLabel || evidenceLevelText(gap.evidenceLevel)}${typeof gap.maturityScore === "number" ? `（${gap.maturityScore}/100）` : ""}`,
       `能不能写：${gap.writability}`,
       `为什么是空白：${gap.whyGap}`,
-      gap.writableParagraph ? `可用草稿/核验任务：${gap.writableParagraph}` : "",
+      gap.writableParagraph ? `${gap.formalParagraphReady ? "已确认段落" : "核验任务"}：${gap.writableParagraph}` : "",
+      gap.paragraphBoundary ? `成文边界：${gap.paragraphBoundary}` : "",
       `可转化问题：${gap.suggestedQuestion}`,
       `可行设计：${gap.feasibleDesign}`,
       `下一步：${gap.verificationAction}`,
@@ -1117,7 +1695,420 @@ function buildQualityWarnings(cards: PaperCard[], clusters: ThemeCluster[]) {
   return warnings;
 }
 
-async function enhanceWithRealAi(input: { localPackage: TopJournalPackage; cards: PaperCard[]; clusters: ThemeCluster[]; researchTopic: string }) {
+type ReviewSynthesisBundle = {
+  id: string;
+  label: string;
+  evidence: EvidenceCandidate[];
+};
+
+type AiCrossPaperSuggestionResponse = {
+  items?: Array<{
+    bundleId?: string;
+    title?: string;
+    judgement?: string;
+    comparison?: string;
+    boundary?: string;
+    evidence?: Array<{
+      ref?: number;
+      explanation?: string;
+      role?: "support" | "boundary" | "counter" | "exclude";
+      reason?: string;
+      confidence?: number;
+    }>;
+  }>;
+  reason?: string;
+};
+
+type AiEvidenceRoleSuggestionResponse = {
+  items?: Array<{
+    claimId?: string;
+    evidence?: Array<{
+      sourceId?: string;
+      role?: "support" | "boundary" | "counter" | "exclude";
+      reason?: string;
+      confidence?: number;
+    }>;
+  }>;
+  reason?: string;
+};
+
+type ReviewEvidenceRoleSource = {
+  kind: "evidence" | "claim_link";
+  databaseId: string;
+  sourceId: string;
+  paperId: string;
+  paperTitle: string;
+  originalText: string;
+  explanation: string;
+  marker: string;
+  storageMarker: string;
+};
+
+async function ensureReviewEvidenceRoleSuggestions(input: { reviewClaims: ReviewClaim[] }) {
+  const candidates = input.reviewClaims
+    .filter((claim) => !hasExactTag(claim.tags, "用户确认"))
+    .map((claim) => {
+      const rawSources: ReviewEvidenceRoleSource[] = [
+        ...(claim.evidences || []).map((source) => ({
+          kind: "evidence" as const,
+          databaseId: source.id,
+          sourceId: `evidence:${source.id}`,
+          paperId: source.paper.id,
+          paperTitle: source.paper.title,
+          originalText: source.originalText,
+          explanation: source.explanationZh || "",
+          marker: `${source.tags || ""}；${source.credibilityNote || ""}`,
+          storageMarker: source.tags || "",
+        })),
+        ...(claim.evidenceLinks || []).map((source) => ({
+          kind: "claim_link" as const,
+          databaseId: source.id,
+          sourceId: `claim_link:${source.id}`,
+          paperId: source.paper.id,
+          paperTitle: source.paper.title,
+          originalText: source.originalText,
+          explanation: source.chineseExplanation || "",
+          marker: source.relevanceNote || "",
+          storageMarker: source.relevanceNote || "",
+        })),
+      ];
+      const uniqueSources = Array.from(
+        rawSources.reduce((map, source) => {
+          const key = `${source.paperId}:${clean(source.originalText, "", 260).toLowerCase()}`;
+          if (!map.has(key)) map.set(key, source);
+          return map;
+        }, new Map<string, ReviewEvidenceRoleSource>()).values(),
+      ).slice(0, 8);
+      const paperCount = new Set(uniqueSources.map((source) => source.paperId)).size;
+      const missingSources = uniqueSources.filter(
+        (source) => extractAiEvidenceSuggestion(source.marker).decision === "unreviewed",
+      );
+      return paperCount >= 2 && uniqueSources.length >= 2 && missingSources.length
+        ? { claim, sources: missingSources }
+        : null;
+    })
+    .filter((item): item is NonNullable<typeof item> => Boolean(item))
+    .slice(0, 6);
+
+  if (!candidates.length) return { updated: 0, note: "" };
+  const real = await runAiJson<AiEvidenceRoleSuggestionResponse>({
+    task: "review_evidence_role_suggestions",
+    system: [
+      "你是一名严格的中文社会科学证据审查员。",
+      "只判断给出的原文在当前跨文献学术判断中承担什么作用，不得改写原文、补充事实或代替用户确认。",
+      "support=原文直接报告与主判断一致的结果；boundary=只说明适用对象、样本、方法或情境边界；counter=报告相反或不一致结果；exclude=只是背景、方法说明或与判断无关。",
+      "每条必须给出具体理由和 0-100 置信度。只输出合法 JSON。",
+    ].join("\n"),
+    prompt: [
+      "请输出 JSON：",
+      '{"items":[{"claimId":"观点编号","evidence":[{"sourceId":"证据编号","role":"support|boundary|counter|exclude","reason":"判断依据","confidence":85}]}],"reason":"无法判断时说明原因"}',
+      "不得把所有证据机械标为支持；没有直接结果时应选择限定或排除。AI 预判只是复核起点，不会自动进入正式综述。",
+      JSON.stringify(candidates.map(({ claim, sources }) => ({
+        claimId: claim.id,
+        title: claim.title,
+        statement: claim.statement,
+        explanation: claim.explanation,
+        evidence: sources.map((source) => ({
+          sourceId: source.sourceId,
+          paperId: source.paperId,
+          paperTitle: source.paperTitle,
+          originalText: clean(source.originalText, "", 1200),
+          currentExplanation: clean(source.explanation, "", 360),
+        })),
+      }))),
+    ].join("\n\n"),
+    maxTokens: 2600,
+    temperature: 0.1,
+  });
+  if (!real.ok) {
+    return { updated: 0, note: `证据作用预判暂未完成：${summarizeAiEnhancementFailure(real.error)}` };
+  }
+
+  const candidateById = new Map(candidates.map((item) => [item.claim.id, item]));
+  const operations = [];
+  for (const item of Array.isArray(real.data.items) ? real.data.items : []) {
+    const candidate = candidateById.get(clean(item.claimId, "", 80));
+    if (!candidate) continue;
+    const sourceById = new Map(candidate.sources.map((source) => [source.sourceId, source]));
+    for (const entry of Array.isArray(item.evidence) ? item.evidence : []) {
+      const source = sourceById.get(clean(entry.sourceId, "", 100));
+      const decision = normalizeEvidenceDecision(entry.role);
+      const reason = clean(entry.reason, "", 220);
+      const confidenceValue = Number(entry.confidence);
+      if (!source || decision === "unreviewed" || reason.length < 8 || !Number.isFinite(confidenceValue)) continue;
+      const marker = applyAiEvidenceSuggestionMarker(source.storageMarker, {
+        decision,
+        reason,
+        confidence: Math.max(0, Math.min(100, Math.round(confidenceValue))),
+      });
+      operations.push(
+        source.kind === "evidence"
+          ? prisma.evidence.update({ where: { id: source.databaseId }, data: { tags: marker || null } })
+          : prisma.evidenceLink.update({ where: { id: source.databaseId }, data: { relevanceNote: marker || null } }),
+      );
+    }
+  }
+  if (!operations.length) {
+    const reason = clean(real.data.reason, "AI 没有返回可写入的证据作用预判。", 180);
+    return { updated: 0, note: `证据作用预判暂未完成：${reason}` };
+  }
+  await prisma.$transaction(operations);
+  return { updated: operations.length, note: `已为 ${operations.length} 条旧证据补充 AI 作用建议，等待逐条复核。` };
+}
+
+async function ensureReviewCrossPaperSuggestions(input: {
+  userId: string;
+  workspaceId: string | null;
+  cards: PaperCard[];
+  clusters: ThemeCluster[];
+  researchTopic: string;
+}) {
+  const bundles = buildReviewSynthesisBundles(input.clusters);
+  if (!bundles.length) {
+    return {
+      created: 0,
+      updated: 0,
+      note: "AI 未生成跨文献建议：当前没有找到至少两篇独立文献的可解释结果证据。请先在阅读页确认结果句或保存摘录。",
+    };
+  }
+
+  const indexedEvidence = bundles.flatMap((bundle) => bundle.evidence.map((source) => ({ bundleId: bundle.id, source })));
+  const refByCandidateId = new Map(indexedEvidence.map((entry, index) => [entry.source.id, index + 1]));
+  const real = await runAiJson<AiCrossPaperSuggestionResponse>({
+    task: "review_cross_paper_suggestions",
+    system: [
+      "你是一名严格的中文社会科学文献综述导师。",
+      "只能比较用户给出的原文证据，不得补写未提供的文献、数字、因果关系或页码。",
+      "输出的是等待用户核验的跨文献学术判断，不是领域共识，也不是论文定稿。",
+      "每条判断必须引用至少两篇不同文献，先概括共同点或差异，再说明证据边界。",
+      "如果一篇文献报告了结果、另一篇只说明研究设计，必须分开写成‘已有结果’和‘方向待核’，不得用‘不仅……还……’把它们包装成共同结论。",
+      "原文没有报告效应方向时，不得推断显著、促进、抑制、提高或降低。",
+      "不要复制原文；把原文证据、学术判断和中文解释分开。只输出合法 JSON。",
+      "还要逐条预判每条证据的作用：support=直接支撑主判断，boundary=只限定样本、情境或方法边界，counter=报告相反或不一致结果，exclude=只是背景、方法描述或与当前判断无关。",
+      "证据作用只是 AI 建议，必须给出具体理由和 0-100 的置信度，供用户复核。",
+    ].join("\n"),
+    prompt: [
+      `研究方向：${input.researchTopic || "由所选文献决定"}`,
+      "请输出 JSON：",
+      '{"items":[{"bundleId":"主题簇编号","title":"不含候选/待确认字样的短标题","judgement":"30-180字的跨文献学术判断","comparison":"不同文献的共同点、差异或条件","boundary":"样本、方法、对象或证据不足边界","evidence":[{"ref":1,"explanation":"这条原文与主判断的具体关系","role":"support|boundary|counter|exclude","reason":"为什么判断为这一作用，必须指出原文中的结果、对象、方法或边界","confidence":86}]}],"reason":"无法形成时说明原因"}',
+      "硬性要求：每个 item 的 evidence 至少包含两个来自不同 paperId 的 support；其余 ref 可以是 boundary、counter 或 exclude。explanation 和 reason 必须逐条具体解释，不能写成‘相关’‘可作为证据’等模板话。最多生成 4 条。",
+      "证据层级要求：结果证据、方法/研究设计、背景描述必须区分。若只有研究设计而没有结果，judgement 要明确写‘结果方向待核’，不能形成方向性效应判断。",
+      JSON.stringify(bundles.map((bundle) => ({
+        bundleId: bundle.id,
+        label: bundle.label,
+        evidence: bundle.evidence.map((source) => ({
+          ref: refByCandidateId.get(source.id),
+          paperId: source.paperId,
+          paperTitle: source.paperTitle,
+          originalText: source.text,
+          sourceSection: source.sourceSection || "位置待核",
+        })),
+      }))),
+    ].join("\n\n"),
+    maxTokens: 2600,
+    temperature: 0.15,
+  });
+
+  if (!real.ok) {
+    return {
+      created: 0,
+      updated: 0,
+      note: `AI 未生成跨文献建议：${summarizeAiEnhancementFailure(real.error)}`,
+    };
+  }
+
+  let created = 0;
+  let updated = 0;
+  const provider = `${real.provider}:${real.model}`;
+  for (const item of Array.isArray(real.data.items) ? real.data.items.slice(0, 4) : []) {
+    const bundle = bundles.find((entry) => entry.id === clean(item.bundleId, "", 80));
+    if (!bundle) continue;
+    const judgement = cleanAcademic(item.judgement, "", 220, "paragraph");
+    if (!isUsableCrossPaperJudgement(judgement, bundle.evidence)) continue;
+    const requestedRefs = new Map(
+      (Array.isArray(item.evidence) ? item.evidence : [])
+        .map((entry) => {
+          const decision = normalizeEvidenceDecision(entry.role);
+          const confidenceValue = Number(entry.confidence);
+          return [
+            Number(entry.ref || 0),
+            {
+              explanation: clean(entry.explanation, "", 260),
+              decision,
+              reason: clean(entry.reason || entry.explanation, "", 220),
+              confidence: Number.isFinite(confidenceValue)
+                ? Math.max(0, Math.min(100, Math.round(confidenceValue)))
+                : null,
+            },
+          ] as const;
+        })
+        .filter(([ref, suggestion]) =>
+          ref > 0 &&
+          suggestion.decision !== "unreviewed" &&
+          suggestion.explanation.length >= 12 &&
+          suggestion.reason.length >= 8,
+        ),
+    );
+    const supportedEvidence = bundle.evidence
+      .map((source) => ({
+        source,
+        ref: refByCandidateId.get(source.id) || 0,
+        suggestion: requestedRefs.get(refByCandidateId.get(source.id) || 0),
+      }))
+      .filter((entry): entry is typeof entry & { suggestion: NonNullable<typeof entry.suggestion> } =>
+        Boolean(entry.suggestion) &&
+        assessEvidenceSupportQuality({ originalText: entry.source.text, explanation: entry.suggestion?.explanation }).ok,
+      );
+    const aiSupportPaperIds = new Set(
+      supportedEvidence
+        .filter((entry) => entry.suggestion.decision === "support")
+        .map((entry) => entry.source.paperId),
+    );
+    if (aiSupportPaperIds.size < 2) continue;
+
+    const aiTitle = clean(item.title, `${bundle.label}的跨文献判断`, 90)
+      .replace(/^(候选观点|待确认观点|候选判断|待判断)[：:]?\s*/, "");
+    const title = aiTitle.includes(bundle.label) ? aiTitle : `${bundle.label}：${aiTitle}`;
+    const comparison = cleanAcademic(item.comparison, "所选文献从不同研究对象或方法提供了相互参照的证据。", 360, "paragraph");
+    const boundary = cleanAcademic(item.boundary, "当前只代表所选本地文献，样本、方法和页码仍需逐条核对。", 360, "paragraph");
+    const tags = `综述自动生成,AI跨文献综合,逐条语义核验v2,逐条解释v3,待用户确认,需核页码,${provider}`;
+    const existing = await prisma.claim.findFirst({
+      where: { userId: input.userId, topic: bundle.label, tags: { contains: "综述自动生成" } },
+      orderBy: { updatedAt: "desc" },
+    });
+    if (existing && hasExactTag(existing.tags, "用户确认")) continue;
+
+    const evidenceLinks = supportedEvidence.map(({ source, suggestion }) => ({
+      paperId: source.paperId,
+      excerptId: source.id.startsWith("excerpt:") ? source.id.slice("excerpt:".length) : null,
+      originalText: source.text,
+      chineseExplanation: suggestion.explanation,
+      paperPosition: source.writingUse || "文献综述",
+      relevanceNote: applyAiEvidenceSuggestionMarker(
+        `用于核验“${title}”；当前仍是 AI 待确认判断。`,
+        suggestion,
+      ),
+    }));
+    const evidences = supportedEvidence.map(({ source, suggestion }) => ({
+      paperId: source.paperId,
+      excerptId: source.id.startsWith("excerpt:") ? source.id.slice("excerpt:".length) : null,
+      userId: input.userId,
+      workspaceId: input.workspaceId,
+      originalText: source.text,
+      explanationZh: suggestion.explanation,
+      pageNumber: source.pageNumber ?? null,
+      writingUse: source.writingUse || "文献综述",
+      credibilityNote: applyAiEvidenceSuggestionMarker(
+        "由所选文献的可定位原文生成，需人工核对页码、研究对象和方法边界。",
+        suggestion,
+      ),
+      tags: applyAiEvidenceSuggestionMarker(
+        "综述自动生成,逐条语义核验v2,逐条解释v3,待用户确认,需核页码",
+        suggestion,
+      ),
+      relationToTopic: judgement,
+    }));
+
+    if (existing) {
+      await prisma.$transaction(async (tx) => {
+        await tx.evidence.deleteMany({ where: { claimId: existing.id } });
+        await tx.evidenceLink.deleteMany({ where: { claimId: existing.id } });
+        await tx.claim.update({
+          where: { id: existing.id },
+          data: {
+            title,
+            statement: judgement,
+            explanation: `${comparison}\n证据边界：${boundary}\n生成方式：${provider} 只比较所选文献中的原文证据。`,
+            applicableSection: "文献综述",
+            tags,
+            evidenceLinks: { create: evidenceLinks },
+            evidences: { create: evidences },
+          },
+        });
+      });
+      updated += 1;
+    } else {
+      await prisma.claim.create({
+        data: {
+          userId: input.userId,
+          workspaceId: input.workspaceId,
+          title,
+          topic: bundle.label,
+          statement: judgement,
+          explanation: `${comparison}\n证据边界：${boundary}\n生成方式：${provider} 只比较所选文献中的原文证据。`,
+          applicableSection: "文献综述",
+          tags,
+          evidenceLinks: { create: evidenceLinks },
+          evidences: { create: evidences },
+        },
+      });
+      created += 1;
+    }
+  }
+
+  const reason = clean(real.data.reason, "", 220);
+  return {
+    created,
+    updated,
+    note: created || updated
+      ? `AI 已基于所选文献生成 ${created + updated} 条跨文献候选判断；它们需要用户逐条核验后才会进入正式综述段落。`
+      : `AI 没有形成可核验的跨文献建议：${reason || "返回内容未同时满足两篇独立文献、逐条解释和证据边界要求。"}`,
+  };
+}
+
+function buildReviewSynthesisBundles(clusters: ThemeCluster[]): ReviewSynthesisBundle[] {
+  return clusters
+    .map((cluster, index) => {
+      const byPaper = new Map<string, EvidenceCandidate>();
+      for (const card of cluster.papers) {
+        const source = [...card.evidenceCandidates].sort((left, right) => synthesisEvidenceScore(right) - synthesisEvidenceScore(left))[0];
+        if (source) byPaper.set(card.id, source);
+      }
+      return {
+        id: `cluster-${index + 1}`,
+        label: cluster.label,
+        evidence: Array.from(byPaper.values()).slice(0, 5),
+      };
+    })
+    .filter((bundle) => new Set(bundle.evidence.map((source) => source.paperId)).size >= 2)
+    .sort((left, right) => right.evidence.length - left.evidence.length)
+    .slice(0, 3);
+}
+
+function synthesisEvidenceScore(candidate: EvidenceCandidate) {
+  const source = `${candidate.id} ${candidate.sourceSection || ""} ${candidate.writingUse || ""}`;
+  return (
+    (/key_info:.*:mainFindings/.test(source) ? 70 : 0) +
+    (/(结果|结论|摘要|findings?|results?|conclusion)/i.test(source) ? 35 : 0) +
+    (candidate.pageNumber ? 8 : 0) +
+    Math.min(20, scoreAcademicSignal(candidate.text))
+  );
+}
+
+function isUsableCrossPaperJudgement(judgement: string, evidence: EvidenceCandidate[]) {
+  if (judgement.length < 24 || judgement.length > 220) return false;
+  if (!/[\u4e00-\u9fa5]/.test(judgement)) return false;
+  if (/^(候选观点|待确认观点|根据文献|这些文献|相关研究)/.test(judgement)) return false;
+  const normalized = normalizeCrossPaperText(judgement);
+  if (normalized.length < 16) return false;
+  return !evidence.some((source) => {
+    const original = normalizeCrossPaperText(source.text);
+    return original.includes(normalized) || normalized.includes(original.slice(0, Math.min(original.length, 80)));
+  });
+}
+
+function normalizeCrossPaperText(value: string) {
+  return clean(value, "", 520).toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
+}
+
+async function enhanceWithRealAi(input: {
+  localPackage: TopJournalPackage;
+  cards: PaperCard[];
+  clusters: ThemeCluster[];
+  researchTopic: string;
+  userId: string;
+  workspaceId: string | null;
+}) {
   const prompt = buildAiReviewPrompt(input);
   const real = await runAiJson<AiReviewResponse>({
     task: "top_journal_literature_review",
@@ -1132,11 +2123,16 @@ async function enhanceWithRealAi(input: { localPackage: TopJournalPackage; cards
     prompt,
     maxTokens: 6000,
     temperature: 0.25,
+    trace: {
+      userId: input.userId,
+      workspaceId: input.workspaceId,
+      inputItems: input.cards.length,
+    },
   });
 
   if (!real.ok) {
     const userMessage = summarizeAiEnhancementFailure(real.error);
-    return {
+    const fallbackPackage: TopJournalPackage = {
       ...input.localPackage,
       meta: {
         ...input.localPackage.meta,
@@ -1144,6 +2140,8 @@ async function enhanceWithRealAi(input: { localPackage: TopJournalPackage; cards
       },
       qualityWarnings: [...input.localPackage.qualityWarnings, userMessage],
     };
+    fallbackPackage.overallGate = buildUnifiedReviewGate(fallbackPackage);
+    return fallbackPackage;
   }
 
   return mergeAiPackage(input.localPackage, real.data, `${real.provider}:${real.model}`, input.cards, input.clusters, input.researchTopic);
@@ -1163,45 +2161,7 @@ function summarizeAiEnhancementFailure(error: string) {
 }
 
 function buildAiReviewPrompt(input: { localPackage: TopJournalPackage; cards: PaperCard[]; clusters: ThemeCluster[]; researchTopic: string }) {
-  const cards = input.cards
-    .slice()
-    .sort((a, b) => b.evidenceCount - a.evidenceCount || b.score - a.score)
-    .slice(0, 32)
-    .map((card) => ({
-    title: card.title,
-    authors: card.authors,
-    year: card.year,
-    journal: card.journal,
-    topic: card.topic,
-    theory: card.theory,
-    method: card.method,
-    data: card.data,
-    variables: card.variables,
-    finding: card.finding,
-    contribution: card.contribution,
-    limitation: card.limitation,
-    explicitGap: card.explicitGap,
-    future: card.future,
-    evidenceCount: card.evidenceCount,
-    qualityScore: card.score,
-    evidenceSnippets: card.evidenceCandidates.slice(0, 3).map((candidate) => ({
-      text: candidate.text,
-      explanation: candidate.explanation,
-      writingUse: candidate.writingUse,
-      pageNumber: candidate.pageNumber,
-    })),
-    }));
-  const clusters = input.clusters.slice(0, 8).map((cluster) => ({
-    label: cluster.label,
-    paperCount: cluster.papers.length,
-    evidenceCount: cluster.evidenceCount,
-    theories: cluster.theories,
-    methods: cluster.methods,
-    dataSources: cluster.dataSources,
-    findings: cluster.findings,
-    gaps: cluster.gaps,
-    representativePapers: cluster.papers.slice(0, 8).map((paper) => `${paper.title}（${paper.year}）`),
-  }));
+  const context = buildReviewAiContext(input);
 
   return [
     `研究方向：${input.researchTopic || "用户未填写，请从文献主题中提炼主线。"}`,
@@ -1225,40 +2185,63 @@ function buildAiReviewPrompt(input: { localPackage: TopJournalPackage; cards: Pa
     "7. 如果证据不足，请明确说证据不足，不要强行写成确定结论。",
     "8. evidence 和 neededPapers 只能直接复制下方文献卡中的题名，不要写作者-年份，不要编造文献。",
     "9. 每个数组字段最多 3 项。",
-    "10. 不输出 Markdown 代码块，不输出 JSON 之外的任何解释。必须以 { 开始，以 } 结束。",
+    "10. 本地规则初稿中的 cssciReviewGate.level 不是 ready，或 evidenceLevel 是 low 时：whyGap 必须写成候选判断；writableParagraph 必须以‘暂不建议写成综述段落’开头并列出核验任务，禁止润色成确定空白。",
+    "11. 只有至少两篇不同文献的证据共同支持时，才能使用‘已有研究表明/证实/形成共识’；否则使用‘当前文献线索提示/仍需核验’。",
+    "12. feasibleDesign 和 dataAndMethod 只能写成建议方案，不得暗示用户已经拥有并验证了某个数据集或识别策略。",
+    "13. 不输出 Markdown 代码块，不输出 JSON 之外的任何解释。必须以 { 开始，以 } 结束。",
+    "14. 每个研究空白必须能让研究生一眼看懂：whyGap 只写两句话，第一句是‘已有研究回答了什么’，第二句是‘尚未回答什么’；不得只写‘机制、证据与边界不足’。",
+    "15. suggestedQuestion 必须包含明确研究对象、核心关系或机制、结果变量/现象，必要时包含情境边界；不能写成‘进一步研究某主题’。",
+    "16. whyTopJournal 必须说明不回答该问题会造成哪一种理论误判、政策误判或外推风险，不能只说‘具有理论和现实意义’。",
+    "17. feasibleDesign 必须对应 suggestedQuestion，说明比较对象、所需数据和识别思路；如果本地材料不足，改写为具体补证任务。",
+    "",
+    "语料边界：",
+    JSON.stringify(context.corpus),
     "",
     "主题簇：",
-    JSON.stringify(clusters),
+    JSON.stringify(context.clusters),
     "",
     "文献卡：",
-    JSON.stringify(cards),
+    JSON.stringify(context.cards),
     "",
     "本地规则初稿，可参考但不要机械复述：",
-    JSON.stringify({
-      thesis: input.localPackage.thesis,
-      researchGaps: input.localPackage.researchGaps.slice(0, 6),
-      writingDirections: input.localPackage.writingDirections,
-      warnings: input.localPackage.qualityWarnings,
-    }),
+    JSON.stringify(context.localDraft),
   ].join("\n");
 }
 
 function mergeAiPackage(localPackage: TopJournalPackage, ai: AiReviewResponse, provider: string, cards: PaperCard[], clusters: ThemeCluster[], researchTopic: string): TopJournalPackage {
-  const gaps = mergeAiGaps(localPackage.researchGaps, ai.researchGaps);
+  const gaps = ensureReviewGapActionability(
+    applyCrossPaperBoundaryToGaps(mergeAiGaps(localPackage.researchGaps, ai.researchGaps), localPackage.crossPaperSynthesis),
+  );
   const directions = mergeAiDirections(localPackage.writingDirections, ai.writingDirections, cards);
-  const sections = mergeAiSections(localPackage.sections, ai.sections, cards);
+  const reviewedCount = cards.filter((card) => card.reviewed).length;
+  const coreReviewedCount = localPackage.verificationPlan.completedCount;
+  const canUseAiNarrative =
+    coreReviewedCount >= localPackage.verificationPlan.requiredForDraft && localPackage.crossPaperSynthesis.confirmedCount >= 2;
+  const sections = mergeAiSections(localPackage.sections, ai.sections, cards, canUseAiNarrative);
   const proposalBlueprint = localPackage.proposalBlueprint;
   const mentorDashboard = buildMentorDashboard({ cards, clusters, gaps, directions, readiness: localPackage.readiness, researchTopic });
+  const aiCentralArgument = stripReviewStatusPrefix(
+    cleanAcademic(ai.thesis?.centralArgument, localPackage.thesis.centralArgument, 520, "paragraph"),
+  );
+  const corpusBoundary = buildReviewCorpusBoundary(cards.map((card) => card.title));
+  const sourceBoundary = stripReviewBoundaryProgress(localPackage.thesis.boundary);
   const thesis = {
     ...localPackage.thesis,
     title: cleanAcademic(ai.thesis?.title, localPackage.thesis.title, 160, "title"),
-    centralArgument: cleanAcademic(ai.thesis?.centralArgument, localPackage.thesis.centralArgument, 520, "paragraph"),
-    contributionAngle: cleanAcademic(ai.thesis?.contributionAngle, localPackage.thesis.contributionAngle, 420, "contribution"),
-    boundary: cleanAcademic(ai.thesis?.boundary, localPackage.thesis.boundary, 360, "paragraph"),
+    centralArgument: canUseAiNarrative
+      ? aiCentralArgument
+      : `候选主线（待核验）：${aiCentralArgument}`,
+    contributionAngle: sanitizeReviewContributionClaim(
+      cleanAcademic(ai.thesis?.contributionAngle, localPackage.thesis.contributionAngle, 420, "contribution"),
+      localPackage.thesis.contributionAngle,
+    ),
+    boundary: canUseAiNarrative
+      ? `${corpusBoundary}${sourceBoundary}`
+      : `当前仅用于选题和综述框架：全库已复核 ${reviewedCount}/${cards.length} 篇，核心文献已核验 ${coreReviewedCount}/${localPackage.verificationPlan.targetCount} 篇。${corpusBoundary}${sourceBoundary}`,
   };
   const aiDraftText = sanitizeAiReviewDraft(ai.reviewDraft?.fullDraft);
   const aiSummaryText = sanitizeAiReviewDraft(ai.reviewDraft?.abstractLikeSummary);
-  const aiCommentary = buildAiCommentary(aiSummaryText, aiDraftText);
+  const aiCommentary = canUseAiNarrative ? buildAiCommentary(aiSummaryText, aiDraftText) : "";
   const structuredDraft = composeStructuredReviewDraft({
     thesis,
     sections,
@@ -1266,18 +2249,22 @@ function mergeAiPackage(localPackage: TopJournalPackage, ai: AiReviewResponse, p
     directions,
     proposalBlueprint,
     cards,
+    crossPaperSynthesis: localPackage.crossPaperSynthesis,
+    crossPaperAnalysis: localPackage.crossPaperAnalysis,
     aiDraftDigest: aiCommentary,
   });
   const reviewDraft = {
     ...localPackage.reviewDraft,
     title: cleanAcademic(ai.reviewDraft?.title, localPackage.reviewDraft.title, 160, "title"),
-    abstractLikeSummary: cleanAcademic(aiSummaryText, localPackage.reviewDraft.abstractLikeSummary, 520, "paragraph"),
+    abstractLikeSummary: canUseAiNarrative
+      ? cleanAcademic(aiSummaryText, localPackage.reviewDraft.abstractLikeSummary, 520, "paragraph")
+      : localPackage.reviewDraft.abstractLikeSummary,
     sourceBoundary: cleanAcademic(ai.reviewDraft?.sourceBoundary, localPackage.reviewDraft.sourceBoundary, 360, "paragraph"),
     fullDraft: structuredDraft,
     outline: Array.isArray(ai.reviewDraft?.outline) && ai.reviewDraft.outline.length ? ai.reviewDraft.outline.filter(Boolean).slice(0, 8) : localPackage.reviewDraft.outline,
   };
 
-  return {
+  const mergedPackage: TopJournalPackage = {
     ...localPackage,
     meta: {
       ...localPackage.meta,
@@ -1294,6 +2281,10 @@ function mergeAiPackage(localPackage: TopJournalPackage, ai: AiReviewResponse, p
     reviewDraft,
     qualityWarnings: unique([...(localPackage.qualityWarnings || []), ...sanitizeAiQualityWarnings(ai.qualityWarnings)]).slice(0, 8),
   };
+  enforcePackageEvidenceBoundary(mergedPackage, cards);
+  mergedPackage.outputAudit = auditReviewOutput(mergedPackage, cards);
+  mergedPackage.overallGate = buildUnifiedReviewGate(mergedPackage);
+  return mergedPackage;
 }
 
 function sanitizeAiQualityWarnings(warnings?: string[]) {
@@ -1303,7 +2294,144 @@ function sanitizeAiQualityWarnings(warnings?: string[]) {
     .filter(Boolean)
     .filter((warning) => !/\d+\s*\/\s*\d+/.test(warning))
     .filter((warning) => !/(已复核|篇核心文献|具体页码|DOI[:：]|第\s*\d+\s*页)/.test(warning))
+    .filter((warning) => !/篇文献.{0,30}(?:研究主题不匹配|与当前研究主题不匹配|已排除|未用于本次)/.test(warning))
     .slice(0, 5);
+}
+
+function stripReviewStatusPrefix(value: string) {
+  return clean(value, "当前材料尚未形成稳定主线。", 520)
+    .replace(/^(?:候选主线|候选判断|待核验主线)(?:（待核验）)?\s*[：:]\s*/g, "")
+    .trim();
+}
+
+function stripReviewBoundaryProgress(value: string) {
+  return clean(value, "本草稿只依据本地文献库生成；正式写作前必须回到原文核对。", 520)
+    .replace(/^当前仅用于选题和综述框架[：:]\s*已复核\s*\d+\s*\/\s*\d+\s*篇[。；;]?\s*/u, "")
+    .trim();
+}
+
+function enforcePackageEvidenceBoundary(reviewPackage: TopJournalPackage, cards: PaperCard[]) {
+  const reviewedCount = cards.filter((card) => card.reviewed).length;
+  const enoughReviewed =
+    reviewedCount >= Math.max(3, Math.ceil(cards.length * 0.3)) && reviewPackage.crossPaperSynthesis.confirmedCount >= 2;
+  const fallbackReferences = cards
+    .slice()
+    .sort((left, right) => right.evidenceCount - left.evidenceCount || right.score - left.score)
+    .slice(0, 5)
+    .map((card) => `${card.title}（${card.year || "年份待核"}）`);
+  for (const section of reviewPackage.sections) {
+    section.evidence = sanitizeLocalReferenceList(section.evidence, cards, fallbackReferences, 8);
+  }
+  if (enoughReviewed) return;
+
+  if (!reviewPackage.thesis.centralArgument.startsWith("候选主线（待核验）")) {
+    reviewPackage.thesis.centralArgument = `候选主线（待核验）：${stripReviewStatusPrefix(reviewPackage.thesis.centralArgument)}`;
+  }
+  if (!reviewPackage.thesis.boundary.includes("已复核")) {
+    reviewPackage.thesis.boundary = `当前仅用于选题和综述框架：已复核 ${reviewedCount}/${cards.length} 篇。${clean(reviewPackage.thesis.boundary, "正式写作前必须回到原文核对。", 260)}`;
+  }
+  if (!reviewPackage.reviewDraft.abstractLikeSummary.startsWith("候选综述摘要（不可直接投稿）")) {
+    reviewPackage.reviewDraft.abstractLikeSummary = `候选综述摘要（不可直接投稿）：${clean(reviewPackage.reviewDraft.abstractLikeSummary, "当前材料可用于搭建问题框架，但还不能形成确定结论。", 420)}`;
+  }
+  for (const gap of reviewPackage.researchGaps) {
+    if (gap.formalParagraphReady) continue;
+    if (gap.evidenceLevel === "low" && !gap.whyGap.startsWith("候选判断")) {
+      gap.whyGap = buildCandidateGapExplanation(
+        `“${gap.title}”目前由主题聚类、关键字段和已有证据线索推导而来，但尚缺人工复核、反例文献和边界条件证据`,
+        gap,
+      );
+    }
+    if (!/^暂不(?:生成正式|建议写成(?:正式)?)综述段落/.test(gap.writableParagraph || "") || !/核验任务/.test(gap.writableParagraph || "")) {
+      const cluster = gap.cluster || "当前主题";
+      gap.writableParagraph = [
+        "暂不生成正式综述段落。当前证据或跨文献人工确认不足，系统不会把候选方向包装成领域共识。",
+        `核验任务 1：回到“${cluster}”相关文献的摘要、理论机制、方法和结论段，保存可定位原文。`,
+        "核验任务 2：补充至少 2 篇结论相反、边界条件不同或方法不同的文献。",
+        `核验任务 3：完成补证后重新生成，确认“${gap.title}”是否是真实缺口。`,
+      ].join("\n");
+    }
+  }
+}
+
+function auditReviewOutput(reviewPackage: TopJournalPackage, cards: PaperCard[]): ReviewOutputAudit {
+  const unverifiedGaps = reviewPackage.researchGaps.filter((gap) => !gap.formalParagraphReady);
+  const boundaryViolations = unverifiedGaps.filter(
+    (gap) => !/^暂不(?:生成正式|建议写成(?:正式)?)综述段落/.test(gap.writableParagraph || "") || !/核验任务/.test(gap.writableParagraph || ""),
+  );
+  const knownTitles = cards.map((card) => card.title).filter(Boolean);
+  const sourceReferences = [
+    ...reviewPackage.sections.flatMap((section) => section.evidence || []),
+    ...reviewPackage.writingDirections.flatMap((direction) => direction.neededPapers || []),
+    ...reviewPackage.crossPaperSynthesis.confirmed.flatMap((item) => item.evidence.map((source) => `${source.paperTitle}（${source.year}）`)),
+  ];
+  const invalidSources = sourceReferences.filter((reference) => !knownTitles.some((title) => reference.includes(title) || title.includes(reference.replace(/（[^）]*）/g, ""))));
+  const textFields = [
+    reviewPackage.thesis.centralArgument,
+    reviewPackage.thesis.contributionAngle,
+    ...reviewPackage.crossPaperSynthesis.confirmed.flatMap((item) => [item.statement, item.paragraph, item.boundary]),
+    ...reviewPackage.sections.flatMap((section) => [section.paragraph, section.gap]),
+    ...reviewPackage.researchGaps.flatMap((gap) => [gap.title, gap.whyGap, gap.suggestedQuestion, gap.evidenceSummary || "", gap.writableParagraph || ""]),
+  ];
+  const unreadable = textFields
+    .filter(Boolean)
+    .filter(
+      (value) =>
+        looksLikeBrokenExtractionFragment(value) ||
+        /�|\u0000|evidenceSnippets|sourceBoundary|```|候选观点\s*候选观点|(?:\?\s*){6,}|(?:？\s*){6,}/i.test(value),
+    );
+  const unactionable = reviewPackage.researchGaps.filter(
+    (gap) => !gap.suggestedQuestion || !/[？?]/.test(gap.suggestedQuestion) || !(gap.nextEvidence?.length || gap.verificationAction),
+  );
+  const reviewedCount = cards.filter((card) => card.reviewed).length;
+  const reviewBoundaryOk = reviewedCount >= Math.max(3, Math.ceil(cards.length * 0.3)) || reviewPackage.thesis.centralArgument.startsWith("候选主线（待核验）");
+  const verifiedSynthesisCount = reviewPackage.crossPaperSynthesis.confirmedCount;
+
+  const checks: ReviewOutputAudit["checks"] = [
+    {
+      id: "evidence_boundary",
+      label: "低证据不越权",
+      status: boundaryViolations.length ? "fail" : "pass",
+      detail: boundaryViolations.length ? `${boundaryViolations.length} 个低证据方向仍被写成可直接使用的段落。` : "低证据方向只输出候选判断和核验任务。",
+    },
+    {
+      id: "local_sources",
+      label: "来源来自本地文献库",
+      status: invalidSources.length ? "fail" : "pass",
+      detail: invalidSources.length ? `${invalidSources.length} 条文献引用无法回到当前文献库。` : "综述引用和补文献清单均可匹配到当前文献库。",
+    },
+    {
+      id: "readability",
+      label: "文本可读且无提取污染",
+      status: unreadable.length ? "fail" : "pass",
+      detail: unreadable.length ? `${unreadable.length} 个关键文本字段存在乱码、结构泄漏或残句。` : "关键判断、问题和段落未发现乱码或结构字段泄漏。",
+    },
+    {
+      id: "actionability",
+      label: "每个方向都有下一步",
+      status: unactionable.length ? "warning" : "pass",
+      detail: unactionable.length ? `${unactionable.length} 个方向缺少明确研究问题或补证动作。` : "每个研究方向都带研究问题和核验/补证动作。",
+    },
+    {
+      id: "review_state",
+      label: "人工复核与跨文献共识边界",
+      status: !reviewBoundaryOk ? "fail" : verifiedSynthesisCount ? "pass" : "warning",
+      detail: !reviewBoundaryOk
+        ? "人工复核不足，但输出未标为候选判断。"
+        : verifiedSynthesisCount
+          ? `已复核 ${reviewedCount}/${cards.length} 篇，并形成 ${verifiedSynthesisCount} 条已确认跨文献判断。`
+          : `已复核 ${reviewedCount}/${cards.length} 篇，但没有已确认的跨文献判断；正式综述段落仍处于锁定状态。`,
+    },
+  ];
+  const penalties = checks.reduce((sum, check) => sum + (check.status === "fail" ? 22 : check.status === "warning" ? 8 : 0), 0);
+  const score = Math.max(0, 100 - penalties);
+  const copy = buildReviewAuditCopy(checks, reviewPackage.readiness.nextAction);
+  return {
+    score,
+    level: copy.level as ReviewOutputAudit["level"],
+    summary: copy.summary,
+    nextAction: copy.nextAction,
+    checks,
+  };
 }
 
 function composeStructuredReviewDraft(input: {
@@ -1313,43 +2441,96 @@ function composeStructuredReviewDraft(input: {
   directions: TopJournalPackage["writingDirections"];
   proposalBlueprint: TopJournalPackage["proposalBlueprint"];
   cards: PaperCard[];
+  crossPaperSynthesis: CrossPaperSynthesis;
+  crossPaperAnalysis?: CrossPaperAnalysis;
   aiDraftDigest?: string;
 }) {
   const usableCards = input.cards.filter((card) => card.evidenceCount > 0 || card.score >= 82);
-  const sourceList = input.cards
-    .slice(0, 16)
-    .map((card, index) => `${index + 1}. ${card.title}（${card.year}，${card.journal}）`)
+  const sourceTitles = uniqueReviewPaperTitles(input.cards.map((card) => card.title), 16);
+  const sourceList = sourceTitles
+    .map((title, index) => {
+      const card = input.cards.find((item) => normalizeReviewPaperTitle(item.title) === title);
+      return `${index + 1}. ${title}（${card?.year || "年份待确认"}，${card?.journal || "期刊待确认"}）`;
+    })
     .join("\n");
   const evidenceBackedCount = input.cards.filter((card) => card.evidenceCount > 0).length;
   const highQualityCount = input.cards.filter((card) => card.score >= 82).length;
   const reviewedCount = input.cards.filter((card) => card.reviewed).length;
   const primaryGap = input.gaps.find((gap) => gap.evidenceLevel === "high" || gap.evidenceLevel === "medium") || input.gaps[0];
-  const prosePreview = buildCssciReviewProsePreview(input, primaryGap, highQualityCount, evidenceBackedCount);
+  const prosePreview = buildVerifiedSynthesisDraft(input.crossPaperSynthesis);
+  const submissionCandidate = buildSubmissionCandidate(input.crossPaperSynthesis);
   const writingRoute = buildCssciWritingRoute(input, primaryGap);
+  const draftGaps = prioritizeReviewGapsForDraft(input.gaps);
+  const evidenceGapCandidates = input.crossPaperAnalysis?.gaps?.slice(0, 4) ?? [];
+  const disputeClusters = input.crossPaperAnalysis?.disputes?.slice(0, 4) ?? [];
+  const boundaryClusters = input.crossPaperAnalysis?.boundaries?.slice(0, 4) ?? [];
 
   return [
     `# ${input.thesis.title}`,
     "",
     "## 使用边界",
     "这是一份可编辑的综述素材包，不是可以直接提交的论文正文。它只根据本地文献、已确认字段、证据链和知识网络生成；正式写作前必须回到原文核对页码、语境和引用格式。",
-    `当前材料基础：共 ${input.cards.length} 篇文献，其中 ${highQualityCount} 篇通过基础结构检查，${evidenceBackedCount} 篇已有证据线索，${reviewedCount} 篇经过人工精读确认。`,
+    `当前材料基础：共 ${input.cards.length} 篇文献，其中 ${highQualityCount} 篇通过基础结构检查，${evidenceBackedCount} 篇已有证据线索，${reviewedCount} 篇经过人工精读确认；另有 ${input.crossPaperSynthesis.confirmedCount} 条已确认、${input.crossPaperSynthesis.pendingCount} 条待确认的跨文献判断。`,
     "",
-    "## 一、可改写综述段落示范",
+    "## 自动预写作候选（需核验）",
+    `${submissionCandidate.label} · ${submissionCandidate.score}/100。${submissionCandidate.summary}`,
+    submissionCandidate.paragraphs.length
+      ? submissionCandidate.paragraphs.map((item, index) => [
+          `### 候选段落 ${index + 1}. ${item.title}`,
+          "",
+          `可读候选正文（待核验）：${item.draft || item.paragraph}`,
+          "",
+          `- ${item.parts?.judgement || `AI 学术判断：${item.judgement}`}`,
+          `- ${item.parts?.evidence || "交叉证据：待补"}`,
+          `- ${item.parts?.boundary || "适用边界：仅覆盖当前本地文献"}`,
+          `- 核验阻断：${item.blockers.join("；") || "暂无"}`,
+        ].join("\n")).join("\n\n")
+      : submissionCandidate.nextAction,
+    `投稿前阻断：${submissionCandidate.blockers.join("；") || "暂无自动阻断，仍需导师或作者终审"}`,
+    "",
+    "## 一、已确认的跨文献判断",
     prosePreview,
     "",
-    "写作提醒：上面是“段落雏形”，不是最终正文。正式写作时需要把对应文献换成规范引用，并核对原文语境、页码、变量和方法。",
+    input.crossPaperSynthesis.confirmedCount
+      ? "写作提醒：上面只收录经过用户确认、且至少由两篇独立文献支撑的段落雏形。正式写作仍需换成规范引用，并核对原文语境、页码、变量和方法。"
+      : "当前没有已确认的跨文献判断，因此系统没有生成可复制的领域共识段落。先完成上方核验任务，再重新生成。",
     "",
-    "## 二、写作路线",
+    "## 二、研究争议、边界与空白候选",
+    input.crossPaperAnalysis?.summary.statement || "当前尚未形成可审计的跨文献观点簇。",
+    ...disputeClusters.map((cluster, index) => [
+      `### 争议 ${index + 1}. ${cluster.title}`,
+      `学术判断：${cluster.judgment}`,
+      `分歧来自：${cluster.conflictAxes.join("、") || "待核对结论方向、样本和方法"}`,
+      `证据边界：${cluster.evidenceBoundary}`,
+      `核验入口：${cluster.verificationHref}`,
+    ].join("\n")),
+    ...boundaryClusters.map((cluster, index) => [
+      `### 边界 ${index + 1}. ${cluster.title}`,
+      `学术判断：${cluster.judgment}`,
+      `证据边界：${cluster.evidenceBoundary}`,
+      `核验入口：${cluster.verificationHref}`,
+    ].join("\n")),
+    ...evidenceGapCandidates.map((gap, index) => [
+      `### 空白候选 ${index + 1}. ${gap.title}`,
+      `为什么只是候选：${gap.whyCandidate}`,
+      `可检验问题：${gap.suggestedQuestion}`,
+      `潜在贡献路径：${gap.contributionRoute}`,
+      `现有证据：${gap.evidenceBasis}`,
+      `仍缺材料：${gap.missingEvidence.join("、") || "当前证据门禁已通过，仍需投稿前复核"}`,
+      `核验入口：${gap.verificationHref}`,
+    ].join("\n")),
+    "",
+    "## 三、写作路线",
     ...writingRoute.map((item, index) => `${index + 1}. ${item}`),
     "",
-    "## 三、综述主张",
+    "## 四、综述主张",
     input.thesis.centralArgument,
     "",
     `贡献角度：${input.thesis.contributionAngle}`,
     `边界提醒：${input.thesis.boundary}`,
     input.aiDraftDigest ? `\nAI 导师补充：${input.aiDraftDigest}` : "",
     "",
-    "## 四、按 CSSCI 中文综述逻辑组织材料",
+    "## 五、按 CSSCI 中文综述逻辑组织材料",
     ...input.sections.map((section, index) =>
       [
         `### ${index + 1}. ${section.title}`,
@@ -1363,32 +2544,26 @@ function composeStructuredReviewDraft(input: {
       ].join("\n"),
     ),
     "",
-    "## 五、最值得推进的研究空白",
-    ...input.gaps.slice(0, 6).map((gap, index) =>
-      [
-        `### ${index + 1}. ${gap.title}`,
-        `为什么是空白：${gap.whyGap}`,
-        `为什么值得写：${gap.whyTopJournal}`,
-        gap.cssciReviewGate
-          ? [
-              `CSSCI 审稿闸门：${gap.cssciReviewGate.verdict}`,
-              `未过关项目：${gap.cssciReviewGate.fatalRisks.length ? gap.cssciReviewGate.fatalRisks.join("；") : "暂无明显致命项，但仍需人工核对证据边界。"}`,
-              `补强动作：${gap.cssciReviewGate.upgradeActions.slice(0, 3).join("；") || "回到原文核对证据、页码和反例文献。"}`,
-            ].join("\n")
-          : "",
-        `可转化研究问题：${gap.suggestedQuestion}`,
-        `可行设计：${gap.feasibleDesign}`,
-        `数据与方法：${gap.dataAndMethod}`,
-        `证据状态：${gap.evidenceSummary}`,
-        `能不能直接写：${gap.writability}`,
-        `${gap.evidenceLevel === "low" ? "核验任务" : "可写段落草稿"}：${gap.writableParagraph}`,
-        `还缺的文献：${(gap.missingLiterature || []).slice(0, 5).join("；") || "待补充"}`,
-        `下一步核验：${gap.verificationAction}`,
-      ].join("\n\n"),
-    ),
+    "## 六、最值得推进的研究空白",
+    ...draftGaps.map((gap, index) => {
+      const view = buildCompactReviewGapPresentation(gap);
+      return [
+        `### ${index + 1}. ${view.problem}`,
+        `状态：${view.status}`,
+        `${view.knownIsEvidenceBased ? "已有认识" : "当前材料"}：${view.known}`,
+        `尚未回答：${view.unknown}`,
+        `为什么值得研究：${view.significance}`,
+        `如何验证：${view.verification}`,
+        `证据边界：${view.evidence}`,
+        `仍缺材料：${view.unresolved}`,
+        view.design,
+        view.paragraph ? `已核验段落：${view.paragraph}` : "",
+        `下一步：${view.nextAction}`,
+      ].filter(Boolean).join("\n\n");
+    }),
     "",
-    "## 六、可发展为论文的方向",
-    ...input.directions.map((direction, index) =>
+    "## 七、可发展为论文的方向",
+    ...input.directions.slice(0, 3).map((direction, index) =>
       [
         `${index + 1}. ${direction.title}`,
         `写作价值：${direction.pitch}`,
@@ -1400,8 +2575,8 @@ function composeStructuredReviewDraft(input: {
       ].join("\n"),
     ),
     "",
-    "## 七、可投稿研究方案骨架",
-    ...input.proposalBlueprint.map((proposal, index) =>
+    "## 八、可投稿研究方案骨架",
+    ...input.proposalBlueprint.slice(0, 2).map((proposal, index) =>
       [
         `### ${index + 1}. ${proposal.title}`,
         `研究问题：${proposal.researchQuestion}`,
@@ -1415,7 +2590,7 @@ function composeStructuredReviewDraft(input: {
       ].join("\n\n"),
     ),
     "",
-    "## 八、写作前核验清单",
+    "## 九、写作前核验清单",
     "- 每一个“已有研究表明”后面，至少要能回到一条原文证据，最好有两篇以上文献交叉支撑。",
     "- 每一个研究空白，都要同时说明理论缺口、方法缺口、数据缺口或边界条件，不能只写“研究较少”。",
     "- 每一个可投稿方向，都要继续补反例文献、方法文献和最新英文文献，避免只围绕本地已上传文献闭环。",
@@ -1424,91 +2599,51 @@ function composeStructuredReviewDraft(input: {
     "## 已使用的本地文献线索",
     sourceList || "暂无可列出的文献。",
     usableCards.length
-      ? `\n优先核验文献：${usableCards.slice(0, 8).map((card) => card.title).join("；")}`
+      ? `\n优先核验文献：${uniqueReviewPaperTitles(usableCards.map((card) => card.title), 8).join("；")}`
       : "\n优先核验文献：当前还没有足够稳的文献，请先补证据。",
   ]
     .filter(Boolean)
     .join("\n\n");
 }
 
-function buildCssciReviewProsePreview(
-  input: {
-    thesis: TopJournalPackage["thesis"];
-    sections: TopJournalPackage["sections"];
-    gaps: TopJournalPackage["researchGaps"];
-    directions: TopJournalPackage["writingDirections"];
-    cards: PaperCard[];
-  },
-  primaryGap: TopJournalPackage["researchGaps"][number] | undefined,
-  highQualityCount: number,
-  evidenceBackedCount: number,
+function prioritizeReviewGapsForDraft(gaps: TopJournalPackage["researchGaps"]) {
+  const rank = (gap: TopJournalPackage["researchGaps"][number]) =>
+    (gap.formalParagraphReady ? 400 : 0) +
+    (gap.evidenceLevel === "high" ? 300 : gap.evidenceLevel === "medium" ? 200 : 100) +
+    Number(gap.maturityScore || 0);
+  const ordered = [...gaps].sort((left, right) => rank(right) - rank(left));
+  const grounded = ordered.filter((gap) => !/跨主题检索假设/.test(gap.cluster)).slice(0, 3);
+  const searchHypothesis = ordered.find((gap) => /跨主题检索假设/.test(gap.cluster));
+  return searchHypothesis ? [...grounded, searchHypothesis] : grounded;
+}
+
+function buildVerifiedSynthesisDraft(synthesis: CrossPaperSynthesis) {
+  if (synthesis.confirmed.length) {
+    return synthesis.confirmed
+      .slice(0, 5)
+      .map((item, index) => [
+        `### ${index + 1}. ${item.title}`,
+        item.paragraph,
+        `证据边界：${item.boundary}`,
+        `来源：${item.evidence.slice(0, 6).map((source) => `${source.paperTitle}（${source.year}${source.pageNumber ? `，第 ${source.pageNumber} 页` : "，页码待核"}）`).join("；")}`,
+      ].join("\n\n"))
+      .join("\n\n");
+  }
+  if (synthesis.pending.length) {
+    return [
+      "暂不生成正式综述段落：以下跨文献判断虽然已有两篇以上文献提供证据，但尚未经过用户确认。",
+      ...synthesis.pending.slice(0, 6).map((item, index) => `${index + 1}. 待核验“${item.title}”：${item.paperCount} 篇文献、${item.evidenceCount} 条原文证据。${item.reasons.join("；") || "请核对判断与原文是否一致"}。`),
+      `下一步：${synthesis.nextAction}`,
+    ].join("\n\n");
+  }
+  return "暂不生成正式综述段落：当前没有由两篇以上独立文献支撑的稳定观点。请先在阅读页保存原文证据，再到证据链中合并相近观点。";
+}
+
+function supportPaperLooksRelatedToGap(
+  title: string,
+  gap: Pick<TopJournalPackage["researchGaps"][number], "cluster" | "title">,
 ) {
-  const reviewedCount = input.cards.filter((card) => card.reviewed).length;
-  const sectionThemes = unique(input.sections.slice(0, 4).map((section) => cssciSectionThemeLabel(section.title)).filter(Boolean)).slice(0, 4);
-  const direction = input.directions[0];
-  const strongPapers = (
-    primaryGap?.relatedPapers?.length
-      ? primaryGap.relatedPapers
-          .filter((paper) => supportPaperLooksRelatedToGap(paper.title, primaryGap))
-          .map((paper) => `${paper.title}（${paper.year || "年份待核"}）`)
-      : input.cards.filter((card) => card.evidenceCount > 0 || card.score >= 82).slice(0, 5).map((card) => `${card.title}（${card.year}）`)
-  ).slice(0, 5);
-  const gapTitleText = primaryGap?.title || "尚未形成稳定研究空白";
-  const gateText = primaryGap?.cssciReviewGate?.verdict || primaryGap?.writability || "仍需补充证据后判断可写性";
-  const mechanism = normalizeMechanismPhrase(direction?.coreMechanism);
-  const evidenceSentence =
-    evidenceBackedCount > 0
-      ? `目前本地库中已有 ${evidenceBackedCount} 篇文献带有证据线索，${highQualityCount} 篇通过基础结构检查，但只有 ${reviewedCount} 篇完成过人工精读确认；这些材料可以支持问题谱系搭建，但还不能直接等同于可投稿结论。`
-      : "目前原文证据仍然偏薄，因此下列表述只能作为问题意识和写作框架，不能直接写成既有研究共识。";
-  const themeSentence = sectionThemes.length
-    ? `从现有材料看，相关研究大体可以沿着${sectionThemes.join("、")}等线索展开。`
-    : "从现有材料看，相关研究已经呈现出若干主题聚集，但尚需进一步区分理论机制、方法证据与政策场景。";
-  const paperSentence = strongPapers.length
-    ? `支撑这一判断的优先核验文献包括：${strongPapers.join("；")}。`
-    : "支撑这一判断的核心文献仍需继续补充和核验。";
-  const mechanismSentenceText = mechanism
-    ? `在机制上，当前更值得推进的不是简单比较结论方向，而是围绕${mechanism}，梳理不同研究为何得到相近或相反的发现。`
-    : "在机制上，后续应从主体行为、资源配置、交易成本、技术采纳和制度环境等层面拆解不同研究结论的来源。";
-  const gapSentence = primaryGap
-    ? `进一步看，“${gapTitleText}”可以作为当前最有潜力的综述切口。闸门结果提示：${gateText}。这意味着综述写作不能停留在“已有研究较多/较少”的判断，而应转向解释何种条件下机制成立、何种情境下证据不足以及哪些结论仍缺少交叉验证。`
-    : "进一步看，当前还没有形成稳定的研究空白，因此更适合先把文献整理成问题谱系和证据清单。";
-
-  return [
-    `${themeSentence}${evidenceSentence}`,
-    `${mechanismSentenceText}${gapSentence}`,
-    `${paperSentence}正式写作时，可以先用“研究脉络—机制分化—证据边界—未来方向”的顺序展开：先说明研究为何集中于这一问题，再比较理论解释和方法路径，最后把未被充分验证的机制转化为后续研究问题。`,
-  ].join("\n\n");
-}
-
-function supportPaperLooksRelatedToGap(title: string, gap: TopJournalPackage["researchGaps"][number]) {
-  const text = clean(title, "", 180);
-  const cluster = `${gap.cluster} ${gap.title}`;
-  if (/农业社会化服务/.test(cluster)) return /(社会化服务|农业服务|服务体系|小农|大国小农|生产托管|合作社|组织化|服务供给|服务外包)/.test(text);
-  if (/农民增收/.test(cluster)) return /(增收|收入|收益|共同富裕|劳动转移|要素配置|分配|收入韧性)/.test(text);
-  if (/数字/.test(cluster)) return /(数字|智慧|人工智能|AI|物联网|数智|数字乡村|数字农业|电商|互联网)/i.test(text);
-  if (/技术推广|推广体系|extension/.test(cluster)) return /(技术推广|推广体系|农技|extension|采纳|推广服务|推广人员)/i.test(text);
-  if (/生产率|效率|全要素|TFP/i.test(cluster)) return /(生产率|效率|全要素|TFP|高质量发展|技术效率|绿色全要素)/i.test(text);
-  if (/绿色|韧性|气候/.test(cluster)) return /(绿色|韧性|气候|碳|生态|环境|灾害|适应|green|climate|resilience)/i.test(text);
-  const tokens = tokenizeForMatch(`${gap.title} ${gap.cluster}`).filter((token) => token.length >= 2);
-  return tokens.some((token) => text.includes(token));
-}
-
-function cssciSectionThemeLabel(title: string) {
-  if (/问题|回答/.test(title)) return "问题谱系";
-  if (/理论|机制|解释/.test(title)) return "理论机制";
-  if (/方法|数据|可信/.test(title)) return "方法证据";
-  if (/结论|争议|发现/.test(title)) return "结论争议";
-  if (/空白|未来|方向/.test(title)) return "研究空白";
-  return clean(title.replace(/^.*?：/, ""), "", 16);
-}
-
-function normalizeMechanismPhrase(value?: string | null) {
-  return clean(value, "", 220)
-    .replace(/^核心机制可围绕\s*/g, "")
-    .replace(/^核心机制围绕\s*/g, "")
-    .replace(/^机制可围绕\s*/g, "")
-    .replace(/展开。?$/g, "")
-    .replace(/。$/g, "");
+  return paperTitleFitsReviewGap(title, gap);
 }
 
 function buildCssciWritingRoute(input: { sections: TopJournalPackage["sections"]; gaps: TopJournalPackage["researchGaps"]; directions: TopJournalPackage["writingDirections"] }, primaryGap?: TopJournalPackage["researchGaps"][number]) {
@@ -1559,33 +2694,124 @@ function buildAiCommentary(aiSummaryText: string, aiDraftText: string) {
 
 function mergeAiGaps(localGaps: TopJournalPackage["researchGaps"], aiGaps?: AiReviewResponse["researchGaps"]) {
   if (!Array.isArray(aiGaps) || !aiGaps.length) return localGaps;
-  const merged = aiGaps.slice(0, 8).map((gap, index) => {
-    const local = localGaps[index] || localGaps[0];
-    return {
+  const usedLocalIds = new Set<string>();
+  const matched: TopJournalPackage["researchGaps"] = [];
+  const searchHypotheses: TopJournalPackage["researchGaps"] = [];
+  for (const [index, gap] of aiGaps.slice(0, 8).entries()) {
+    const match = findBestLocalGap(gap, localGaps);
+    if (!match) {
+      searchHypotheses.push(buildUnmatchedAiGap(gap, index));
+      continue;
+    }
+    const local = match.local;
+    if (usedLocalIds.has(local.id)) continue;
+    usedLocalIds.add(local.id);
+    // Evidence maturity is derived from local, traceable material. AI may refine
+    // the wording, but it cannot silently upgrade or downgrade that state.
+    const evidenceLevel = local.evidenceLevel;
+    const passedEvidenceGate = local.cssciReviewGate?.level === "ready" && evidenceLevel !== "low";
+    const aiWhyGap = cleanAcademic(gap.whyGap, local.whyGap, 720, "gap");
+    matched.push({
       ...local,
-      title: cleanAcademic(gap.title, local.title, 140, "title"),
-      whyGap: cleanAcademic(gap.whyGap, local.whyGap, 720, "gap"),
+      // The local title defines the evidence scope. AI may improve the
+      // explanation, but must not silently turn it into a cross-domain claim.
+      title: local.title,
+      whyGap: passedEvidenceGate ? aiWhyGap : buildCandidateGapExplanation(aiWhyGap, local),
       whyTopJournal: cleanAcademic(gap.whyTopJournal, local.whyTopJournal, 520, "paragraph"),
       suggestedQuestion: cleanAcademic(gap.suggestedQuestion, local.suggestedQuestion, 260, "paragraph"),
-      feasibleDesign: cleanAcademic(gap.feasibleDesign, local.feasibleDesign, 420, "paragraph"),
-      dataAndMethod: cleanAcademic(gap.dataAndMethod, local.dataAndMethod, 360, "method"),
+      feasibleDesign: asUnverifiedDesignSuggestion(cleanAcademic(gap.feasibleDesign, local.feasibleDesign, 420, "paragraph")),
+      dataAndMethod: asUnverifiedDesignSuggestion(cleanAcademic(gap.dataAndMethod, local.dataAndMethod, 360, "method")),
       risk: cleanAcademic(gap.risk, local.risk, 360, "limitation"),
       nextEvidence: Array.isArray(gap.nextEvidence) && gap.nextEvidence.length ? gap.nextEvidence.map((item) => clean(item, "", 160)).filter(Boolean).slice(0, 4) : local.nextEvidence,
-      evidenceSummary: cleanAcademic(gap.evidenceSummary, local.evidenceSummary, 520, "paragraph"),
-      writableParagraph: cleanAcademic(gap.writableParagraph, local.writableParagraph, 900, "paragraph"),
+      evidenceSummary: passedEvidenceGate ? cleanAcademic(gap.evidenceSummary, local.evidenceSummary, 520, "paragraph") : local.evidenceSummary,
+      writableParagraph: passedEvidenceGate ? cleanAcademic(gap.writableParagraph, local.writableParagraph, 900, "paragraph") : local.writableParagraph,
       missingLiterature: Array.isArray(gap.missingLiterature) && gap.missingLiterature.length ? gap.missingLiterature.map((item) => clean(item, "", 120)).filter(Boolean).slice(0, 6) : local.missingLiterature,
       counterEvidenceQueries: Array.isArray(gap.counterEvidenceQueries) && gap.counterEvidenceQueries.length ? gap.counterEvidenceQueries.map((item) => clean(item, "", 120)).filter(Boolean).slice(0, 6) : local.counterEvidenceQueries,
-      evidenceLevel: ["high", "medium", "low"].includes(String(gap.evidenceLevel)) ? (gap.evidenceLevel as "high" | "medium" | "low") : local.evidenceLevel,
-      writability: cleanAcademic(gap.writability, local.writability, 220, "paragraph"),
-      verificationAction: cleanAcademic(gap.verificationAction, local.verificationAction, 220, "paragraph"),
-    };
-  });
-  const usedTitles = new Set(merged.map((gap) => gap.title));
-  for (const local of localGaps) {
-    if (merged.length >= 6) break;
-    if (!usedTitles.has(local.title)) merged.push(local);
+      evidenceLevel,
+      writability: passedEvidenceGate ? cleanAcademic(gap.writability, local.writability, 220, "paragraph") : local.writability,
+      verificationAction: passedEvidenceGate ? cleanAcademic(gap.verificationAction, local.verificationAction, 220, "paragraph") : local.verificationAction,
+    });
   }
-  return dedupeReviewGaps(merged).slice(0, 6);
+  const untouchedLocal = localGaps.filter((local) => !usedLocalIds.has(local.id));
+  return dedupeReviewGaps([...matched, ...untouchedLocal, ...searchHypotheses]).slice(0, 6);
+}
+
+function findBestLocalGap(gap: NonNullable<AiReviewResponse["researchGaps"]>[number], localGaps: TopJournalPackage["researchGaps"]) {
+  const match = findReviewGapMatch(gap, localGaps, 0.3);
+  const local = match ? localGaps[match.index] : undefined;
+  return local ? { local, score: match.score } : null;
+}
+
+function buildUnmatchedAiGap(
+  gap: NonNullable<AiReviewResponse["researchGaps"]>[number],
+  index: number,
+): TopJournalPackage["researchGaps"][number] {
+  const title = cleanAcademic(gap.title, `跨主题研究假设 ${index + 1}`, 140, "title");
+  const fallback = fallbackGap([], title);
+  const suggestedQuestion = cleanAcademic(gap.suggestedQuestion, title, 260, "paragraph");
+  return {
+    ...fallback,
+    id: `gap-ai-search-${index + 1}`,
+    title: `AI 检索假设：${title}`,
+    cluster: "跨主题检索假设",
+    whyGap: `AI 提出了“${title}”，但当前本地主题簇没有找到能够同时覆盖这一问题的文献集合。它现在只是检索假设，不是已被文献库证明的研究空白。`,
+    whyTopJournal: cleanAcademic(
+      gap.whyTopJournal,
+      "如果后续检索能找到跨主题文献、反例和边界条件，这一交叉问题可能发展为有价值的综述切口。",
+      420,
+      "paragraph",
+    ),
+    suggestedQuestion,
+    feasibleDesign: asUnverifiedDesignSuggestion(cleanAcademic(gap.feasibleDesign, "先补齐跨主题文献，再比较理论机制和边界条件。", 360, "paragraph")),
+    dataAndMethod: asUnverifiedDesignSuggestion(cleanAcademic(gap.dataAndMethod, "数据与方法待检索文献后决定。", 320, "method")),
+    risk: "当前没有绑定任何本地文献或原文证据；若直接写入综述，会把 AI 假设误当成学界空白。",
+    nextEvidence: unique([
+      ...(Array.isArray(gap.nextEvidence) ? gap.nextEvidence : []),
+      `检索“${suggestedQuestion}”相关的中英文文献。`,
+      "至少找到 3 篇直接相关文献、1 篇反例或边界条件文献后再判断。",
+    ]).map((item) => clean(item, "", 160)).filter(Boolean).slice(0, 4),
+    evidenceSummary: "当前没有与该跨主题假设直接匹配的本地文献和证据线索，因此没有展示支撑文献。",
+    writableParagraph: `暂不建议写成综述段落。核验任务：围绕“${suggestedQuestion}”补充直接相关文献、原文证据和反例，再重新生成。`,
+    missingLiterature: unique([
+      ...(Array.isArray(gap.missingLiterature) ? gap.missingLiterature : []),
+      "跨主题直接研究",
+      "结论相反或边界条件文献",
+      "可复用数据与识别方法文献",
+    ]).map((item) => clean(item, "", 120)).filter(Boolean).slice(0, 6),
+    counterEvidenceQueries: unique([
+      ...(Array.isArray(gap.counterEvidenceQueries) ? gap.counterEvidenceQueries : []),
+      `${suggestedQuestion} 相反结论`,
+      `${suggestedQuestion} 边界条件`,
+    ]).map((item) => clean(item, "", 120)).filter(Boolean).slice(0, 6),
+    evidenceCandidates: [],
+    evidenceLevel: "low",
+    maturityScore: 18,
+    maturityLabel: "检索假设",
+    maturityDecision: "先检索，不进入正式综述",
+    cssciReviewGate: {
+      ...fallback.cssciReviewGate,
+      score: 18,
+      level: "reading",
+      verdict: "仅为 AI 检索假设（18/100）：尚无本地文献与原文证据支持",
+    },
+    writability: "不可直接写入综述；只有补齐直接相关文献和可回溯证据后才能重新判断。",
+    verificationAction: `先检索并确认至少 3 篇直接讨论“${title}”的文献，再保存结果或结论段证据。`,
+    relatedPapers: [],
+  };
+}
+
+function asUnverifiedDesignSuggestion(value: string) {
+  const cleaned = clean(value, "", 420).replace(/^建议方案（(?:需|未)验证）[:：]?\s*/, "");
+  return `建议方案（未验证）：${cleaned || "待补数据来源、变量与识别策略后再设计。"}`;
+}
+
+function buildCandidateGapExplanation(aiWhyGap: string, local: TopJournalPackage["researchGaps"][number]) {
+  const concise = clean(aiWhyGap, "", 360)
+    .replace(/^候选判断(?:[（(][^）)]*[）)])?[:：]?\s*/, "")
+    .replace(/^(现有研究|当前研究)(一致)?(表明|证明|证实)/, "当前文献线索提示")
+    .replace(/(是|构成)(当前研究的)?(重要|关键)?空白/g, "可能构成待核验缺口")
+    .replace(/[。；;，,]+$/g, "");
+  return `候选判断（尚未过证据闸门）：${concise || local.title}。当前只能作为检索和精读问题，不能直接写成领域空白；请按下方核验任务补原文、反例与边界文献。`;
 }
 
 function dedupeReviewGaps(gaps: TopJournalPackage["researchGaps"]) {
@@ -1624,15 +2850,18 @@ function mergeAiDirections(localDirections: TopJournalPackage["writingDirections
       pitch: cleanAcademic(direction.pitch, local.pitch, 480, "paragraph"),
       targetStyle: cleanAcademic(direction.targetStyle, local.targetStyle, 120, "title"),
       coreMechanism: cleanAcademic(direction.coreMechanism, local.coreMechanism, 360, "paragraph"),
-      empiricalPath: cleanAcademic(direction.empiricalPath, local.empiricalPath, 360, "method"),
-      novelty: cleanAcademic(direction.novelty, local.novelty, 360, "contribution"),
+      empiricalPath: asUnverifiedDesignSuggestion(cleanAcademic(direction.empiricalPath, local.empiricalPath, 360, "method")),
+      novelty: sanitizeReviewContributionClaim(
+        cleanAcademic(direction.novelty, local.novelty, 360, "contribution"),
+        local.novelty,
+      ),
       neededPapers: sanitizeLocalReferenceList(direction.neededPapers, cards, local.neededPapers, 8),
       warning: cleanAcademic(direction.warning, local.warning, 260, "limitation"),
     };
   });
 }
 
-function mergeAiSections(localSections: TopJournalPackage["sections"], aiSections: AiReviewResponse["sections"] | undefined, cards: PaperCard[]) {
+function mergeAiSections(localSections: TopJournalPackage["sections"], aiSections: AiReviewResponse["sections"] | undefined, cards: PaperCard[], allowNarrative: boolean) {
   if (!Array.isArray(aiSections) || !aiSections.length) return localSections;
   return localSections.map((local, index) => {
     const section = aiSections[index];
@@ -1641,21 +2870,36 @@ function mergeAiSections(localSections: TopJournalPackage["sections"], aiSection
       ...local,
       title: cleanAcademic(section.title, local.title, 120, "title"),
       purpose: cleanAcademic(section.purpose, local.purpose, 180, "paragraph"),
-      paragraph: cleanAcademic(section.paragraph, local.paragraph, 900, "paragraph"),
+      paragraph: allowNarrative ? cleanAcademic(section.paragraph, local.paragraph, 900, "paragraph") : local.paragraph,
       evidence: sanitizeLocalReferenceList(section.evidence, cards, local.evidence, 8),
-      gap: cleanAcademic(section.gap, local.gap, 360, "gap"),
-      nextAction: cleanAcademic(section.nextAction, local.nextAction, 220, "paragraph"),
+      gap: allowNarrative ? cleanAcademic(section.gap, local.gap, 360, "gap") : local.gap,
+      nextAction: allowNarrative ? cleanAcademic(section.nextAction, local.nextAction, 220, "paragraph") : local.nextAction,
     };
   });
 }
 
 function sanitizeLocalReferenceList(values: unknown, cards: PaperCard[], fallback: string[] = [], max = 8) {
-  if (!Array.isArray(values) || !values.length) return fallback;
+  if (!Array.isArray(values) || !values.length) return dedupeLocalReferenceLabels(fallback, max);
   const valid = values
     .map((item) => clean(String(item || ""), "", 220))
     .map((item) => matchLocalPaperReference(item, cards))
     .filter(Boolean);
-  return unique(valid).slice(0, max).length ? unique(valid).slice(0, max) : fallback;
+  const deduped = dedupeLocalReferenceLabels(valid, max);
+  return deduped.length ? deduped : dedupeLocalReferenceLabels(fallback, max);
+}
+
+function dedupeLocalReferenceLabels(values: string[], max: number) {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values) {
+    const title = value.replace(/（(?:(?:19|20)\d{2}|年份待核)）$/u, "");
+    const key = normalizeReviewPaperTitle(title).toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    result.push(value);
+    if (result.length >= max) break;
+  }
+  return result;
 }
 
 function matchLocalPaperReference(value: string, cards: PaperCard[]) {
@@ -1671,27 +2915,11 @@ function matchLocalPaperReference(value: string, cards: PaperCard[]) {
 }
 
 function normalizeClusterLabel(card: PaperCard, researchTopic: string) {
-  const text = `${card.topic} ${card.title} ${card.theory} ${card.method} ${card.data} ${card.variables} ${card.finding}`.toLowerCase();
-  if (/社会化服务|agricultural socialized service|service outsourcing/.test(text)) return "农业社会化服务";
-  if (/农民增收|收入|income/.test(text)) return "农民增收";
-  if (/数字农业|数字乡村|智慧农业|digital|ai|人工智能/.test(text)) return "数字农业与数字乡村";
-  if (/绿色|韧性|气候|carbon|climate|green/.test(text)) return "绿色发展与农业韧性";
-  if (/全要素|tfp|生产率|productivity/.test(text)) return "农业生产率与效率";
-  if (/小农户|现代农业|有机衔接/.test(text)) return "小农户与现代农业衔接";
-  if (researchTopic && gapTitleSimilarity(card.title, researchTopic) >= 0.35) return clean(card.topic, clean(card.title, "综合主题", 28), 28);
-  return clean(card.topic, clean(card.title, "综合主题", 28), 28);
+  return classifyReviewCluster(card, researchTopic);
 }
 
-function gapTitle(label: string, researchTopic: string, index: number) {
-  if (/农业社会化服务/.test(label)) return "农业社会化服务如何通过组织与信任机制影响农户行为";
-  if (/农民增收/.test(label)) return "从收入增长转向收入质量、韧性与分配效应";
-  if (/数字/.test(label)) return "数字技术赋能农业的真实约束与作用边界";
-  if (/技术推广|推广体系|extension/.test(label)) return "农业技术推广体系从供给逻辑转向农户采纳效果的机制缺口";
-  if (/生产率|效率|全要素|TFP/i.test(label)) return "农业生产率提升背后的服务、技术与制度协同机制";
-  if (/绿色|韧性/.test(label)) return "气候与绿色转型背景下农业适应能力的微观机制";
-  if (/风险|保险|不确定/.test(label)) return "风险冲击下农户行为、收入韧性与政策支持机制";
-  if (researchTopic) return `${researchTopic}中的未解释机制 ${index + 1}`;
-  return `${label}中的机制缺口 ${index + 1}`;
+function gapTitle(label: string, researchTopic: string) {
+  return buildReviewGapTitle(label, researchTopic);
 }
 
 function buildResearchQuestion(cluster: ThemeCluster, researchTopic: string) {
@@ -1708,13 +2936,13 @@ function buildResearchQuestion(cluster: ThemeCluster, researchTopic: string) {
 function buildFeasibleDesign(cluster: ThemeCluster, weakMethods: boolean, weakTheory: boolean) {
   const methodHint = weakMethods ? "先补充 DID、固定效应、PSM、空间计量或案例比较等方法文献，选择与你数据最匹配的识别路径。" : `可从 ${cluster.methods.slice(0, 3).join("、")} 中挑选最适合的识别策略做比较。`;
   const theoryHint = weakTheory ? "理论上先建立“行为主体-机制-结果”的链条，再决定变量。" : `理论上可比较 ${cluster.theories.slice(0, 3).join("、")} 的解释力。`;
-  return `${theoryHint}${methodHint}`;
+  return `建议方案（未验证）：${theoryHint}${methodHint}`;
 }
 
 function buildDataMethodSuggestion(cluster: ThemeCluster, cards: PaperCard[]) {
   const data = cluster.dataSources.length ? cluster.dataSources.join("、") : unique(cards.map((card) => card.data).filter(isUseful)).slice(0, 4).join("、");
   const methods = cluster.methods.length ? cluster.methods.join("、") : "面板固定效应、DID、空间计量或调查数据分析";
-  return `已有数据线索：${data || "待补充"}。可优先比较方法：${methods}。`;
+  return `建议方案（未验证）：当前卡片中的数据线索为 ${data || "待补充"}；可优先比较 ${methods}，最终方案需结合真实数据可得性和识别条件决定。`;
 }
 
 function buildNextEvidence(cluster: ThemeCluster) {
@@ -1726,10 +2954,16 @@ function buildNextEvidence(cluster: ThemeCluster) {
 }
 
 function buildGapEvidenceSummary(cluster: ThemeCluster) {
-  const papers = cluster.papers.slice(0, 5).map((paper) => `${paper.title}（${paper.year}）`).join("；");
+  const paperTitles = uniqueReviewPaperTitles(cluster.papers.map((paper) => paper.title), 5);
+  const papers = paperTitles
+    .map((title) => {
+      const paper = cluster.papers.find((item) => normalizeReviewPaperTitle(item.title) === title);
+      return `${title}（${paper?.year || "年份待确认"}）`;
+    })
+    .join("；");
   const methodText = cluster.methods.length ? `方法线索包括 ${cluster.methods.slice(0, 4).join("、")}。` : "方法线索仍需补充。";
   const theoryText = cluster.theories.length ? `理论线索包括 ${cluster.theories.slice(0, 4).join("、")}。` : "理论线索仍需补充。";
-  return `当前有 ${cluster.papers.length} 篇相关文献、${cluster.evidenceCount} 条证据/来源句。代表文献：${papers || "待补"}。${theoryText}${methodText}`;
+  return `当前有 ${cluster.papers.length} 篇相关文献、${cluster.evidenceCount} 条可回溯证据线索。代表文献：${papers || "待补"}。${theoryText}${methodText}`;
 }
 
 function buildGapWritableParagraph(cluster: ThemeCluster, gapTitleText: string, evidenceLevelOverride?: "high" | "medium" | "low") {
@@ -1902,6 +3136,10 @@ function fallbackGap(cards: PaperCard[], researchTopic: string) {
     counterEvidenceQueries: ["同主题 相反结论", "同主题 异质性 边界条件", "同主题 方法比较"],
     evidenceCandidates: [],
     evidenceLevel: "low" as const,
+    formalParagraphReady: false,
+    verifiedSynthesisIds: [] as string[],
+    pendingSynthesisIds: [] as string[],
+    paragraphBoundary: "尚未绑定经过用户确认的跨文献判断，因此不能作为正式综述段落。",
     maturityScore: 8,
     maturityLabel: "阅读任务",
     maturityDecision: "暂不建议写成研究空白",
@@ -1932,19 +3170,76 @@ function mechanismSentence(cluster: ThemeCluster) {
 }
 
 function parseKeyInfo(paper: ReviewPaper): Record<string, string> {
+  let reviewableSuggestion: Record<string, string> | null = null;
+  const corpus = buildPaperSourceCorpus(paper);
   for (const extraction of paper.keyInfoExtractions || []) {
-    if (extraction.status !== "confirmed") continue;
     try {
       const parsed = JSON.parse(extraction.resultJson || "{}") as Record<string, unknown>;
-      return Object.fromEntries(Object.entries(parsed).filter(([, value]) => typeof value === "string")) as Record<string, string>;
+      const values = Object.fromEntries(Object.entries(parsed).filter(([, value]) => typeof value === "string")) as Record<string, string>;
+      if (extraction.status === "confirmed") return reviewableSuggestedValues(parsed, values, corpus);
+      if (!reviewableSuggestion && /^(pending|needs_review)$/i.test(extraction.status || "")) {
+        reviewableSuggestion = reviewableSuggestedValues(parsed, values, corpus);
+      }
     } catch {
       continue;
     }
   }
-  return {};
+  return reviewableSuggestion || {};
 }
 
-type ReviewFieldKind = "topic" | "theory" | "method" | "data" | "variables" | "finding" | "contribution" | "limitation" | "gap" | "future" | "paragraph" | "title";
+function reviewableSuggestedValues(parsed: Record<string, unknown>, values: Record<string, string>, corpus: string) {
+  const sources = parsed.sources && typeof parsed.sources === "object" && !Array.isArray(parsed.sources)
+    ? parsed.sources as Record<string, { sourceText?: string; sourceSection?: string; evidenceConfidence?: number }>
+    : {};
+  const lowRiskFields = new Set(["researchTopic", "researchObject", "researchRegion", "relevanceToUser", "studyType"]);
+  const candidates = { ...values };
+  for (const field of ["mainFindings"]) {
+    if (candidates[field]) continue;
+    const sourceText = clean(sources[field]?.sourceText, "", 520);
+    const inferred = inferReviewSuggestionFromSource(field, sourceText);
+    if (inferred) candidates[field] = inferred;
+  }
+  return Object.fromEntries(Object.entries(candidates).filter(([field, value]) => {
+    if (!normalizeFieldForReview(value, keyInfoFieldKind(field))) return false;
+    if (lowRiskFields.has(field)) return true;
+    const source = sources[field];
+    const sourceText = clean(source?.sourceText, "", 520);
+    if (!isAuthenticSourceEvidence(sourceText, corpus)) return false;
+    if (!doesEvidenceSupportField(field, value, sourceText)) return false;
+    const confidence = Number(source?.evidenceConfidence ?? 0);
+    const sourceSection = String(source?.sourceSection || "");
+    const directFindingSource = field === "mainFindings" && /(摘要|结果|结论)/.test(sourceSection) && /(研究发现|结果表明|结果显示|实证结果|本文发现)/.test(sourceText);
+    return Boolean(sourceText) && !/待补证据|未定位|无法定位/.test(sourceSection) && (!confidence || confidence >= 0.45 || directFindingSource);
+  }));
+}
+
+function inferReviewSuggestionFromSource(field: string, sourceText: string) {
+  if (field !== "mainFindings" || !sourceText) return "";
+  const match = sourceText.match(/(?:研究发现|结果表明|结果显示|实证结果|本文发现)[：:,，\s]*(.{18,260}?)(?:[。；;]|$)/);
+  if (!match?.[1]) return "";
+  return clean(`本文发现，${match[1]}`, "", 300);
+}
+
+function keyInfoFieldKind(field: string): ReviewFieldKind {
+  const kinds: Record<string, ReviewFieldKind> = {
+    researchTopic: "topic",
+    theoreticalBases: "theory",
+    researchMethods: "method",
+    dataSources: "data",
+    coreVariables: "variables",
+    mainFindings: "finding",
+    mainArguments: "paragraph",
+    secondaryArguments: "paragraph",
+    academicContribution: "contribution",
+    innovations: "contribution",
+    limitations: "limitation",
+    researchGaps: "gap",
+    futureDirections: "future",
+  };
+  return kinds[field] || "paragraph";
+}
+
+type ReviewFieldKind = "topic" | "theory" | "hypothesis" | "method" | "data" | "variables" | "finding" | "contribution" | "limitation" | "gap" | "future" | "paragraph" | "title";
 
 function safeFirstUseful(values: Array<string | null | undefined>, kind: ReviewFieldKind) {
   return values.map((value) => normalizeFieldForReview(value, kind)).find(isUseful) || "待确认";
@@ -1960,6 +3255,7 @@ function normalizeFieldForReview(value: string | null | undefined, kind: ReviewF
   const text = clean(value, "", max)
     .replace(/^["“”'‘’]+|["“”'‘’]+$/g, "")
     .replace(/^(候选观点|可写观点|AI\s*概括|AI\s*判断|建议|结论|摘要|关键词|关键字)[：:]\s*/i, "")
+    .replace(/^(核心机制|写作价值|经验路径|创新点|风险提醒|研究问题|可能贡献|数据与方法)[：:]\s*/u, "")
     .trim();
   if (!text || pendingPattern.test(text) || isReviewNoise(text)) return "";
 
@@ -1968,6 +3264,7 @@ function normalizeFieldForReview(value: string | null | undefined, kind: ReviewF
   if ((kind === "limitation" || kind === "gap" || kind === "future") && looksLikeUnsupportedListFragment(text)) return "";
   if ((kind === "finding" || kind === "contribution" || kind === "limitation" || kind === "gap" || kind === "future") && isLowInformationAcademicSentence(text)) return "";
   if ((kind === "finding" || kind === "contribution" || kind === "limitation") && /^[A-Za-z\s,.;:'"()%-]{20,}$/.test(text) && !/(find|result|show|suggest|indicat|conclud|limit|gap|future|contribut|effect|impact|mechanism|evidence)/i.test(text)) return "";
+  if (kind === "hypothesis" && !isUsableReviewHypothesis(text)) return "";
 
   return text;
 }
@@ -2087,6 +3384,7 @@ function canonicalReviewLabels(values: string[], kind: ReviewLabelKind = "generi
 
 function normalizeReviewLabel(value: string) {
   return clean(value, "", 50)
+    .replace(/^数据来源[：:]?国家统计局官网$/u, "国家统计局统计数据")
     .replace(/问卷调查研究/g, "问卷/调查研究")
     .replace(/问卷调查/g, "问卷/调查研究")
     .replace(/调查问卷/g, "问卷/调查研究")

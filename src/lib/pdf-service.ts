@@ -5,11 +5,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { storagePathForKey } from "@/lib/storage";
-import { assessTextQuality, cleanExtractedText, cleanReadablePageText, safeCleanValue } from "@/lib/text-quality";
+import { assessReadableTextIntegrity, assessTextQuality, cleanExtractedText, cleanReadablePageText, safeCleanValue } from "@/lib/text-quality";
+import { resolvePdfUtility } from "@/lib/pdf-runtime";
 
 const require = createRequire(import.meta.url);
 const execFileAsync = promisify(execFile);
-const popplerPdfToTextCommand = process.env.PDFTOTEXT_PATH || "pdftotext";
+const popplerPdfToTextCommand = resolvePdfUtility("pdftotext", "PDFTOTEXT_PATH");
 const pdfParse = require("pdf-parse/lib/pdf-parse.js") as (
   buffer: Buffer,
   options?: { pagerender?: (pageData: PdfJsPage) => Promise<string>; max?: number; version?: string },
@@ -32,6 +33,7 @@ export type ExtractedPdfText = {
   pages: { pageNumber: number; content: string }[];
   extraction: {
     method: "pdf_text_layer" | "poppler_pdftotext";
+    layoutMode?: "raw" | "layout";
     renderedPages: number;
     qualityUsable: boolean;
     qualityScore: number;
@@ -51,6 +53,9 @@ export type ExtractedPdfText = {
 
 export async function extractPdfText(storageKey: string): Promise<ExtractedPdfText> {
   const pdfPath = storagePathForKey(storageKey);
+  const bestPopplerExtraction = await tryExtractBestWithPoppler(pdfPath, {});
+  if (bestPopplerExtraction) return bestPopplerExtraction;
+
   const buffer = await readFile(pdfPath);
   const pages: { pageNumber: number; content: string }[] = [];
   const result = await pdfParse(buffer, {
@@ -103,18 +108,7 @@ export async function extractPdfText(storageKey: string): Promise<ExtractedPdfTe
     },
   };
 
-  const popplerContext = {
-    metadataText: fallbackText || text,
-    metadataTitle: metadataTitle || undefined,
-    expectedPageCount: result.numpages ?? pageTexts.length,
-  };
-  const [popplerRawExtraction, popplerLayoutExtraction] = await Promise.all([
-    tryExtractWithPoppler(pdfPath, popplerContext, "raw"),
-    tryExtractWithPoppler(pdfPath, popplerContext, "layout"),
-  ]);
-  const bestPopplerExtraction = chooseBestPopplerExtraction(popplerRawExtraction, popplerLayoutExtraction);
-
-  return chooseBestPdfExtraction(pdfJsExtraction, bestPopplerExtraction);
+  return pdfJsExtraction;
 }
 
 type PopplerContext = {
@@ -123,7 +117,23 @@ type PopplerContext = {
   expectedPageCount?: number;
 };
 
-async function tryExtractWithPoppler(pdfPath: string, context: PopplerContext, mode: "raw" | "layout"): Promise<ExtractedPdfText | null> {
+async function tryExtractBestWithPoppler(pdfPath: string, context: PopplerContext) {
+  // Both commands are concurrent, but selection must be deterministic. The old
+  // race made dual-column reading order depend on which process finished first.
+  const [raw, layout] = await Promise.all([
+    tryExtractWithPoppler(pdfPath, context, "raw"),
+    tryExtractWithPoppler(pdfPath, context, "layout"),
+  ]);
+  return chooseBestPopplerExtraction(raw, layout);
+}
+
+async function tryExtractWithPoppler(
+  pdfPath: string,
+  context: PopplerContext,
+  mode: "raw" | "layout",
+  signal?: AbortSignal,
+): Promise<ExtractedPdfText | null> {
+  const startedAt = performance.now();
   const tempDir = await mkdtemp(path.join(tmpdir(), "literature-workbench-pdftext-"));
   const outPath = path.join(tempDir, "text.txt");
 
@@ -133,6 +143,7 @@ async function tryExtractWithPoppler(pdfPath: string, context: PopplerContext, m
       timeout: 45_000,
       windowsHide: true,
       maxBuffer: 1024 * 1024 * 32,
+      signal,
     });
 
     const raw = await readFile(outPath, "utf8");
@@ -154,13 +165,14 @@ async function tryExtractWithPoppler(pdfPath: string, context: PopplerContext, m
     const quality = adjustQualityForPageCoverage(assessTextQuality(text), pages);
     const sections = detectPdfSections(text);
 
-    return {
+    const extraction: ExtractedPdfText = {
       text,
       metadataText: text || context.metadataText,
       pageCount: context.expectedPageCount || rawPages.length,
       pages,
       extraction: {
         method: "poppler_pdftotext",
+        layoutMode: mode,
         renderedPages: rawPages.length,
         qualityUsable: quality.usable,
         qualityScore: quality.score,
@@ -173,44 +185,54 @@ async function tryExtractWithPoppler(pdfPath: string, context: PopplerContext, m
         metadataTitle: context.metadataTitle || sections.metadataTitle,
       },
     };
-  } catch {
+    if (process.env.WORKBENCH_DEBUG_PDF === "1") {
+      console.info(
+        `[pdf-text] ${path.basename(pdfPath)} ${mode} ${(performance.now() - startedAt).toFixed(0)}ms ${text.length} chars score ${quality.score.toFixed(2)} usable ${quality.usable}`,
+      );
+    }
+    return extraction;
+  } catch (error) {
+    if (process.env.WORKBENCH_DEBUG_PDF === "1") {
+      const message = error instanceof Error ? error.message : String(error);
+      console.info(`[pdf-text] ${path.basename(pdfPath)} ${mode} failed after ${(performance.now() - startedAt).toFixed(0)}ms: ${message}`);
+    }
     return null;
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
 }
 
-function chooseBestPopplerExtraction(left: ExtractedPdfText | null, right: ExtractedPdfText | null) {
-  if (!left) return right;
-  if (!right) return left;
-  return extractionSelectionScore(right) > extractionSelectionScore(left) + 0.03 ? right : left;
+function chooseBestPopplerExtraction(raw: ExtractedPdfText | null, layout: ExtractedPdfText | null) {
+  if (!raw) return layout;
+  if (!layout) return raw;
+  const rawScore = extractionSelectionScore(raw);
+  const layoutScore = extractionSelectionScore(layout);
+  const rawPenalty = extractionLayoutPenalty(raw.text);
+  const layoutPenalty = extractionLayoutPenalty(layout.text);
+  if (!raw.extraction.qualityUsable && layout.extraction.qualityUsable) return layout;
+  if (raw.extraction.qualityUsable && !layout.extraction.qualityUsable) return raw;
+
+  const rawRetainsBody = raw.text.length >= Math.max(600, layout.text.length * 0.78);
+  const rawIsNotMateriallyNoisier = rawPenalty <= layoutPenalty + 0.06;
+  const rawIsCompetitive = rawScore >= layoutScore - 0.16;
+  if (rawRetainsBody && rawIsNotMateriallyNoisier && rawIsCompetitive) return raw;
+
+  if (layoutScore >= rawScore + 0.22 && layoutPenalty <= rawPenalty && layout.text.length >= raw.text.length * 0.85) return layout;
+  return rawScore >= layoutScore ? raw : layout;
 }
 
 function cleanPopplerPageText(text: string) {
   return text
     .replace(/\r/g, "\n")
     .replace(/\u0000/g, "")
+    .replace(/\u00ad\s*/g, "")
+    .replace(/[\u200b-\u200d\ufeff]/g, "")
     .split("\n")
     .map((line) => line.replace(/[ \t]+$/g, ""))
     .join("\n")
     .replace(/[ \t]{3,}/g, "  ")
     .replace(/\n{4,}/g, "\n\n")
     .trim();
-}
-
-function chooseBestPdfExtraction(pdfJs: ExtractedPdfText, poppler: ExtractedPdfText | null) {
-  if (!poppler?.text) return pdfJs;
-
-  const pdfJsScore = extractionSelectionScore(pdfJs);
-  const popplerScore = extractionSelectionScore(poppler);
-  const pdfJsReadable = pdfJs.extraction.readablePages / Math.max(pdfJs.extraction.totalTextPages, 1);
-  const popplerReadable = poppler.extraction.readablePages / Math.max(poppler.extraction.totalTextPages, 1);
-  const popplerHasMeaningfulGain =
-    popplerScore >= pdfJsScore + 0.08 ||
-    (poppler.extraction.qualityUsable && !pdfJs.extraction.qualityUsable) ||
-    (poppler.text.length > pdfJs.text.length * 1.15 && popplerReadable >= Math.max(0.5, pdfJsReadable));
-
-  return popplerHasMeaningfulGain ? poppler : pdfJs;
 }
 
 function extractionSelectionScore(extraction: ExtractedPdfText) {
@@ -228,10 +250,11 @@ function extractionLayoutPenalty(text: string) {
   const severeBrokenEnglish = (sample.match(/\b(?:ag ricultural|pr ovision|la rgely|coun tries|serv ices|deli very|mod alities|analys is|coun ty|res earch|inter ference)\b/gi) || []).length;
   const tableNoise = (sample.match(/(?:\d+\.\d+%?\s*){4,}|(?:\[\d+\]\s*){5,}|[|\\`]{2,}/g) || []).length;
   const mixedLanguageNoise = (sample.match(/[A-Za-z]{8,}[\u4e00-\u9fff]{2,}|[\u4e00-\u9fff]{2,}[A-Za-z]{8,}/g) || []).length;
+  const integrityPenalty = assessReadableTextIntegrity(sample).penalty;
   penalty += Math.min(severeBrokenEnglish * 0.018, 0.16);
   penalty += Math.min(tableNoise * 0.02, 0.18);
   penalty += Math.min(mixedLanguageNoise * 0.012, 0.12);
-  return penalty;
+  return Math.min(penalty + integrityPenalty, 0.65);
 }
 
 function adjustQualityForPageCoverage(
@@ -279,7 +302,7 @@ function stripRepeatedPageFurniture(pages: { pageNumber: number; content: string
     }
   }
 
-  const repeatedThreshold = Math.max(3, Math.ceil(pages.length * 0.35));
+  const repeatedThreshold = Math.max(3, Math.ceil(pages.length * 0.25));
   return pages.map((page) => {
     const lines = page.content
       .split("\n")
@@ -299,7 +322,12 @@ function stripRepeatedPageFurniture(pages: { pageNumber: number; content: string
 }
 
 function normalizeFurnitureLine(line: string) {
-  return line.replace(/\s+/g, " ").trim().toLowerCase();
+  return line
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/&/g, "and")
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, "")
+    .trim();
 }
 
 function isObviousPageFurniture(line: string) {

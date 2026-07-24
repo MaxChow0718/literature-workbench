@@ -1,4 +1,5 @@
 import { PrismaClient } from "@prisma/client";
+import { isTitleDerivedTopicPaste, normalizeResearchObjectCandidate } from "../src/lib/academic-topic.mjs";
 
 const prisma = new PrismaClient();
 
@@ -59,6 +60,19 @@ function looksBadJudgment(value) {
   if (text.length > 220 && !/[。！？；.!?;]/.test(text.slice(0, 180))) return true;
   if (/^[A-Za-z][A-Za-z\s,;:.()-]{90,}$/.test(text) && !hasCjk(text)) return true;
   return false;
+}
+
+function looksBadEvidenceText(value) {
+  const text = clean(value);
+  if (!text) return true;
+  const words = text.match(/[A-Za-z]+(?:[-'][A-Za-z]+)*/g) || [];
+  const isReadableEnglishSentence =
+    !hasCjk(text) &&
+    words.length >= 8 &&
+    /[.!?;]/.test(text) &&
+    !/(?:\b\w\b\s+){5,}|(?:[A-Za-z]\s){8,}/.test(text);
+  if (isReadableEnglishSentence) return false;
+  return looksBadJudgment(text);
 }
 
 function titleTextMismatch(paper) {
@@ -196,6 +210,8 @@ function fieldSourceIssues(paper, field) {
   const value = clean(paperKeyInfoValue(paper, field));
   const source = latestFieldSource(paper, field);
   const issues = [];
+  if (field === "researchTopic" && isTitleDerivedTopicPaste(value, paper.title)) issues.push("researchTopic 直接照抄带体例修饰的题名");
+  if (field === "researchObject" && value && !looksPlaceholder(value) && !normalizeResearchObjectCandidate(value)) issues.push("researchObject 不是紧凑的研究对象名词短语");
   if (value && looksLikeUntranslatedEnglish(value)) issues.push(`${field} 缺少中文解释`);
   if (value && source?.sourceText && tooCloseToSource(value, source.sourceText)) issues.push(`${field} 疑似直接贴原文`);
   if (source?.suggestion && source?.sourceText && tooCloseToSource(source.suggestion, source.sourceText)) issues.push(`${field} AI建议疑似直接贴原文`);
@@ -231,7 +247,7 @@ function scoreCompleteness(paper) {
   if (looksPlaceholder(paper.abstract)) missing.push("摘要");
   if (sourceMismatch) missing.push("title-text mismatch");
   return {
-    score: Math.max(0, 100 - missing.length * 14 - citationGaps.length * 4),
+    score: Math.max(0, 100 - missing.length * 14 - citationGaps.length * 8),
     missing,
     citationGaps,
   };
@@ -269,12 +285,12 @@ function scoreKeyInfo(paper) {
     0,
     100 -
       unresolvedMissingCore.length * 8 -
-      pendingCore.length * 3 -
+      pendingCore.length * 7 -
       explainedMissingCore.length * 1 -
       badCore.length * 16 -
       optionalUnresolved.length * 8 -
       sourceIssues.length * 8 -
-      (confirmedExtraction ? 0 : pendingExtraction ? 4 : 14),
+      (confirmedExtraction ? 0 : pendingExtraction ? 10 : 18),
   );
   return {
     score,
@@ -289,18 +305,35 @@ function scoreKeyInfo(paper) {
   };
 }
 
+function evidenceRecordIsInactive(item) {
+  const marker = clean(
+    [item.note, item.tags, item.credibilityNote, item.relevanceNote]
+      .filter(Boolean)
+      .join(" "),
+  );
+  return /原文无法定位|不可采用|已失效|已撤销/.test(marker) || /自动候选/.test(clean(item.tags));
+}
+
 function scoreEvidence(paper) {
-  const evidenceCount = paper.excerpts.length + paper.evidences.length + paper.evidenceLinks.length;
+  const activeExcerpts = paper.excerpts.filter((item) => !evidenceRecordIsInactive(item));
+  const activeEvidences = paper.evidences.filter((item) => !evidenceRecordIsInactive(item));
+  const activeEvidenceLinks = paper.evidenceLinks.filter((item) => !evidenceRecordIsInactive(item));
+  const materialCount = activeExcerpts.length;
+  const formalEvidenceCount = activeEvidences.length + activeEvidenceLinks.length;
+  const evidenceCount = materialCount + formalEvidenceCount;
   const pendingEvidenceSuggestions = paper.aiSuggestions?.length || 0;
   const issues = [];
   if (evidenceCount === 0 && pendingEvidenceSuggestions === 0) issues.push("没有摘录/证据句");
   if (evidenceCount === 0 && pendingEvidenceSuggestions > 0) issues.push("只有候选证据，尚未确认入链");
-  if (paper.excerpts.some((item) => looksBadJudgment(item.content))) issues.push("摘录疑似低质");
-  if (paper.evidences.some((item) => looksBadJudgment(item.originalText))) issues.push("证据链疑似低质");
-  const candidateBonus = Math.min(pendingEvidenceSuggestions * 5, 15);
+  if (activeExcerpts.some((item) => looksBadEvidenceText(item.content))) issues.push("摘录疑似低质");
+  if (activeEvidences.some((item) => looksBadEvidenceText(item.originalText))) issues.push("证据链疑似低质");
+  const candidateBonus = Math.min(pendingEvidenceSuggestions * 2, 6);
+  const rawScore = 8 + Math.min(materialCount * 5, 20) + Math.min(formalEvidenceCount * 14, 56) + candidateBonus - issues.length * 10;
   return {
-    score: Math.max(0, Math.min(100, 55 + evidenceCount * 12 + candidateBonus - issues.length * 12)),
+    score: Math.max(0, Math.min(formalEvidenceCount ? 92 : 35, rawScore)),
     evidenceCount,
+    materialCount,
+    formalEvidenceCount,
     pendingEvidenceSuggestions,
     issues,
   };
@@ -309,14 +342,17 @@ function scoreEvidence(paper) {
 function scoreKnowledge(paper) {
   const nodeCount = paper.knowledgeNodes.length;
   const confirmed = paper.knowledgeNodes.filter((item) => item.node.confirmedByUser || item.node.status !== "draft").length;
+  const completed = paper.knowledgeNodes.filter((item) => item.node.confirmedByUser && item.node.status === "completed").length;
   const issues = [];
   if (nodeCount === 0) issues.push("未进入知识网络");
   if (nodeCount > 0 && confirmed === 0) issues.push("节点仍未确认");
   if (paper.knowledgeNodes.some((item) => looksBadJudgment(item.node.title))) issues.push("节点标题疑似低质");
+  const rawScore = 10 + Math.min(confirmed * 10, 50) + Math.min(completed * 15, 30) - issues.length * 12;
   return {
-    score: Math.max(0, Math.min(100, 50 + nodeCount * 8 + confirmed * 8 - issues.length * 18)),
+    score: Math.max(0, Math.min(confirmed ? 92 : 35, rawScore)),
     nodeCount,
     confirmed,
+    completed,
     issues,
   };
 }
@@ -343,9 +379,9 @@ async function main() {
     include: {
       authors: { include: { author: true } },
       pageTexts: { select: { id: true }, take: 2 },
-      excerpts: { select: { content: true }, take: 5 },
-      evidences: { select: { originalText: true }, take: 5 },
-      evidenceLinks: { select: { originalText: true }, take: 5 },
+      excerpts: { select: { content: true, note: true, tags: true }, take: 5 },
+      evidences: { select: { originalText: true, credibilityNote: true }, take: 5 },
+      evidenceLinks: { select: { originalText: true, relevanceNote: true }, take: 5 },
       keyInfoExtractions: { select: { status: true, resultJson: true, createdAt: true }, orderBy: { createdAt: "desc" }, take: 5 },
       aiSuggestions: { where: { type: "evidence_claim", status: "pending" }, select: { id: true }, take: 5 },
       knowledgeNodes: {

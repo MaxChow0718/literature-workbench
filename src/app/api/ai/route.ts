@@ -12,6 +12,10 @@ export async function POST(request: Request) {
   switch (action) {
     case "translate":
       return NextResponse.json(await aiService.translateText(body.text || "", body.sourceLang, body.targetLang, glossary));
+    case "explain":
+      return NextResponse.json(
+        await aiService.explainAcademicText({ text: body.text || "", context: body.context || "", language: body.language || "zh" }),
+      );
     case "rewrite":
       return NextResponse.json(await aiService.rewriteAcademicText(body.text || "", body.mode, body.language));
     case "extractKeyInfo":
@@ -24,7 +28,7 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           error: "未知 AI action",
-          expectedActions: ["translate", "rewrite", "extractKeyInfo", "extractTheories", "extractMethods"],
+          expectedActions: ["translate", "explain", "rewrite", "extractKeyInfo", "extractTheories", "extractMethods"],
           received: action || null,
         },
         { status: 400 },

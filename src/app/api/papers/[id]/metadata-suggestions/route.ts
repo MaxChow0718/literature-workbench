@@ -2,14 +2,19 @@ import { NextResponse } from "next/server";
 import { getDefaultUserId } from "@/lib/bootstrap";
 import { aiService } from "@/lib/ai-service";
 import { lookupOpenMetadata } from "@/lib/metadata-lookup";
+import { inspectPublicationJournalIntegrity, inspectPublicationYearIntegrity, isTraceableLocalJournalCandidate } from "@/lib/metadata-integrity.mjs";
+import { selectPreferredAuthorMetadata } from "@/lib/metadata-verification.mjs";
+import { citationSearchStem, extractLocalCitationMetadata } from "@/lib/local-citation-metadata.mjs";
 import { extractPdfText } from "@/lib/pdf-service";
 import { prisma } from "@/lib/prisma";
 import {
   assessTextQuality,
+  chooseBestMetadataTitle,
   cleanExtractedText,
   extractMetadataFromText,
   filenameTitle,
   isUsefulFileTitle,
+  isLikelyCorruptedPaperTitle,
   isUsefulMetadataTitle,
   safeCleanValue,
 } from "@/lib/text-quality";
@@ -32,6 +37,9 @@ type MetadataSuggestions = {
   doi?: string;
   keywords?: string;
   abstract?: string;
+  volume?: string;
+  issue?: string;
+  pages?: string;
 };
 
 type MetadataQualityGate = {
@@ -55,12 +63,22 @@ type MetadataFieldDiagnostic = {
   canApply: boolean;
 };
 
+type LocalCitationPaper = {
+  id: string;
+  title: string;
+  extractedText: string | null;
+  pdfText: string | null;
+};
+
 export async function POST(_: Request, context: Context) {
   const { id } = await context.params;
   const userId = await getDefaultUserId();
   const paper = await prisma.paper.findFirst({
     where: { id, userId },
-    include: { authors: { include: { author: true }, orderBy: { order: "asc" } } },
+    include: {
+      authors: { include: { author: true }, orderBy: { order: "asc" } },
+      pageTexts: { orderBy: { pageNumber: "asc" }, take: 4, select: { pageNumber: true, content: true } },
+    },
   });
 
   if (!paper) return NextResponse.json({ error: "文献不存在。" }, { status: 404 });
@@ -83,32 +101,100 @@ export async function POST(_: Request, context: Context) {
 
   const sourceText = cleanExtractedText(paper.extractedText || paper.pdfText || metadataSourceText || paper.abstract || paper.title);
   const quality = assessTextQuality(sourceText);
-  const metadata = extractMetadataFromText(metadataSourceText, paper.fileName);
+  const layoutMetadata = extractMetadataFromText(metadataSourceText, paper.fileName);
+  const readableMetadata = extractMetadataFromText(sourceText, paper.fileName);
+  const metadata = {
+    ...readableMetadata,
+    ...layoutMetadata,
+    title: chooseBestMetadataTitle(layoutMetadata.title, readableMetadata.title),
+    authors: layoutMetadata.authors || readableMetadata.authors,
+    abstract: layoutMetadata.abstract || readableMetadata.abstract,
+    keywords: layoutMetadata.keywords || readableMetadata.keywords,
+    doi: layoutMetadata.doi || readableMetadata.doi,
+    year: layoutMetadata.year || readableMetadata.year,
+    journal: layoutMetadata.journal || readableMetadata.journal,
+  };
   const authorText = paper.authors.map((item) => item.author.name).join("; ");
   const fileTitle = filenameTitle(paper.fileName);
   const titleForLookup = chooseTitleSuggestion(isWeakTitle(paper.title) ? metadata.title : paper.title, metadata.title, fileTitle);
-  const openMetadata = await lookupOpenMetadata({
-    title: titleForLookup,
-    doi: paper.doi || metadata.doi,
-    authors: authorText || metadata.authors,
+  const citationStem = citationSearchStem(paper.title);
+  const [openMetadata, localCitationPapers] = await Promise.all([
+    lookupOpenMetadata({
+      title: titleForLookup,
+      doi: paper.doi || metadata.doi,
+      authors: authorText || metadata.authors,
+    }),
+    citationStem
+      ? prisma.paper.findMany({
+          where: {
+            userId,
+            id: { not: paper.id },
+            OR: [{ extractedText: { contains: citationStem } }, { pdfText: { contains: citationStem } }],
+          },
+          select: { id: true, title: true, extractedText: true, pdfText: true },
+          take: 24,
+        })
+      : Promise.resolve<LocalCitationPaper[]>([]),
+  ]);
+  const localCitationMetadata = extractLocalCitationMetadata({
+    title: paper.title,
+    documents: localCitationPapers.map((item) => ({
+      paperId: item.id,
+      paperTitle: item.title,
+      text: item.extractedText || item.pdfText || "",
+    })),
   });
+  const yearIntegrity = inspectPublicationYearIntegrity({ ...paper, extractedText: metadataSourceText });
+  const journalIntegrity = inspectPublicationJournalIntegrity(paper);
+  const localJournalCandidate = isTraceableLocalJournalCandidate(metadata.journal, paper.pageTexts, metadataSourceText) ? metadata.journal : undefined;
+  const exactDoiMetadata = sameMetadataValue(paper.doi || metadata.doi, openMetadata?.doi);
+  const verifiedLocalDoi = sameMetadataValue(metadata.doi, openMetadata?.doi) ? metadata.doi : undefined;
+  const verifiedCurrentDoi = !paper.doi || sameMetadataValue(paper.doi, openMetadata?.doi) ? paper.doi : undefined;
+  const openYearConfidence = openMetadata?.sources?.year?.confidence ?? 0;
+  const openJournalConfidence = openMetadata?.sources?.journal?.confidence ?? 0;
+  const usableLocalCitationMetadata =
+    (localCitationMetadata?.confidence ?? 0) >= 0.78 && localCitationMetadata?.journal && localCitationMetadata?.year
+      ? localCitationMetadata
+      : null;
+  const preferredYear =
+    yearIntegrity.shouldReplace || yearIntegrity.shouldFill
+      ? yearIntegrity.candidateYear
+      : exactDoiMetadata && openMetadata?.year && openYearConfidence >= 0.8
+        ? openMetadata.year
+        : undefined;
+  const preferredJournal =
+    journalIntegrity.shouldReplace || journalIntegrity.shouldFill
+      ? journalIntegrity.candidateJournal
+      : exactDoiMetadata && openMetadata?.journal && openJournalConfidence >= 0.78
+        ? openMetadata.journal
+        : undefined;
 
   const suggestions: MetadataSuggestions = {
     title: chooseTitleSuggestion(openMetadata?.title, metadata.title, fileTitle, isWeakTitle(paper.title) ? "" : paper.title),
-    authors: chooseSuggestion(openMetadata?.authors, metadata.authors, authorText),
-    journal: chooseJournalSuggestion({ title: paper.title, doi: paper.doi || metadata.doi }, paper.journal, openMetadata?.journal, metadata.journal),
-    year: chooseYearSuggestion(paper.year, openMetadata?.year, metadata.year),
-    doi: chooseSuggestion(paper.doi, openMetadata?.doi, metadata.doi),
+    authors: selectPreferredAuthorMetadata(openMetadata?.authors, usableLocalCitationMetadata?.authors, metadata.authors, authorText),
+    journal: chooseJournalSuggestion(
+      { title: paper.title, doi: paper.doi || metadata.doi },
+      preferredJournal,
+      usableLocalCitationMetadata?.journal,
+      paper.journal,
+      openMetadata?.journal,
+      localJournalCandidate,
+    ),
+    year: chooseYearSuggestion(preferredYear, usableLocalCitationMetadata?.year, paper.year, openMetadata?.year, metadata.year),
+    doi: chooseSuggestion(verifiedCurrentDoi, openMetadata?.doi, verifiedLocalDoi),
     keywords: chooseSuggestion(metadata.keywords, openMetadata?.keywords, paper.keywords),
     abstract: chooseAbstractSuggestion(metadata.abstract, openMetadata?.abstract, paper.abstract),
+    volume: chooseSuggestion(openMetadata?.volume, paper.volume),
+    issue: chooseSuggestion(paper.issue, usableLocalCitationMetadata?.issue, openMetadata?.issue),
+    pages: chooseSuggestion(paper.pages, usableLocalCitationMetadata?.pages, openMetadata?.pages),
   };
 
   const sources: Record<string, SuggestionSource> = {};
   addLocalSource(sources, "title", metadata.title, "PDF 正文/元数据", 0.78, "根据首页题名区、PDF 元数据或正文标题推断。");
   addLocalSource(sources, "authors", metadata.authors, "PDF 正文/文件名", 0.68, "根据作者行或文件名末尾作者信息推断。");
-  addLocalSource(sources, "journal", metadata.journal, "PDF 首页/期刊行", 0.66, "根据首页期刊名称、卷期或已知期刊线索推断。");
+  addLocalSource(sources, "journal", localJournalCandidate, "PDF 首页/期刊行", 0.66, "根据首页或页眉中的期刊名称、卷期线索推断。");
   addLocalSource(sources, "year", metadata.year ? String(metadata.year) : "", "PDF 首页/文件名", 0.64, "根据卷期、收稿日期或文件名年份推断。");
-  addLocalSource(sources, "doi", metadata.doi, "PDF 正文 DOI", 0.86, "根据 DOI 规则匹配。");
+  addLocalSource(sources, "doi", verifiedLocalDoi, "PDF 正文 DOI + 开放元数据核验", 0.88, "PDF DOI 已通过开放元数据题名一致性核验。");
   addLocalSource(sources, "keywords", metadata.keywords, "关键词段", 0.78, "根据 Keywords/关键词字段提取。");
   addLocalSource(sources, "abstract", metadata.abstract, "原文摘要段", 0.86, "从 PDF 摘要段提取。");
   mergeOpenMetadataSources(sources, openMetadata?.sources);
@@ -119,10 +205,18 @@ export async function POST(_: Request, context: Context) {
     fileTitle,
     currentTitle: paper.title,
   });
+  syncSimpleMetadataSource(sources, "authors", suggestions.authors, {
+    openValue: openMetadata?.authors,
+    openSource: openMetadata?.sources?.authors,
+    metadataValue: metadata.authors,
+    currentValue: authorText,
+    localSource: "PDF 正文/文件名",
+    localReason: "根据作者行或文件名末尾作者信息推断；开放来源若只返回作者子集，不会覆盖更完整的当前作者列表。",
+  });
   syncSimpleMetadataSource(sources, "journal", suggestions.journal, {
     openValue: openMetadata?.journal,
     openSource: openMetadata?.sources?.journal,
-    metadataValue: metadata.journal,
+    metadataValue: localJournalCandidate,
     currentValue: paper.journal,
     localSource: "PDF 首页/期刊线索",
     localReason: "根据 PDF 首页、页眉页脚、卷期或已知期刊线索推断。",
@@ -138,11 +232,28 @@ export async function POST(_: Request, context: Context) {
   syncSimpleMetadataSource(sources, "doi", suggestions.doi, {
     openValue: openMetadata?.doi,
     openSource: openMetadata?.sources?.doi,
-    metadataValue: metadata.doi,
-    currentValue: paper.doi,
-    localSource: "PDF 正文 DOI",
-    localReason: "根据 DOI 规则在 PDF 文本中匹配。",
+    metadataValue: verifiedLocalDoi,
+    currentValue: verifiedCurrentDoi,
+    localSource: "PDF 正文 DOI + 开放元数据核验",
+    localReason: "PDF DOI 已通过开放元数据题名一致性核验。",
   });
+  applyLocalCitationMetadataSources(sources, suggestions, localCitationMetadata);
+  if ((journalIntegrity.shouldReplace || journalIntegrity.shouldFill) && sameMetadataValue(suggestions.journal, journalIntegrity.candidateJournal)) {
+    sources.journal = {
+      label: "期刊",
+      source: "PDF 页眉/卷期",
+      confidence: journalIntegrity.confidence,
+      reason: `${journalIntegrity.reason}；${journalIntegrity.sources.map((item: { source?: string }) => item.source).filter(Boolean).join("；")}`,
+    };
+  }
+  if ((yearIntegrity.shouldReplace || yearIntegrity.shouldFill) && sameMetadataValue(suggestions.year, yearIntegrity.candidateYear)) {
+    sources.year = {
+      label: "年份",
+      source: "PDF 页眉与 DOI 交叉校验",
+      confidence: yearIntegrity.confidence,
+      reason: `${yearIntegrity.reason}；${yearIntegrity.sources.map((item: { source?: string }) => item.source).filter(Boolean).join("；")}`,
+    };
+  }
 
   let aiAbstractWarning = "";
   if (!suggestions.abstract && quality.usable) {
@@ -171,6 +282,14 @@ export async function POST(_: Request, context: Context) {
     openMetadata
       ? `已获得 ${openMetadata.providers?.join(" + ") || openMetadata.provider} 元数据/DOI 线索，置信度约 ${Math.round(openMetadata.confidence * 100)}%。`
       : "未找到稳定的开放元数据，优先使用 PDF 线索和已有字段。",
+    metadata.journal && !localJournalCandidate && !paper.journal && !openMetadata?.journal
+      ? `全文中出现“${metadata.journal}”，但它不在首页或页眉的可追溯位置，可能来自参考文献，系统已禁止自动采用。`
+      : "",
+    localCitationMetadata
+      ? `已在 ${localCitationMetadata.independentSources} 篇本地文献的参考文献中交叉匹配到题录；它只作为可追溯建议，仍需你核对原论文首页。`
+      : "",
+    yearIntegrity.conflict && !yearIntegrity.shouldReplace ? yearIntegrity.reason : "",
+    journalIntegrity.conflict && !journalIntegrity.shouldReplace ? journalIntegrity.reason : "",
     openMetadata?.openAccessUrl
       ? "发现开放访问全文链接候选：可保存为开放获取链接；系统只使用合法开放访问、用户上传或用户已有权限的来源，不绕过付费墙。"
       : "",
@@ -208,6 +327,7 @@ export async function POST(_: Request, context: Context) {
         }
       : null,
     openMetadata,
+    localCitationMetadata,
     textQuality: {
       usable: quality.usable,
       score: Number(quality.score.toFixed(2)),
@@ -215,6 +335,35 @@ export async function POST(_: Request, context: Context) {
     },
     reviewReminder: "系统建议只负责减少手填；保存前请确认题名、作者、期刊、年份、DOI 和摘要来源。DOI 前缀推断只作为候选，不会下载全文或绕过数据库权限。",
   });
+}
+
+function applyLocalCitationMetadataSources(
+  sources: Record<string, SuggestionSource>,
+  suggestions: MetadataSuggestions,
+  localMetadata?: {
+    authors?: string;
+    journal?: string;
+    year?: number;
+    issue?: string;
+    pages?: string;
+    confidence?: number;
+    independentSources?: number;
+    sources?: Array<{ paperId?: string; paperTitle?: string; snippet?: string }>;
+  } | null,
+) {
+  if (!localMetadata) return;
+  const sourcePapers = (localMetadata.sources ?? []).map((item) => item.paperTitle).filter(Boolean).slice(0, 3).join("；");
+  const reason = `在 ${localMetadata.independentSources || 1} 篇本地文献的参考文献中找到一致题录${sourcePapers ? `，来源包括：${sourcePapers}` : ""}。`;
+  for (const field of ["authors", "journal", "year", "issue", "pages"] as const) {
+    if (!sameMetadataValue(suggestions[field], localMetadata[field])) continue;
+    sources[field] = {
+      label: fieldLabel(field),
+      source: "本地参考文献交叉验证",
+      confidence: Number(localMetadata.confidence || 0.78),
+      reason,
+      url: localMetadata.sources?.[0]?.paperId ? `/papers/${localMetadata.sources[0].paperId}` : undefined,
+    };
+  }
 }
 
 function chooseSuggestion(...values: Array<string | number | null | undefined>) {
@@ -564,6 +713,18 @@ function metadataFieldMissingAdvice(field: MetadataFieldKey, quality: ReturnType
       reason: "未找到可读摘要段；摘要粘连、乱码或过短时会被拦截。",
       nextAction: "从原文摘要段复制，或生成 AI 摘要草稿后人工复核再保存。",
     },
+    volume: {
+      reason: "开放元数据和 PDF 首页都没有给出可信卷号。",
+      nextAction: "可从期刊官网或 PDF 页眉补充；阅读阶段允许先留空。",
+    },
+    issue: {
+      reason: "开放元数据和 PDF 首页都没有给出可信期号。",
+      nextAction: "可从期刊官网或 PDF 页眉补充；阅读阶段允许先留空。",
+    },
+    pages: {
+      reason: "开放元数据和 PDF 首页都没有给出文章页码范围。",
+      nextAction: "正式投稿前从期刊官网或 PDF 书目信息补充；阅读阶段允许先留空。",
+    },
   };
   return { blocked: false, ...guides[field] };
 }
@@ -590,7 +751,7 @@ function isUsefulAiAbstractDraft(value?: string | null) {
 
 function isWeakTitle(title?: string | null) {
   const value = safeCleanValue(title, "", 220);
-  return !value || !isUsefulMetadataTitle(value) || /^(待识别文献|untitled|unknown|document|paper|sr proof read|proof read)/i.test(value);
+  return !value || isLikelyCorruptedPaperTitle(value) || !isUsefulMetadataTitle(value) || /^(待识别文献|untitled|unknown|document|paper|sr proof read|proof read)/i.test(value);
 }
 
 function fieldLabel(field: string) {
@@ -603,6 +764,9 @@ function fieldLabel(field: string) {
       doi: "DOI",
       keywords: "关键词",
       abstract: "摘要",
+      volume: "卷号",
+      issue: "期号",
+      pages: "页码",
     }[field] || field
   );
 }

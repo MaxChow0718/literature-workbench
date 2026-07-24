@@ -4,9 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { storagePathForKey } from "@/lib/storage";
-import { assessTextQuality, cleanExtractedText, isUsefulMetadataTitle, normalizeAcademicLine, safeCleanValue } from "@/lib/text-quality";
+import { assessTextQuality, cleanReadablePageText, isUsefulMetadataTitle, normalizeAcademicLine, safeCleanValue } from "@/lib/text-quality";
+import { resolvePdfUtility } from "@/lib/pdf-runtime";
 
 const execFileAsync = promisify(execFile);
+const pdfToPpmCommand = resolvePdfUtility("pdftoppm", "PDFTOPPM_PATH");
 
 export type OcrTitleResult = {
   title?: string;
@@ -32,7 +34,7 @@ export type PdfOcrResult = {
 };
 
 export async function getOcrRuntimeStatus() {
-  const pdftoppm = await commandAvailable("pdftoppm", ["-h"]);
+  const pdftoppm = await commandAvailable(pdfToPpmCommand, ["-h"]);
   return {
     pdftoppm,
     tesseractJs: true,
@@ -86,7 +88,7 @@ export async function runPdfOcr(storageKey: string, options: PdfOcrOptions = {})
       const ocr = await runTesseractWorker(imagePath, language);
       pages.push({
         pageNumber: pageNumberFromImage(file) || index + 1,
-        content: cleanExtractedText(ocr.text),
+        content: cleanReadablePageText(ocr.text),
         confidence: ocr.confidence,
       });
     }
@@ -145,7 +147,7 @@ export function extractTitleFromOcrText(text: string) {
 
 async function renderPdfToImages(storageKey: string, outputBase: string, options: { firstPage: number; lastPage: number; dpi: number }) {
   await execFileAsync(
-    "pdftoppm",
+    pdfToPpmCommand,
     ["-f", String(options.firstPage), "-l", String(options.lastPage), "-png", "-r", String(options.dpi), storagePathForKey(storageKey), outputBase],
     {
       windowsHide: true,

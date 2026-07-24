@@ -2,6 +2,8 @@ import { assessTextQuality, cleanExtractedText, isLikelyMojibake, safeCleanValue
 import { collectKnowledgeNodeCandidates, inferTopicFromTitle } from "@/lib/knowledge-extraction";
 import { derivePaperInsights, isReliableInsight, UNRELIABLE_FINDING } from "@/lib/paper-insights";
 import { getAiProviderStatus, runAiJson } from "@/lib/ai-provider";
+import { abstractResearchTopicFromTitle, normalizeResearchObjectCandidate } from "@/lib/academic-topic.mjs";
+import { academicExplanationQualityIssue, buildAcademicExplanationFallback } from "@/lib/academic-explanation.mjs";
 
 export type GlossaryItem = {
   sourceTerm: string;
@@ -28,6 +30,7 @@ export type KeyInfo = {
   quotableStatements: string;
   relevanceToUser: string;
   reviewReminder: string;
+  sourceEvidence?: Partial<Record<Exclude<keyof KeyInfo, "reviewReminder" | "sourceEvidence">, string>>;
 };
 
 type TextInput = {
@@ -35,6 +38,20 @@ type TextInput = {
   sourceLang?: string;
   targetLang?: string;
   glossary?: GlossaryItem[];
+};
+
+type ReaderAssistInput = {
+  blocks: Array<{ id: string; text: string }>;
+  glossary?: GlossaryItem[];
+};
+
+type ReaderAssistResult = {
+  provider: string;
+  attemptedProvider?: string;
+  fallback: boolean;
+  fallbackReason?: string;
+  items: Array<{ id: string; translatedText: string }>;
+  reviewReminder?: string;
 };
 
 type SummaryInput = string | { text: string; title?: string; keywords?: string };
@@ -52,6 +69,12 @@ type KnowledgeNodeSuggestion = {
   reason: string;
   confidence: number;
 };
+
+function normalizeEvidenceWritingUse(value?: string | null) {
+  const text = safeCleanValue(value, "", 40);
+  const allowed = ["引言", "文献综述", "理论机制", "方法说明", "结果讨论", "研究不足"];
+  return allowed.find((item) => text.includes(item)) || "文献综述";
+}
 
 const pending = "待识别（需要更清晰的文本、摘要或人工补录）";
 
@@ -226,11 +249,36 @@ function keyInfoFallback(input: { text: string; researchTopic?: string; title?: 
 }
 
 function mergeKeyInfo(aiData: Partial<KeyInfo>, fallback: KeyInfo, title?: string | null): KeyInfo {
-  const pick = (key: keyof KeyInfo, max = 900) => {
-    const value = safeCleanValue(aiData[key], "", max);
+  type TextField = Exclude<keyof KeyInfo, "sourceEvidence">;
+  const sourceEvidence = aiData.sourceEvidence && typeof aiData.sourceEvidence === "object"
+    ? Object.fromEntries(
+        Object.entries(aiData.sourceEvidence)
+          .map(([field, value]) => [field, safeCleanValue(value, "", 520)])
+          .filter(([, value]) => Boolean(value)),
+      )
+    : undefined;
+  const interpretiveFields = new Set<TextField>([
+    "researchHypotheses",
+    "mainArguments",
+    "secondaryArguments",
+    "mainFindings",
+    "academicContribution",
+    "researchGaps",
+    "futureDirections",
+    "innovations",
+    "limitations",
+    "relevanceToUser",
+  ]);
+  const pick = (key: TextField, max = 900) => {
+    let value = safeCleanValue(aiData[key], "", max);
+    if (!value) return fallback[key];
+    if (key === "researchTopic") value = abstractResearchTopicFromTitle(value);
+    if (key === "researchObject") value = normalizeResearchObjectCandidate(value);
     if (!value) return fallback[key];
     if (key === "reviewReminder") return value;
     if (key === "relevanceToUser") return value.length >= 8 && !isLikelyMojibake(value) ? value : fallback[key];
+    const evidence = safeCleanValue(sourceEvidence?.[key as keyof typeof sourceEvidence], "", 520);
+    if (interpretiveFields.has(key) && evidence && isReviewableAiJudgment(value, evidence)) return value;
     return isReliableInsight(value, key, title) ? value : fallback[key];
   };
 
@@ -254,7 +302,61 @@ function mergeKeyInfo(aiData: Partial<KeyInfo>, fallback: KeyInfo, title?: strin
     quotableStatements: pick("quotableStatements", 900),
     relevanceToUser: pick("relevanceToUser", 600),
     reviewReminder: pick("reviewReminder", 500),
+    sourceEvidence,
   };
+}
+
+function isReviewableAiJudgment(value: string, evidence: string) {
+  if (!value || !evidence || isLikelyMojibake(value)) return false;
+  const chineseCount = (value.match(/[\u4e00-\u9fff]/g) || []).length;
+  if (chineseCount < 4) return false;
+  const normalize = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
+  const left = normalize(value);
+  const right = normalize(evidence);
+  if (!left || !right) return false;
+  if (left.length >= 24 && (right.includes(left) || left.includes(right))) return false;
+  return value.length >= 8;
+}
+
+const evidenceRewriteFields = [
+  "researchHypotheses",
+  "mainArguments",
+  "secondaryArguments",
+  "mainFindings",
+  "academicContribution",
+  "researchGaps",
+  "futureDirections",
+  "innovations",
+  "limitations",
+] as const;
+
+function keyInfoFieldsNeedingEvidenceRewrite(data: Partial<KeyInfo>) {
+  const evidence = data.sourceEvidence || {};
+  // Interpretive cards use a dedicated evidence-to-judgment pass. The first pass is
+  // optimized for locating exact source sentences and often returns an English
+  // excerpt or a near-copy even when the evidence itself is good.
+  return evidenceRewriteFields.filter((field) => Boolean(safeCleanValue(evidence[field], "", 520)));
+}
+
+function keyInfoEvidenceRepairPrompt(
+  input: { title?: string; researchTopic?: string },
+  data: Partial<KeyInfo>,
+  fields: readonly (typeof evidenceRewriteFields)[number][],
+) {
+  const sourceEvidence = Object.fromEntries(fields.map((field) => [field, data.sourceEvidence?.[field] || ""]));
+  const currentAnswers = Object.fromEntries(fields.map((field) => [field, data[field] || ""]));
+  return [
+    "你是中文学术导师。首轮精读有些字段仍是英文摘录或空白，请只依据给定的逐字原文证据，改写为中文学术判断。输出 JSON，不要输出 Markdown。",
+    `只输出这些键：${fields.join(", ")}。`,
+    "每个值 1-2 句、20-150 个汉字。解释证据说明了什么，不要复制整句英文，不要添加证据中没有的地区、样本、数字、因果关系或理论。",
+    "mainFindings 写作者实际发现；mainArguments 写作者要读者接受的中心主张；secondaryArguments 写机制或补充发现。三者不得写成同一句话。",
+    "academicContribution/innovations 只有证据明确显示首次、拓展、补充、新框架或适用价值时才写，并用“本文……”明确说明相对既有研究新增了什么；limitations 必须是作者对本研究边界的自我限定；researchGaps 与 futureDirections 必须保持推断语气。",
+    "证据不足以支持对应字段时返回空字符串，不要硬凑。",
+    input.title ? `论文题名：${input.title}` : "",
+    input.researchTopic ? `用户研究主题：${input.researchTopic}` : "",
+    `首轮答案：${JSON.stringify(currentAnswers)}`,
+    `逐字原文证据：${JSON.stringify(sourceEvidence)}`,
+  ].filter(Boolean).join("\n\n");
 }
 
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -282,8 +384,12 @@ function keyInfoPrompt(input: { text: string; researchTopic?: string; title?: st
 function keyInfoPromptV2(input: { text: string; researchTopic?: string; title?: string; keywords?: string }) {
   return [
     "你是一名严格的中文学术导师，正在精读一篇论文。请输出结构化 JSON，不要输出 Markdown。",
-    "字段必须完整包含：researchTopic, researchObject, researchRegion, dataSources, researchMethods, theoreticalBases, coreVariables, researchHypotheses, mainArguments, secondaryArguments, mainFindings, academicContribution, researchGaps, futureDirections, innovations, limitations, quotableStatements, relevanceToUser, reviewReminder。",
+    "字段必须完整包含：researchTopic, researchObject, researchRegion, dataSources, researchMethods, theoreticalBases, coreVariables, researchHypotheses, mainArguments, secondaryArguments, mainFindings, academicContribution, researchGaps, futureDirections, innovations, limitations, quotableStatements, relevanceToUser, reviewReminder, sourceEvidence。",
+    "sourceEvidence 必须是一个对象，键名与上述学术字段一致；每个值只能逐字复制论文文本中一段 20-260 字的原文证据。找不到证据时填空字符串，绝不能把你的中文概括、待核对提示或推断写入 sourceEvidence。",
+    "任何非空学术判断都必须有对应 sourceEvidence。题名只能支持研究主题，不能单独支持地区、样本、方法、理论、结论、创新、局限或研究空白。",
     "总原则：每个字段写成“你读完论文后的学术判断”，不是原文摘抄。答案必须用中文；英文术语可以保留，但要附中文解释。",
+    "researchTopic 必须是简洁的学术主题名词短语，去掉题名中的“研究、分析、某某视角、逻辑基础、现实困境、纾解路径”等体例修饰，不能原样复制整篇题名。",
+    "researchObject 必须回答研究面向的实体、群体、区域样本或现象，只能写紧凑名词短语；不能把“本文旨在分析/识别/提出……”这类研究目的句写成研究对象。无法确定时写待人工确认。",
     "严禁把以下内容当成答案：参考文献、致谢、作者贡献、基金项目、作者简介、页眉页脚、目录、图表噪声、OCR 乱码、单纯的机构名、单纯的期刊名、整段原文。",
     "每个字段尽量 1-2 句，不超过 120 字。要概括“这篇文章到底在研究什么、用什么理论/方法、得到什么判断、对后续研究有什么启发”。",
     "researchHypotheses 如果论文没有明确 H1/H2，可以写“未提出显式假设；文章隐含预期是……”。不要编造编号假设。",
@@ -292,7 +398,7 @@ function keyInfoPromptV2(input: { text: string; researchTopic?: string; title?: 
     "innovations 必须回答“相对已有研究新增了什么”，不能写致谢、贡献名单、普通背景句。如果找不到稳定依据，写“待人工确认：未看到足够明确的创新表述”。",
     "limitations 必须回答“研究设计、数据、方法、外推或解释上有什么限制”。不能把参考文献句、背景句或作者贡献句当局限。",
     "researchGaps 和 futureDirections 要给出可发展方向，但必须标明是从论文内容推断；不能写成已经被论文证明的结论。",
-    "quotableStatements 不是正式引文，只写“可回原文核对的候选观点/证据含义”，不要伪造页码、作者、DOI。",
+    "quotableStatements 必须逐字保留一条值得回原文核对的候选原句；该字段的 sourceEvidence 应与其相同。不要伪造页码、作者、DOI。",
     "reviewReminder 要用一句话说明：哪些字段证据较稳，哪些字段仍需回到原文核对。",
     input.title ? `题名：${input.title}` : "",
     input.keywords ? `关键词：${input.keywords}` : "",
@@ -341,7 +447,7 @@ export const aiService = {
           targetLang: normalized.targetLang,
           sourceText: normalized.text,
           translatedText: real.data.translatedText,
-          glossaryApplied: real.data.glossaryApplied?.length ? real.data.glossaryApplied : glossaryApplied,
+          glossaryApplied,
           reviewReminder: real.data.reviewReminder || "翻译是 AI 辅助结果，必须保留原文来源并由用户复核。",
         };
       }
@@ -367,6 +473,133 @@ export const aiService = {
       reviewReminder: fallbackReason
         ? `真实 AI 没有返回可用译文：${fallbackReason}。当前只保留原文和术语替换结果，请到设置页检查 API Key、Base URL、模型名称和网络。`
         : "翻译是辅助结果，必须保留原文来源并由用户复核。",
+    };
+  },
+
+  async explainAcademicText(input: { text: string; context?: string; language?: string }) {
+    const sourceText = compact(input.text, 1800);
+    const sourceIsChinese = /[\u3400-\u9fff]/.test(sourceText) && (sourceText.match(/[\u3400-\u9fff]/g)?.length ?? 0) >= (sourceText.match(/[A-Za-z]/g)?.length ?? 0) / 2;
+    if (!sourceText) {
+      const fallback = buildAcademicExplanationFallback("", "没有可解释的原文");
+      return {
+        type: "academic_explanation",
+        provider: "mock",
+        fallback: true,
+        fallbackReason: "没有可解释的原文",
+        ...fallback,
+        reviewReminder: "先从 PDF 或可读文本中选择一个完整句子。",
+      };
+    }
+
+    const real = await runAiJson<{
+      translation?: string;
+      conciseMeaning?: string;
+      academicMeaning?: string;
+      mechanism?: string;
+      writingUse?: string;
+      boundary?: string;
+      reviewReminder?: string;
+    }>({
+      task: "explain_academic_text",
+      system: [
+        "你是一名严谨的中文学术导师。你的任务是解释论文原句，而不是复述、翻译同一种语言或替用户制造结论。",
+        "只输出合法 JSON，不得加入原文没有的作者、数据、因果关系、页码或引用。",
+      ].join("\n"),
+      prompt: [
+        "请把原句整理为结构化中文助读，输出 JSON：translation, conciseMeaning, academicMeaning, mechanism, writingUse, boundary, reviewReminder。",
+        sourceIsChinese
+          ? "原文是中文：translation 必须返回空字符串；conciseMeaning 和 academicMeaning 必须真正解释其含义，不能复制原句。"
+          : "原文主要是英文：translation 给出忠实中文翻译；其余字段在译文基础上做学术解释。",
+        "conciseMeaning：一句话回答作者在说什么，20-60字。",
+        "academicMeaning：说明该句在研究问题、理论或经验判断中的含义，40-120字。",
+        "mechanism：只写原句直接支持的机制；若原句不能识别机制，明确写“原句未提供机制证据”。",
+        "writingUse：只能从引言、文献综述、理论机制、方法说明、结果讨论、研究不足、暂不建议写入中选择一个。",
+        "boundary：明确这句话不能单独证明什么，以及是否需要核对上下文、页码或样本边界。",
+        input.context ? `论文语境：${compact(input.context, 800)}` : "论文语境：未提供，只解释当前原句。",
+        "原句：",
+        sourceText,
+      ].join("\n\n"),
+      maxTokens: 1800,
+      temperature: 0.15,
+    });
+
+    if (real.ok) {
+      const issue = academicExplanationQualityIssue(sourceText, real.data);
+      if (!issue) {
+        return {
+          type: "academic_explanation",
+          provider: providerName(real.provider, real.model),
+          fallback: false,
+          sourceText,
+          translation: sourceIsChinese ? "" : compact(real.data.translation, 1600),
+          conciseMeaning: compact(real.data.conciseMeaning, 320),
+          academicMeaning: compact(real.data.academicMeaning, 700),
+          mechanism: compact(real.data.mechanism, 520),
+          writingUse: compact(real.data.writingUse, 80) || "文献综述",
+          boundary: compact(real.data.boundary, 520),
+          reviewReminder: compact(real.data.reviewReminder, 420) || "这是 AI 助读判断，正式写作前仍需回到原文核对语境和页码。",
+        };
+      }
+      const fallback = buildAcademicExplanationFallback(sourceText, issue);
+      return {
+        type: "academic_explanation",
+        provider: providerName(real.provider, real.model),
+        fallback: true,
+        fallbackReason: issue,
+        ...fallback,
+        reviewReminder: `AI 返回结果未通过解释质量门：${issue}。系统没有展示原句复述。`,
+      };
+    }
+
+    const fallback = buildAcademicExplanationFallback(sourceText, real.error);
+    return {
+      type: "academic_explanation",
+      provider: "mock",
+      attemptedProvider: providerName(real.provider, real.model),
+      fallback: true,
+      fallbackReason: real.error,
+      ...fallback,
+      reviewReminder: `真实 AI 没有返回可靠解释：${real.error}。原文仍可保存为证据，但不要把本次结果写入论文。`,
+    };
+  },
+
+  async explainReadingBlocks(input: ReaderAssistInput): Promise<ReaderAssistResult> {
+    const blocks = input.blocks.slice(0, 4).map((item) => ({ id: item.id, text: compact(item.text, 1600) })).filter((item) => item.id && item.text);
+    if (!blocks.length) {
+      return { provider: "mock", fallback: true, fallbackReason: "没有可生成中文助读的英文段落。", items: [] as Array<{ id: string; translatedText: string }> };
+    }
+    const real = await runAiJson<{ items?: Array<{ id?: string; translatedText?: string }>; reviewReminder?: string }>({
+      task: "explain_reading_blocks",
+      prompt: [
+        "请为中国研究生逐段生成忠实、清楚的中文助读，输出 JSON：items, reviewReminder。",
+        "items 中每项必须包含原 id 和 translatedText，并严格保持输入顺序。",
+        "translatedText 应完整翻译该段，不要只列关键词，不要添加原文没有的结论、数据、因果关系或引用。保留作者年份、统计量和专业术语。",
+        "每项只能翻译该项自己的 text；不得借用相邻项补全本项，也不得把下一项的内容提前写入上一项。遇到原文字层残缺时忠实保留残缺含义，不自行猜补。",
+        input.glossary?.length ? `术语表：${JSON.stringify(input.glossary)}` : "术语表：无",
+        `英文段落：${JSON.stringify(blocks)}`,
+      ].join("\n\n"),
+      maxTokens: 2600,
+    });
+    const allowed = new Set(blocks.map((item) => item.id));
+    const rawItems = real.ok ? real.data.items || [] : [];
+    const items = rawItems
+      .map((item: { id?: string; translatedText?: string }) => ({ id: safeCleanValue(item.id, "", 100), translatedText: safeCleanValue(item.translatedText, "", 2200) }))
+      .filter((item) => allowed.has(item.id) && /[\u4e00-\u9fff]/.test(item.translatedText));
+    if (real.ok && items.length) {
+      return {
+        provider: providerName(real.provider, real.model),
+        fallback: false,
+        items,
+        reviewReminder: real.ok ? real.data.reviewReminder || "中文助读用于理解，摘录和引用仍以原文及页码为准。" : "中文助读用于理解，摘录和引用仍以原文及页码为准。",
+      };
+    }
+    return {
+      provider: "mock",
+      attemptedProvider: providerName(real.provider, real.model),
+      fallback: true,
+      fallbackReason: real.ok ? "真实 AI 没有返回可对应到原段落的中文内容。" : real.error,
+      items: [] as Array<{ id: string; translatedText: string }>,
+      reviewReminder: "中文助读未生成，页面将继续显示原文和本地阅读提示。",
     };
   },
 
@@ -446,15 +679,40 @@ export const aiService = {
     const real = await runAiJson<Partial<KeyInfo>>({
       task: "extract_key_info_from_paper",
       prompt: keyInfoPromptV2(input),
-      maxTokens: 1800,
-      timeoutMs: 25_000,
+      maxTokens: 4200,
+      timeoutMs: 55_000,
     });
     if (real.ok) {
+      let aiData = real.data;
+      const repairFields = keyInfoFieldsNeedingEvidenceRewrite(aiData);
+      if (repairFields.length) {
+        const repair = await runAiJson<Partial<KeyInfo>>({
+          task: "repair_key_info_evidence_judgments",
+          prompt: keyInfoEvidenceRepairPrompt(input, aiData, repairFields),
+          maxTokens: 2600,
+          timeoutMs: 45_000,
+        });
+        if (repair.ok) {
+          const repairedEntries = repairFields
+            .map((field) => {
+              const value = safeCleanValue(repair.data[field], "", 700);
+              const evidence = safeCleanValue(aiData.sourceEvidence?.[field], "", 520);
+              return [field, value, evidence] as const;
+            })
+            .filter(([, value, evidence]) => isReviewableAiJudgment(value, evidence))
+            .map(([field, value]) => [field, value] as const);
+          aiData = {
+            ...aiData,
+            ...Object.fromEntries(repairedEntries),
+            sourceEvidence: aiData.sourceEvidence,
+          };
+        }
+      }
       return mergeKeyInfo(
         {
-          ...real.data,
+          ...aiData,
           reviewReminder:
-            real.data.reviewReminder ||
+            aiData.reviewReminder ||
             `由 ${providerName(real.provider, real.model)} 生成。所有字段仍需人工复核，不能自动替代学术判断。`,
         },
         fallback,
@@ -463,6 +721,70 @@ export const aiService = {
     }
 
     return fallback;
+  },
+
+  async synthesizeKeyInfoJudgmentsFromEvidence(input: {
+    title?: string;
+    items: Array<{ field: string; evidence: string }>;
+  }) {
+    const allowedFields = new Set([
+      "researchHypotheses",
+      "mainArguments",
+      "secondaryArguments",
+      "mainFindings",
+      "academicContribution",
+      "researchGaps",
+      "futureDirections",
+      "innovations",
+      "limitations",
+    ]);
+    const items = input.items
+      .map((item) => ({
+        field: safeCleanValue(item.field, "", 80),
+        evidence: safeCleanValue(item.evidence, "", 620),
+      }))
+      .filter((item) => allowedFields.has(item.field) && item.evidence.length >= 18)
+      .slice(0, 9);
+    if (!items.length) {
+      return { provider: "mock", fallback: true, fallbackReason: "没有可用于学术判断补救的原文证据。", judgments: {} as Record<string, string> };
+    }
+
+    const real = await runAiJson<{ judgments?: Record<string, string> }>({
+      task: "synthesize_key_info_judgments_from_evidence",
+      system: "你是一名严格的中文学术导师。你只能解释给定证据，不能补写证据中没有的事实。只输出合法 JSON。",
+      prompt: [
+        "请把每条逐字原文证据改写成对应字段的中文学术判断，输出 JSON：{\"judgments\": {\"字段名\": \"判断\"}}。",
+        "每个判断 20-130 个汉字，必须与原文证据分开表达，不得照抄英文或把题名拼进答案；证据不足时返回空字符串。",
+        "mainFindings 只写作者实际得到的结果；mainArguments 写作者希望读者接受的中心主张；secondaryArguments 写机制或补充发现，三者不能互相复制。",
+        "academicContribution/innovations 必须说明本文相对已有研究新增了什么；researchGaps 必须写尚未解决的问题；futureDirections 必须写后续研究动作；limitations 只写证据明确承认的本研究边界。",
+        "禁止引入原文未出现的地区、样本、方法、理论、数字、因果关系和引用。不要生成‘围绕题名，仍需进一步检验’之类通用模板。",
+        input.title ? `论文题名：${input.title}` : "",
+        `字段与逐字证据：${JSON.stringify(items)}`,
+      ].filter(Boolean).join("\n\n"),
+      maxTokens: 2200,
+      timeoutMs: 45_000,
+      temperature: 0.1,
+    });
+    if (!real.ok) {
+      return {
+        provider: providerName(real.provider, real.model),
+        fallback: true,
+        fallbackReason: real.error,
+        judgments: {} as Record<string, string>,
+      };
+    }
+
+    const evidenceByField = new Map(items.map((item) => [item.field, item.evidence]));
+    const judgments = Object.fromEntries(
+      Object.entries(real.data.judgments || {})
+        .map(([field, value]) => [field, safeCleanValue(value, "", 700)] as const)
+        .filter(([field, value]) => allowedFields.has(field) && isReviewableAiJudgment(value, evidenceByField.get(field) || "")),
+    );
+    return {
+      provider: providerName(real.provider, real.model),
+      fallback: false,
+      judgments,
+    };
   },
 
   async _extractKeyInfoFromPaperLegacy(input: { text: string; researchTopic?: string; title?: string; keywords?: string }): Promise<KeyInfo> {
@@ -488,7 +810,7 @@ export const aiService = {
       researchMethods: joinOrPending(methods),
       theoreticalBases: joinOrPending(theories),
       coreVariables: joinOrPending(variableCandidates),
-      researchHypotheses: sentences.find((sentence) => /假设|预期|hypothes|H\d/i.test(sentence)) || "待人工确认：未稳定识别研究假设。",
+      researchHypotheses: sentences.find((sentence) => /假设|假说|预期|hypothes|H\d/i.test(sentence)) || "待人工确认：未稳定识别研究假设。",
       mainArguments: sentences.find((sentence) => /认为|提出|主张|argue|propose|suggest/i.test(sentence)) || pending,
       secondaryArguments: sentences.find((sentence) => /进一步|同时|此外|机制|路径|渠道|heterogeneity|mechanism|channel/i.test(sentence)) || pending,
       mainFindings: sentences[0] || pending,
@@ -686,6 +1008,89 @@ export const aiService = {
         : [],
       status: "pending",
       reviewReminder: "系统只推荐来自原文的候选证据，不生成虚假页码、DOI 或引用。",
+    };
+  },
+
+  async interpretEvidence(input: {
+    originalText: string;
+    paperTitle?: string;
+    researchTopic?: string;
+    contextBefore?: string;
+    contextAfter?: string;
+    writingUse?: string;
+  }) {
+    const originalText = safeCleanValue(input.originalText, "", 900);
+    const quality = assessTextQuality(originalText);
+    if (!quality.usable) {
+      return {
+        type: "evidence_interpretation",
+        provider: "local",
+        fallback: true,
+        suggestion: null,
+        reviewReminder: `暂时无法形成学术判断：${quality.reason}`,
+      };
+    }
+
+    const real = await runAiJson<{
+      title?: string;
+      explanationZh?: string;
+      writingUse?: string;
+      credibilityNote?: string;
+      reviewReminder?: string;
+    }>({
+      task: "interpret_evidence",
+      prompt: [
+        "你是一名严谨的中文学术证据编辑。请只解释给定的原文证据句，不扩展原文没有支持的结论。",
+        "输出 JSON：title, explanationZh, writingUse, credibilityNote, reviewReminder。",
+        "title：用中文概括为一条可检索、可比较的学术判断，18-45字；不能复制或截断原文，不能加‘候选观点’。",
+        "explanationZh：用中文说明这句原文直接支持什么判断、不能证明什么，40-120字。",
+        "writingUse 只能从‘引言、文献综述、理论机制、方法说明、结果讨论、研究不足’中选择。",
+        "credibilityNote：说明这条证据是直接结果、机制、方法、背景还是间接线索，并提醒核对页码和上下文。",
+        "不得编造作者、页码、样本、系数、DOI、理论或因果关系。原文是英文时也必须用中文输出 title 和 explanationZh。",
+        input.paperTitle ? `论文题名：${safeCleanValue(input.paperTitle, "", 260)}` : "",
+        input.researchTopic ? `已确认研究主题：${safeCleanValue(input.researchTopic, "", 180)}` : "",
+        input.writingUse ? `用户暂定写作位置：${safeCleanValue(input.writingUse, "", 40)}` : "",
+        input.contextBefore ? `上文（只用于理解语境）：${safeCleanValue(input.contextBefore, "", 500)}` : "",
+        `唯一允许解释的原文证据：${originalText}`,
+        input.contextAfter ? `下文（只用于理解语境）：${safeCleanValue(input.contextAfter, "", 500)}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+      maxTokens: 900,
+    });
+
+    const title = real.ok ? safeCleanValue(real.data.title, "", 90) : "";
+    const explanationZh = real.ok ? safeCleanValue(real.data.explanationZh, "", 320) : "";
+    const validChineseJudgment =
+      /[\u3400-\u9fff]/.test(title) &&
+      /[\u3400-\u9fff]/.test(explanationZh) &&
+      title.length >= 8 &&
+      explanationZh.length >= 20 &&
+      !/^(候选观点|待确认观点|原文|研究表明)[:：]?$/i.test(title);
+
+    if (!real.ok || !validChineseJudgment) {
+      return {
+        type: "evidence_interpretation",
+        provider: real.ok ? providerName(real.provider, real.model) : "local",
+        fallback: true,
+        suggestion: null,
+        reviewReminder: real.ok
+          ? "真实模型返回的内容没有通过中文学术判断质量检查，已保留原文并等待人工命名。"
+          : "真实模型暂时不可用，已保留原文；候选观点不会伪装成 AI 结论。",
+      };
+    }
+
+    return {
+      type: "evidence_interpretation",
+      provider: providerName(real.provider, real.model),
+      fallback: false,
+      suggestion: {
+        title,
+        explanationZh,
+        writingUse: normalizeEvidenceWritingUse(real.data.writingUse || input.writingUse),
+        credibilityNote: safeCleanValue(real.data.credibilityNote, "仍需核对原文页码和上下文。", 220),
+      },
+      reviewReminder: safeCleanValue(real.data.reviewReminder, "AI 只负责概括判断；原文、页码和人工确认仍是正式证据的依据。", 220),
     };
   },
 

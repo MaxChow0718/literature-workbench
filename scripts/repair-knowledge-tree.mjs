@@ -1,6 +1,8 @@
 import { PrismaClient } from "@prisma/client";
+import nextEnv from "@next/env";
 
-process.env.DATABASE_URL ||= "file:C:/Users/38321/Documents/周世杰/literature-workbench/prisma/dev.db";
+const { loadEnvConfig } = nextEnv;
+loadEnvConfig(process.cwd());
 
 const prisma = new PrismaClient();
 

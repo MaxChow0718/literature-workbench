@@ -10,6 +10,8 @@ import {
 import { isReliableInsight, PENDING_REVIEW, UNRELIABLE_FINDING } from "@/lib/paper-insights";
 import { prisma } from "@/lib/prisma";
 import { safeCleanValue } from "@/lib/text-quality";
+import { resolveBackgroundTask, updateBackgroundTask } from "@/lib/background-tasks";
+import { parseOptionalPaperIds } from "@/lib/paper-selection-request.mjs";
 
 export const runtime = "nodejs";
 
@@ -32,8 +34,17 @@ type RebuildPaper = {
 export async function POST(request: Request) {
   const userId = await getDefaultUserId();
   const workspaceId = await getCurrentWorkspaceId();
-  const body = await request.json().catch(() => ({}));
-  const paperIds = Array.isArray(body.paperIds) ? body.paperIds.filter(Boolean) : [];
+  let body: Record<string, unknown>;
+  try {
+    const parsed = await request.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid_body");
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return NextResponse.json({ error: "请求格式无效，请重新选择文献后再试。" }, { status: 400 });
+  }
+  const selection = parseOptionalPaperIds(body, { maxItems: 500 });
+  if (!selection.ok) return NextResponse.json({ error: selection.error }, { status: 400 });
+  const paperIds: string[] = selection.paperIds ?? [];
 
   const papers = await prisma.paper.findMany({
     where: {
@@ -62,13 +73,34 @@ export async function POST(request: Request) {
     },
   });
 
+  if (selection.supplied && !papers.length) {
+    return NextResponse.json({ error: "没有找到所选文献，请刷新文献库后重新选择。" }, { status: 404 });
+  }
+
+  const backgroundTask = await resolveBackgroundTask(request, {
+    userId,
+    workspaceId,
+    kind: "knowledge_rebuild",
+    title: paperIds.length ? `更新 ${papers.length} 篇文献的知识关联` : "从文献库更新知识网络",
+    totalItems: papers.length,
+    resultUrl: "/knowledge",
+  });
+
+  try {
+    await updateBackgroundTask(backgroundTask.id, userId, {
+      status: "running",
+      stage: "knowledge",
+      totalItems: papers.length,
+      message: `正在读取 ${papers.length} 篇文献的已确认主题、理论、方法与结论。`,
+    });
+
   const hidden = await cleanupLowQualitySuggestions(userId);
   let created = 0;
   let linked = 0;
   let edgesCreated = 0;
   const touchedNodeIds = new Set<string>();
 
-  for (const paper of papers) {
+  for (const [paperIndex, paper] of papers.entries()) {
     const candidates = buildCandidatesForPaper(paper);
     const paperNodes: Array<{ id: string; title: string; type: string }> = [];
     for (const candidate of candidates) {
@@ -85,12 +117,29 @@ export async function POST(request: Request) {
       linked += 1;
     }
     edgesCreated += await linkResearchNetworkForPaper(paperNodes);
+    await updateBackgroundTask(backgroundTask.id, userId, {
+      status: "running",
+      stage: "knowledge",
+      processedItems: paperIndex + 1,
+      totalItems: papers.length,
+      paperId: paper.id,
+      message: `${paperIndex + 1}/${papers.length} · 已整理《${paper.title}》的候选节点与关系。`,
+    });
   }
 
   await Promise.all([...touchedNodeIds].map(refreshKnowledgeNodeCounts));
   await prisma.knowledgeNode.updateMany({
     where: { userId, confirmedByUser: false, aiSuggested: true },
     data: { status: "suggested" },
+  });
+
+  await updateBackgroundTask(backgroundTask.id, userId, {
+    status: "completed",
+    stage: "completed",
+    processedItems: papers.length,
+    totalItems: papers.length,
+    resultUrl: "/knowledge",
+    message: `知识网络已更新：${touchedNodeIds.size} 个候选节点、${edgesCreated} 条关系，等待人工确认。`,
   });
 
   return NextResponse.json({
@@ -100,8 +149,19 @@ export async function POST(request: Request) {
     linked,
     edgesCreated,
     hidden,
+    backgroundTaskId: backgroundTask.id,
     message: `已从 ${papers.length} 篇文献生成 ${touchedNodeIds.size} 个候选知识节点，并补充 ${edgesCreated} 条主题-理论-方法关系边，等待你确认点亮。`,
   });
+  } catch (error) {
+    await updateBackgroundTask(backgroundTask.id, userId, {
+      status: "failed",
+      stage: "failed",
+      resultUrl: "/knowledge",
+      message: "知识网络更新没有完成，已有正式节点不会被删除。",
+      error: error instanceof Error ? error.message : "知识网络更新失败",
+    });
+    return NextResponse.json({ error: error instanceof Error ? error.message : "知识网络更新失败" }, { status: 500 });
+  }
 }
 
 function buildCandidatesForPaper(paper: RebuildPaper) {

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getDefaultUserId } from "@/lib/bootstrap";
 import { aiService } from "@/lib/ai-service";
+import { assessKnowledgeEvidenceLink } from "@/lib/knowledge-evidence-linking.mjs";
 import { paperDetailInclude } from "@/lib/papers";
 import { prisma } from "@/lib/prisma";
 import { analyzePaperHealth, QUALITY_EXCELLENT_SCORE } from "@/lib/research-intelligence";
@@ -189,10 +190,10 @@ export async function POST(request: Request) {
 
 async function linkPaperExcerptsToKnowledgeNodes(paperId: string, excerptIds?: string[]) {
   const [paperNodes, excerpts] = await Promise.all([
-    prisma.paperKnowledgeNode.findMany({ where: { paperId }, select: { nodeId: true }, take: 6 }),
+    prisma.paperKnowledgeNode.findMany({ where: { paperId }, select: { nodeId: true, node: { select: { title: true, type: true } } }, take: 8 }),
     prisma.excerpt.findMany({
       where: { paperId, ...(excerptIds?.length ? { id: { in: excerptIds } } : {}) },
-      select: { id: true, writingUse: true },
+      select: { id: true, content: true, tagText: true, comment: true, writingUse: true },
       take: 6,
     }),
   ]);
@@ -201,7 +202,21 @@ async function linkPaperExcerptsToKnowledgeNodes(paperId: string, excerptIds?: s
   let linked = 0;
   const touchedNodes = new Set<string>();
   for (const excerpt of excerpts) {
-    for (const paperNode of paperNodes) {
+    const matches = paperNodes
+      .map((paperNode) => ({
+        paperNode,
+        assessment: assessKnowledgeEvidenceLink({
+          nodeTitle: paperNode.node.title,
+          nodeType: paperNode.node.type,
+          excerptText: excerpt.content,
+          tagText: excerpt.tagText,
+          comment: excerpt.comment,
+        }),
+      }))
+      .filter((item) => item.assessment.ok)
+      .sort((left, right) => right.assessment.score - left.assessment.score)
+      .slice(0, 2);
+    for (const { paperNode, assessment } of matches) {
       const existing = await prisma.excerptKnowledgeNode.findUnique({
         where: { excerptId_nodeId: { excerptId: excerpt.id, nodeId: paperNode.nodeId } },
       });
@@ -211,7 +226,7 @@ async function linkPaperExcerptsToKnowledgeNodes(paperId: string, excerptIds?: s
           excerptId: excerpt.id,
           nodeId: paperNode.nodeId,
           writingUse: excerpt.writingUse || "文献综述",
-          note: "系统根据文献-节点关系建立的候选证据关联，需人工复核。",
+          note: `系统按节点题名与摘录语义建立的候选关联（匹配分 ${assessment.score}；命中 ${assessment.matchedTerms.join("、")}），需人工复核。`,
         },
       });
       touchedNodes.add(paperNode.nodeId);

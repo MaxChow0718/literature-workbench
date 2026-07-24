@@ -1,5 +1,6 @@
 import { assessTextQuality, cleanExtractedText, extractMetadataFromText, isLikelyMojibake, safeCleanValue } from "@/lib/text-quality";
 import { collectKnowledgeNodeCandidates } from "@/lib/knowledge-extraction";
+import { abstractResearchTopicFromTitle, normalizeResearchObjectCandidate } from "@/lib/academic-topic.mjs";
 
 export type PaperInsightInput = {
   title?: string | null;
@@ -196,7 +197,7 @@ export function derivePaperInsights(input: PaperInsightInput): PaperInsights {
   const futureJudgment = buildMentorInsightJudgment("futureDirections", future);
 
   return {
-    researchTopic: firstNonEmpty([domainTopicFromText(detectionText), topics[0], conciseTitleTopic(title), PENDING_REVIEW]),
+    researchTopic: firstNonEmpty([conciseTitleTopic(title), domainTopicFromText(detectionText), topics[0], PENDING_REVIEW]),
     researchObject: firstNonEmpty([detectByRules(detectionText, OBJECT_RULES)[0], PENDING_REVIEW]),
     researchRegion: firstNonEmpty([detectByRules(detectionText, REGION_RULES)[0], PENDING_REVIEW]),
     dataSources: firstNonEmpty([detectByRules(detectionText, DATA_RULES)[0], extractDataSourcePhrase(text), PENDING_REVIEW]),
@@ -236,7 +237,8 @@ function cleanChineseReliabilityOverride(text: string, field: string, title?: st
     );
   }
   if (field === "researchObject") {
-    return text.length <= 60 && /(中国|省级|区域|城市群|农业|农户|农民|企业|县域|乡村|样本|面板|地区|产业|生产率|全要素)/.test(text);
+    const object = normalizeResearchObjectCandidate(text);
+    return Boolean(object) && /(中国|省级|区域|城市群|农业|农户|农民|企业|县域|乡村|样本|面板|地区|产业|生产率|全要素|家庭|合作社|政府)/.test(object);
   }
   if (field === "researchRegion") {
     return text.length <= 80 && /(中国|省|市|县|区域|地区|东部|中部|西部|东北|京津冀|长三角|珠三角|黄河|长江|China|Chinese|province|region)/i.test(text);
@@ -336,7 +338,7 @@ export function isReliableInsight(value?: string | number | null, field = "gener
     return text.length >= 18 && text.length <= 260 && hasFindingSignal(text);
   }
   if (field === "researchHypotheses") {
-    return text.length >= 8 && text.length <= 420 && /(假设|预期|认为|hypothes|H\d|expect|predict)/i.test(text);
+    return text.length >= 8 && text.length <= 420 && /(假设|假说|预期|认为|hypothes|H\d|expect|predict)/i.test(text);
   }
   if (field === "mainArguments" || field === "secondaryArguments") {
     return text.length >= 12 && text.length <= 700 && !looksLikeBackgroundSentence(text) && !looksLikeAimOrMethodSentence(text);
@@ -539,7 +541,7 @@ function extractLimitation(text: string, title?: string | null) {
 
 function extractHypotheses(text: string, title?: string | null) {
   const items = splitAcademicSentences(text)
-    .filter((item) => /(研究假设|理论假设|假设\d*|H\d+[a-z]?|hypothes|we expect|we predict|本文认为|预期)/i.test(item) && isCandidateSentence(item, title))
+    .filter((item) => /(研究假设|研究假说|理论假设|理论假说|假(?:设|说)\d*|H\d+[a-z]?|hypothes|we expect|we predict|本文认为|预期)/i.test(item) && isCandidateSentence(item, title))
     .map((item) => trimSentence(item, 180));
   return unique(items).slice(0, 3).join("；");
 }
@@ -634,13 +636,8 @@ function domainTopicFromText(text: string) {
 }
 
 function conciseTitleTopic(title?: string | null) {
-  const cleaned = safeCleanValue(title, "", 160);
-  if (!cleaned || /^(download|paper|article|untitled)$/i.test(cleaned)) return "";
-  const topic = cleaned
-    .replace(/[：:——-].*$/, "")
-    .replace(/_.*$/, "")
-    .trim();
-  return isReliableInsight(topic, "topic") && topic.length <= 36 ? topic : "";
+  const topic = abstractResearchTopicFromTitle(safeCleanValue(title, "", 180));
+  return isReliableInsight(topic, "researchTopic") && topic.length <= 90 ? topic : "";
 }
 
 function headingKind(line: string) {

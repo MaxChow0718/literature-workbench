@@ -1,3 +1,5 @@
+import { recordAiTaskRun, type AiUsage, type TaskTraceContext } from "@/lib/task-observability";
+
 export type AiProviderName = "mock" | "openai" | "deepseek" | "qwen" | "zhipu" | "compatible";
 
 export type AiProviderConfig = {
@@ -51,21 +53,43 @@ export type AiJsonResult<T> =
       model: string;
       data: T;
       rawText: string;
+      usage?: AiUsage;
+      telemetry?: AiRunTelemetry;
     }
   | {
       ok: false;
       provider: AiProviderName;
       model: string;
       error: string;
+      errorCode?: string;
+      rawText?: string;
+      usage?: AiUsage;
+      retryableWithFallback?: boolean;
+      telemetry?: AiRunTelemetry;
     };
 
-type AiJsonRequest = {
+export type AiRunTelemetry = {
+  taskRunId: string | null;
+  durationMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  tokenSource: string;
+  costMicros: number | null;
+  currency: string;
+  skillName: string;
+  skillVersion: string;
+  workflowVersion: string;
+  promptVersion: string;
+};
+
+export type AiJsonRequest = {
   task: string;
   system?: string;
   prompt: string;
   maxTokens?: number;
   temperature?: number;
   timeoutMs?: number;
+  trace?: TaskTraceContext;
 };
 
 const DEFAULT_SYSTEM_PROMPT = [
@@ -252,9 +276,11 @@ export async function testConfiguredAiProviders() {
 }
 
 export async function runAiJson<T>(request: AiJsonRequest): Promise<AiJsonResult<T>> {
+  const startedAt = Date.now();
   const runtimes = getAiRuntimeCandidates();
   const activeRuntime = runtimes[0] || getAiRuntime();
   const attemptedErrors: string[] = [];
+  let lastFailure: Extract<AiJsonResult<T>, { ok: false }> | null = null;
 
   for (const runtime of runtimes) {
     if (!runtime.configured || !runtime.apiKey) {
@@ -263,15 +289,74 @@ export async function runAiJson<T>(request: AiJsonRequest): Promise<AiJsonResult
     }
 
     const result = await executeAiJsonRequest<T>(runtime, request);
-    if (result.ok) return result;
+    if (result.ok) {
+      const recorded = await recordAiTaskRun({
+        taskType: request.task,
+        status: "success",
+        provider: result.provider,
+        model: result.model,
+        prompt: request.prompt,
+        outputText: result.rawText,
+        usage: result.usage,
+        durationMs: Date.now() - startedAt,
+        trace: request.trace,
+        attempts: attemptedErrors,
+      });
+      return {
+        ...result,
+        telemetry: {
+          taskRunId: recorded.id,
+          durationMs: Date.now() - startedAt,
+          inputTokens: recorded.usage.inputTokens,
+          outputTokens: recorded.usage.outputTokens,
+          tokenSource: recorded.usage.source,
+          costMicros: recorded.costMicros,
+          currency: recorded.currency,
+          ...recorded.versions,
+        },
+      };
+    }
     attemptedErrors.push(`${runtime.provider}:${runtime.model} - ${result.error}`);
+    lastFailure = result;
+    if (result.retryableWithFallback === false) {
+      return recordFailedAiResult(request, result, attemptedErrors, startedAt);
+    }
   }
 
+  const error = attemptedErrors.length ? `所有已配置 AI 都不可用：${attemptedErrors.join("；")}` : activeRuntime.reason || "未配置真实 AI Provider，已使用本地规则回退。";
+  const provider = lastFailure?.provider || activeRuntime.provider;
+  const model = lastFailure?.model || activeRuntime.model;
+  const recorded = await recordAiTaskRun({
+    taskType: request.task,
+    status: "failed",
+    provider,
+    model,
+    prompt: request.prompt,
+    outputText: lastFailure?.rawText,
+    usage: lastFailure?.usage,
+    durationMs: Date.now() - startedAt,
+    errorCode: lastFailure?.errorCode || "AI_PROVIDER_UNAVAILABLE",
+    trace: request.trace,
+    attempts: attemptedErrors,
+  });
   return {
     ok: false,
-    provider: activeRuntime.provider,
-    model: activeRuntime.model,
-    error: attemptedErrors.length ? `所有已配置 AI 都不可用：${attemptedErrors.join("；")}` : activeRuntime.reason || "未配置真实 AI Provider，已使用本地规则回退。",
+    provider,
+    model,
+    error,
+    errorCode: lastFailure?.errorCode || "AI_PROVIDER_UNAVAILABLE",
+    rawText: lastFailure?.rawText,
+    usage: lastFailure?.usage,
+    telemetry: {
+      taskRunId: recorded.id,
+      durationMs: Date.now() - startedAt,
+      inputTokens: recorded.usage.inputTokens,
+      outputTokens: recorded.usage.outputTokens,
+      tokenSource: recorded.usage.source,
+      costMicros: recorded.costMicros,
+      currency: recorded.currency,
+      ...recorded.versions,
+    },
   };
 }
 
@@ -282,6 +367,9 @@ async function executeAiJsonRequest<T>(runtime: ProviderRuntime, request: AiJson
       provider: runtime.provider,
       model: runtime.model,
       error: runtime.reason || "未配置真实 AI Provider，已使用本地规则回退。",
+      errorCode: "AI_NOT_CONFIGURED",
+      usage: { inputTokens: 0, outputTokens: 0, source: "provider" },
+      retryableWithFallback: true,
     };
   }
 
@@ -324,6 +412,13 @@ async function executeAiJsonRequest<T>(runtime: ProviderRuntime, request: AiJson
     const payload = (await response.json().catch(() => ({}))) as {
       error?: { message?: string };
       choices?: Array<{ message?: { content?: string } }>;
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        total_tokens?: number;
+        input_tokens?: number;
+        output_tokens?: number;
+      };
     };
     if (!response.ok) {
       return {
@@ -331,6 +426,9 @@ async function executeAiJsonRequest<T>(runtime: ProviderRuntime, request: AiJson
         provider: runtime.provider,
         model: runtime.model,
         error: payload.error?.message || `AI 请求失败：HTTP ${response.status}`,
+        errorCode: `AI_HTTP_${response.status}`,
+        usage: { inputTokens: 0, outputTokens: 0, source: "provider" },
+        retryableWithFallback: true,
       };
     }
 
@@ -342,6 +440,15 @@ async function executeAiJsonRequest<T>(runtime: ProviderRuntime, request: AiJson
         provider: runtime.provider,
         model: runtime.model,
         error: `AI 返回内容不是可解析 JSON。返回预览：${previewAiText(rawText)}`,
+        errorCode: "AI_OUTPUT_INVALID_JSON",
+        rawText,
+        usage: {
+          inputTokens: payload.usage?.prompt_tokens ?? payload.usage?.input_tokens,
+          outputTokens: payload.usage?.completion_tokens ?? payload.usage?.output_tokens,
+          totalTokens: payload.usage?.total_tokens,
+          source: "provider",
+        },
+        retryableWithFallback: false,
       };
     }
 
@@ -351,6 +458,12 @@ async function executeAiJsonRequest<T>(runtime: ProviderRuntime, request: AiJson
       model: runtime.model,
       data,
       rawText,
+      usage: {
+        inputTokens: payload.usage?.prompt_tokens ?? payload.usage?.input_tokens,
+        outputTokens: payload.usage?.completion_tokens ?? payload.usage?.output_tokens,
+        totalTokens: payload.usage?.total_tokens,
+        source: "provider",
+      },
     };
   } catch (error) {
     return {
@@ -358,8 +471,49 @@ async function executeAiJsonRequest<T>(runtime: ProviderRuntime, request: AiJson
       provider: runtime.provider,
       model: runtime.model,
       error: describeAiError(error),
+      errorCode: classifyAiRequestError(error),
+      usage: {
+        inputTokens: estimateAiTokens(prompt),
+        outputTokens: 0,
+        source: "estimated",
+      },
+      retryableWithFallback: true,
     };
   }
+}
+
+async function recordFailedAiResult<T>(
+  request: AiJsonRequest,
+  result: Extract<AiJsonResult<T>, { ok: false }>,
+  attempts: string[],
+  startedAt: number,
+): Promise<AiJsonResult<T>> {
+  const recorded = await recordAiTaskRun({
+    taskType: request.task,
+    status: "failed",
+    provider: result.provider,
+    model: result.model,
+    prompt: request.prompt,
+    outputText: result.rawText,
+    usage: result.usage,
+    durationMs: Date.now() - startedAt,
+    errorCode: result.errorCode || "AI_REQUEST_FAILED",
+    trace: request.trace,
+    attempts,
+  });
+  return {
+    ...result,
+    telemetry: {
+      taskRunId: recorded.id,
+      durationMs: Date.now() - startedAt,
+      inputTokens: recorded.usage.inputTokens,
+      outputTokens: recorded.usage.outputTokens,
+      tokenSource: recorded.usage.source,
+      costMicros: recorded.costMicros,
+      currency: recorded.currency,
+      ...recorded.versions,
+    },
+  };
 }
 
 function getAiRuntimeCandidates() {
@@ -379,6 +533,17 @@ function describeAiError(error: unknown) {
   const cause = error.cause as { message?: string; code?: string } | undefined;
   const causeText = cause?.message || cause?.code;
   return causeText ? `${error.message}（${causeText}）` : error.message;
+}
+
+function classifyAiRequestError(error: unknown) {
+  if (error instanceof Error && (error.name === "AbortError" || /timeout|超时/i.test(error.message))) return "AI_TIMEOUT";
+  return "AI_REQUEST_FAILED";
+}
+
+function estimateAiTokens(value: string) {
+  const chinese = value.match(/[\u3400-\u9fff]/g)?.length ?? 0;
+  const other = Math.max(0, value.length - chinese);
+  return Math.max(0, Math.ceil(chinese / 1.6 + other / 4));
 }
 
 function getAiRuntime(): ProviderRuntime {

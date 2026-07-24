@@ -7,6 +7,11 @@ export type TextQuality = {
   mojibakeRatio: number;
 };
 
+export type ReadableTextIntegrity = {
+  penalty: number;
+  issues: string[];
+};
+
 export type MetadataGuess = {
   title?: string;
   authors?: string;
@@ -15,7 +20,10 @@ export type MetadataGuess = {
   doi?: string;
   year?: number;
   journal?: string;
+  publicationKind?: PublicationKind;
 };
+
+export type PublicationKind = "journal-article" | "dissertation" | "preprint" | "report";
 
 type TitleChoiceInput = {
   manualTitle?: string | null;
@@ -60,7 +68,7 @@ const genericFileNamePattern =
 const metadataNoisePattern =
   /contents lists available|sciencedirect|journal homepage|article history|available online|received |accepted |published |copyright|all rights reserved|www\.|http|doi\s*:|issn|cn\s*\d|vol\.|volume\s+\d|no\.\s*\d|第\s*\d+\s*期|总第\s*\d+\s*期|基金|项目|资助|课题|编号|作者简介|通讯作者|研究方向|教授|讲师|硕士研究生|博士研究生|责任编辑|收稿|修回|引文格式|参考文献|references|bibliography|中图分类号|文献标识码|文章编号/i;
 
-const institutionPattern = /大学|学院|研究院|实验室|中心|部门|学校|institute|university|college|school|department|laboratory|centre|center/i;
+const institutionPattern = /大学|学院|研究院|研究所|实验室|中心|部门|学校|institute|university|college|school|department|laboratory|centre|center/i;
 
 const knownChineseJournals = [
   "中国农村经济",
@@ -153,11 +161,14 @@ const englishJournalChineseAliases: Array<[RegExp, string]> = [
 ];
 
 const englishAuthorStopWords = new Set([
+  "affiliation",
   "abstract",
   "agricultural",
   "analysis",
   "approach",
   "article",
+  "author",
+  "country",
   "development",
   "economic",
   "economics",
@@ -168,17 +179,29 @@ const englishAuthorStopWords = new Set([
   "impacts",
   "intentions",
   "introduction",
+  "management",
+  "manure",
+  "meaning",
   "method",
+  "names",
   "policy",
   "realities",
+  "report",
   "research",
   "review",
   "rural",
+  "spatial",
   "study",
   "system",
   "technology",
   "theory",
+  "treatment",
+  "variable",
+  "waste",
+  "livestock",
 ]);
+
+const titleGeographyWords = new Set(["china", "africa", "america", "asia", "denmark", "europe", "pennsylvania", "sweden", "washington"]);
 
 export function cleanExtractedText(text?: unknown) {
   const rawText = coerceTextInput(text);
@@ -188,8 +211,18 @@ export function cleanExtractedText(text?: unknown) {
 
   return reflowAcademicLines(lines)
     .join("\n")
+    .replace(/^Keywords?\s*:\s*(?:s\s*:\s*)+/gim, "Keywords: ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+export function inferAcademicLanguage(...values: unknown[]) {
+  const sample = values.map(coerceTextInput).filter(Boolean).join("\n").slice(0, 20_000);
+  const chinese = sample.match(/[\u3400-\u9fff]/g)?.length ?? 0;
+  const latin = sample.match(/[A-Za-z]/g)?.length ?? 0;
+  if (chinese >= 20 && chinese >= latin * 0.22) return "zh";
+  if (latin >= 40 && latin > chinese * 2) return "en";
+  return chinese >= latin ? "zh" : "en";
 }
 
 export function cleanReadablePageText(text?: unknown) {
@@ -199,23 +232,67 @@ export function cleanReadablePageText(text?: unknown) {
   const prepared = rawText
     .replace(/\r/g, "\n")
     .replace(/\(cid:\d+\)/gi, " ")
+    .replace(/\u00ad\s*/g, "")
+    .replace(/\bA\s+R\s+T\s+I\s+C\s+L\s+E\s+I\s+N\s+F\s+O\b/gi, "\nARTICLE INFO\n")
+    .replace(/\bA\s+B\s+S\s+T\s+R\s+A\s+C\s+T\b/gi, "\nAbstract\n")
     .replace(/-\n(?=[a-z])/gi, "")
-    .replace(/([。！？!?；;])\s*(?=(?:摘要|Abstract|关键词|Keywords?|引言|Introduction|参考文献|References)\b)/gi, "$1\n")
+    .replace(/([。！？!?；;])\s*(?=(?:摘要|Abstract|关键词|Keywords?|Key\s*Words?|引言|Introduction|参考文献|References)\b)/gi, "$1\n")
     .replace(/([。！？!?；;])\s*(?=(?:图|表)\s*\d+|(?:Figure|Table)\s+\d+)/gi, "$1\n")
-    .replace(/\s+(?=(?:摘要|Abstract|关键词|Keywords?)\s*[:：])/gi, "\n")
+    .replace(/\s+(?=(?:摘要|Abstract|关键词|Keywords?|Key\s*Words?)\s*[:：])/gi, "\n")
+    .replace(/\s+(?=JEL\s+(?:Classifications?|Codes?)\s*[:：])/gi, "\n")
     .replace(/\b(?:Agricultural Economics and Management|The World Bank Research Observer|China Economic Review)\s*(?=[\u4e00-\u9fff]{2,})/gi, "")
     .replace(/^(?:\s*第\s*)?\d+\s*页\s*$/gim, "");
 
-  return reflowReadablePageLines(
-    prepared
+  const normalizedLines = stripPreCaptionFigureLabels(prepared
     .split("\n")
     .map((line) => normalizeLine(line))
     .flatMap((line) => splitInlineAcademicLine(line))
-      .filter((line) => line && !isNoiseLine(line) && !isReadablePageFurnitureLine(line)),
+    .filter(Boolean));
+
+  return reflowReadablePageLines(
+    mergeReadablePageFragments(normalizedLines).filter(
+      (line) => line && !isNoiseLine(line) && !isReadablePageFurnitureLine(line),
+    ),
   )
     .join("\n")
+    .replace(/\n(?=[,，]\s*[A-Z][a-z])/g, "")
+    .replace(/^Keywords?\s*:\s*(?:s\s*:\s*)+/gim, "Keywords: ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+export function assessReadableTextIntegrity(text?: unknown): ReadableTextIntegrity {
+  const sample = coerceTextInput(text).slice(0, 60_000);
+  if (!sample) return { penalty: 0.25, issues: ["没有可检查的正文"] };
+
+  const issues: string[] = [];
+  let penalty = 0;
+  const inlinePublicationMetadata =
+    sample.match(/\b(?:Received(?: in revised form)?|Accepted|Available online)\s+\d{1,2}\s+[A-Z][a-z]+\s+(?:19|20)\d{2}\b/g)?.length ?? 0;
+  const contactOrChrome =
+    (sample.match(/(?:E-?mail address\s*:|Contents lists available|journal homepage\s*:|all rights reserved)/gi)?.length ?? 0) +
+    (sample.match(/(?:^|\n)\s*\*?\s*Corresponding author(?:\s*[.:：]|\s*$)/gim)?.length ?? 0);
+  const softHyphenNoise = sample.match(/\u00ad/g)?.length ?? 0;
+  const splitWordNoise =
+    sample.match(/\b(?:rela tionship|counter factual|in crease|chal lenge|agri cultural|produc tivity|signi ficant|differ ent|inter national|semi parametric|conclu sion)\b/gi)?.length ?? 0;
+  const overlongUnpunctuatedLines = sample
+    .split(/\n/)
+    .filter((line) => line.length > 700 && (line.match(/[.!?。！？；;]/g)?.length ?? 0) < 2).length;
+
+  if (inlinePublicationMetadata || contactOrChrome) {
+    issues.push("出版页脚或联系方式混入正文");
+    penalty += Math.min(0.04 + (inlinePublicationMetadata + contactOrChrome) * 0.018, 0.16);
+  }
+  if (softHyphenNoise || splitWordNoise) {
+    issues.push("英文单词存在异常断裂");
+    penalty += Math.min(0.03 + (softHyphenNoise + splitWordNoise) * 0.008, 0.16);
+  }
+  if (overlongUnpunctuatedLines) {
+    issues.push("段落边界疑似丢失");
+    penalty += Math.min(overlongUnpunctuatedLines * 0.035, 0.14);
+  }
+
+  return { penalty: clamp(penalty, 0, 0.55), issues };
 }
 
 export function assessTextQuality(text?: unknown): TextQuality {
@@ -247,13 +324,16 @@ export function assessTextQuality(text?: unknown): TextQuality {
   const digitRatio = digits / visible;
   const noiseRatio = (replacementNoise + cidNoise * 4) / visible;
   const mojibakeRatio = mojibake / visible;
-  const score = clamp(readableRatio + semanticRatio * 0.3 - digitRatio * 0.25 - noiseRatio * 2.5 - mojibakeRatio * 2, 0, 1);
+  const integrity = assessReadableTextIntegrity(rawText);
+  const score = clamp(readableRatio + semanticRatio * 0.3 - digitRatio * 0.25 - noiseRatio * 2.5 - mojibakeRatio * 2 - integrity.penalty, 0, 1);
 
-  if (noiseRatio > 0.08 || mojibakeRatio > 0.035 || readableRatio < 0.45 || (digitRatio > 0.48 && semanticRatio < 0.32)) {
+  if (noiseRatio > 0.08 || mojibakeRatio > 0.035 || readableRatio < 0.45 || (digitRatio > 0.48 && semanticRatio < 0.32) || integrity.penalty >= 0.22) {
     return {
       usable: false,
       score,
-      reason: "提取文本中乱码、纯数字或不可读符号比例较高，系统已避免用这些内容生成标题、摘要和矩阵。",
+      reason: integrity.issues.length
+        ? `提取文本存在${integrity.issues.join("、")}，系统应先重提全文或 OCR，再生成精读卡片和综述。`
+        : "提取文本中乱码、纯数字或不可读符号比例较高，系统已避免用这些内容生成标题、摘要和矩阵。",
       length,
       noiseRatio,
       mojibakeRatio,
@@ -271,30 +351,79 @@ export function assessTextQuality(text?: unknown): TextQuality {
 }
 
 export function extractMetadataFromText(text?: unknown, fileName?: string | null): MetadataGuess {
+  const debugMetadata = process.env.WORKBENCH_DEBUG_METADATA === "1";
+  let debugStartedAt = performance.now();
+  const markMetadataStage = (label: string) => {
+    if (debugMetadata) console.info(`[metadata] ${label}: ${(performance.now() - debugStartedAt).toFixed(1)}ms`);
+    debugStartedAt = performance.now();
+  };
   const lines = cleanMetadataLines(text);
+  markMetadataStage("cleanMetadataLines");
   const cleaned = lines.join("\n");
   const metadataSearchText = normalizeMetadataSearchText(cleaned);
-  const doi =
-    extractDoiCandidate(metadataSearchText) ||
-    cleaned.match(/(?:\bDOI\s*[:：]?\s*)?(10\.\d{4,9}\/[-._;()/:A-Z0-9]+\b)/i)?.[1]?.replace(/[),.;，。]+$/, "");
+  const publicationKind = inferPublicationKind({ fileName, text: lines.slice(0, 24).join("\n") });
+  markMetadataStage("normalizeMetadataSearchText");
+  const doi = extractDoiCandidate(cleaned);
+  markMetadataStage("doi");
   const title = guessTitle(lines, fileName);
+  markMetadataStage("title");
+  const dissertationSummary =
+    publicationKind === "dissertation"
+      ? extractBlock(cleaned, /(?:^|\n)\s*summary\s*(?:[:\uFF1A])?\s*/i, /\n\s*(?:sammendrag|acknowledg(?:e)?ments?|contents|list of publications|1\.?\s+introduction)\b/i)
+      : undefined;
   const abstract =
+    dissertationSummary ||
     extractBlock(cleaned, /(?:^|\n)\s*(abstract|摘\s*要|摘要|内容提要)\s*(?:[:\uFF1A])?\s*/i, /\n\s*(keywords?|key words|关\s*键\s*词|关键词|introduction|引言|1\.?\s+introduction|一、|1\s+)/i) ||
     extractInlineChineseAbstract(cleaned);
+  markMetadataStage("abstract");
   const rawKeywords = cleaned.match(/(?:keywords?|key words|关\s*键\s*词|关键词)\s*[:：]?\s*([^\n]{4,360})/i)?.[1]?.trim();
   const keywords = extractStickyEnglishKeywords(rawKeywords || metadataSearchText) || rawKeywords;
+  markMetadataStage("keywords");
   const fileNameAuthors = guessAuthorsFromFileName(fileName);
-  const journal = guessJournal(lines, title);
+  const textAuthors = guessAuthors(lines, title);
+  const journal = publicationKind === "journal-article" ? guessJournal(lines, title) : undefined;
+  markMetadataStage("file-author-and-journal");
 
   return {
     title,
-    authors: fileNameAuthors || guessAuthors(lines, title),
+    authors: chooseBestMetadataAuthors(textAuthors, fileNameAuthors),
     abstract: cleanAbstractCandidate(abstract),
     keywords: optionalClean(cleanKeywordCandidate(keywords), 360),
     doi: optionalClean(doi, 160),
     year: guessPublicationYear(lines, fileName, title) || guessCnkiPublicationYear(metadataSearchText),
     journal,
+    publicationKind,
   };
+}
+
+export function inferPublicationKind(input: { fileName?: string | null; title?: string | null; text?: string | null; source?: string | null }): PublicationKind {
+  const fileName = normalizeLine(String(input.fileName || ""));
+  const title = normalizeLine(String(input.title || ""));
+  const lead = normalizeLine(String(input.text || "").slice(0, 8_000));
+  const source = normalizeLine(String(input.source || ""));
+  const combined = `${fileName}\n${title}\n${source}\n${lead}`;
+  if (/\b(?:SSRN|pre[ -]?print|working paper|discussion paper)\b/i.test(combined)) return "preprint";
+  if (
+    /\b(?:Ph\.?D\.?|doctoral|doctor of philosophy|master(?:'s)?|MSc|dissertation|thesis)\b/i.test(combined) ||
+    /(?:博士|硕士)(?:研究生)?学位论文|学位论文/u.test(combined)
+  ) {
+    return "dissertation";
+  }
+  if (/\b(?:report to congress|technical report|research report|country report|policy report)\b/i.test(combined) || /研究报告|政策报告/u.test(combined)) {
+    return "report";
+  }
+  return "journal-article";
+}
+
+function chooseBestMetadataAuthors(textAuthors?: string, fileNameAuthors?: string) {
+  const textList = String(textAuthors || "").split(";").map((name) => name.trim()).filter(Boolean);
+  const fileList = String(fileNameAuthors || "").split(";").map((name) => name.trim()).filter(Boolean);
+  if (!textList.length) return fileNameAuthors;
+  if (!fileList.length) return textAuthors;
+  const fileLead = fileList[0].replace(/等$/, "");
+  const textContainsLead = textList.some((name) => name.replace(/等$/, "") === fileLead);
+  if (textContainsLead && textList.length >= fileList.length) return textAuthors;
+  return fileNameAuthors;
 }
 
 function normalizeMetadataSearchText(text: string) {
@@ -309,16 +438,41 @@ function normalizeMetadataSearchText(text: string) {
     .replace(/\bActaEcologicaSinica\b/gi, "Acta Ecologica Sinica")
     .replace(/D\s*O\s*I\s*(?=1\s*0)/gi, "DOI")
     .replace(/\bAbstract(?=[A-Z])/g, "Abstract: ")
-    .replace(/\bKey\s*Words?(?=[A-Za-z])/gi, "Keywords: ");
+    .replace(/\bKey\s+Words?\b(?=[A-Za-z])/gi, "Keywords: ");
 }
 
 function extractDoiCandidate(text: string) {
-  const normalized = text.replace(/\uFF0E/g, ".").replace(/\uFF0F/g, "/");
-  const prefixed = normalized.match(/\bD\s*O\s*I\s*[:：]?\s*(1\s*0\s*[.]\s*\d(?:\s*\d){3,8}\s*\/\s*[A-Za-z0-9](?:\s*[-._;()/:A-Za-z0-9]){3,140})/i)?.[1];
-  const direct = normalized.match(/\b(10\.\d{4,9}\/[-._;()/:A-Z0-9]{3,160})\b/i)?.[1];
-  const candidate = prefixed || direct;
-  if (!candidate) return undefined;
-  const compact = candidate.replace(/\s+/g, "").replace(/[),.;，。]+$/, "");
+  const lines = text
+    .replace(/\uFF0E/g, ".")
+    .replace(/\uFF0F/g, "/")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const referenceIndex = lines.findIndex((line, index) => index > 2 && /^(?:references?|bibliography|参考文献)\s*[:：]?$/i.test(line));
+  const frontMatter = lines.slice(0, Math.min(referenceIndex > 0 ? referenceIndex : lines.length, 120));
+
+  // Prefer an explicitly labelled front-matter DOI. Reference-list DOIs must never
+  // become the identity of the paper being imported.
+  for (const line of frontMatter) {
+    const compactLine = line.replace(/\s+/g, "").replace(/\uFF1A/g, ":");
+    const labelIndex = compactLine.search(/(?:DOI|doi\.org\/)/i);
+    if (labelIndex < 0) continue;
+    const doiStart = compactLine.indexOf("10.", labelIndex);
+    if (doiStart < 0) continue;
+    const spaced = parseDoiWindow(compactLine.slice(doiStart, doiStart + 220));
+    if (spaced) return spaced;
+  }
+
+  return undefined;
+}
+
+function parseDoiWindow(value: string) {
+  const match = value.match(/^10\.\d{4,9}\/[-._;()/:A-Z0-9]{3,160}/i)?.[0];
+  return match ? cleanDoiCandidate(match) : undefined;
+}
+
+function cleanDoiCandidate(candidate: string) {
+  const compact = candidate.replace(/\s+/g, "").replace(/[),.;\uFF0C\u3002]+$/, "");
   const stxbStyle = compact.match(/^(10\.\d{4,9}\/stxb\d{12})/i)?.[1];
   if (stxbStyle) return stxbStyle;
   const cnkiStyle = compact.match(/^(10\.\d{4,9}\/[a-z]+\d{8,})/i)?.[1];
@@ -356,6 +510,7 @@ function cleanMetadataLines(text?: unknown) {
   return rawText
     .replace(/\r/g, "\n")
     .replace(/\(cid:\d+\)/gi, " ")
+    .replace(/\u00ad\s*/g, "")
     .replace(/-\n(?=[a-z])/gi, "")
     .split("\n")
     .map((line) => normalizeLine(line))
@@ -385,12 +540,125 @@ function splitInlineAcademicLine(line: string) {
   return [match[1].trim(), match[2].trim()];
 }
 
+function mergeReadablePageFragments(lines: string[]) {
+  const source = lines.map((line) => line.trim()).filter(Boolean);
+  const merged: string[] = [];
+
+  for (let index = 0; index < source.length; index += 1) {
+    let line = source[index];
+    const next = source[index + 1];
+
+    if (/^[一二三四五六七八九十]+[)）]$/.test(line) && next && next.length <= 120 && !isReadablePageFurnitureLine(next)) {
+      line = `${line} ${next}`;
+      index += 1;
+    } else if (isPureNumericFragment(line) && hasNumericFragmentDestination(source, index)) {
+      while (index + 1 < source.length) {
+        const continuation = source[index + 1];
+        if (!isPureNumericFragment(continuation) && !isNumericValueContinuation(continuation)) break;
+        line = `${line}${continuation}`;
+        index += 1;
+        if (isNumericValueContinuation(continuation)) break;
+      }
+    }
+
+    const previous = merged.at(-1);
+    if (previous && shouldAttachReadableFragment(previous, line)) {
+      merged[merged.length - 1] = repairAcademicSpacing(`${previous}${line}`);
+      continue;
+    }
+
+    merged.push(line);
+  }
+
+  return merged;
+}
+
+function isPureNumericFragment(line: string) {
+  return /^[\d.,%/≈+\-]+$/.test(line) && line.length <= 12;
+}
+
+function isNumericValueContinuation(line: string) {
+  if (line.length > 120 || !/^\d/.test(line)) return false;
+  const compact = line.replace(/\s+/g, "");
+  return /(?:%|亿元|万元|元|万个|万户|亿亩|万亩|亩次|亩|公顷|户|个|m2|m²|km2|km²|年|月|日|亿|万)/i.test(compact);
+}
+
+function hasNumericFragmentDestination(lines: string[], start: number) {
+  for (let index = start + 1; index < Math.min(lines.length, start + 6); index += 1) {
+    const candidate = lines[index];
+    if (isNumericValueContinuation(candidate)) return true;
+    if (!isPureNumericFragment(candidate)) return false;
+  }
+  return false;
+}
+
+function shouldAttachReadableFragment(previous: string, line: string) {
+  if (!previous || !line) return false;
+  if (/^[[(（]$/.test(line) && !/[。！？!?；;：:]$/.test(previous)) return true;
+  if (/[[(（“‘《]$/.test(previous) && line.length <= 120) return true;
+  if (/^\d{1,4}(?:\]|）|\))?$/.test(line) && /(?:\[\d*|\(\d*|（\d*)$/.test(previous)) return true;
+  if (/^[，,。；;：:、）)\]】]/.test(line)) return true;
+  if (isNumericValueContinuation(line)) {
+    if (/\d$/.test(previous)) return true;
+    if (previous.length >= 8 && !/[。！？!?；;：:]$/.test(previous) && !isReadablePageBoundaryLine(previous)) return true;
+  }
+  if (/^.{1,12}[”’》]$/.test(line) && /[“‘《]$/.test(previous)) return true;
+  return false;
+}
+
+function splitReadableLongLine(line: string) {
+  const value = line.trim();
+  if (value.length <= 520) return [value];
+
+  const sentences: string[] = [];
+  let start = 0;
+  const boundaryPattern = /[。！？!?；;](?=\s*[\u4e00-\u9fffA-Z])|\.(?=\s+[A-Z])/g;
+  for (const match of value.matchAll(boundaryPattern)) {
+    const end = (match.index ?? 0) + match[0].length;
+    sentences.push(value.slice(start, end).trim());
+    start = end;
+  }
+  if (start < value.length) sentences.push(value.slice(start).trim());
+
+  if (sentences.length > 1) {
+    const grouped: string[] = [];
+    let current = "";
+    for (const sentence of sentences.filter(Boolean)) {
+      if (current && current.length + sentence.length + 1 > 620) {
+        grouped.push(current);
+        current = sentence;
+      } else {
+        current = current ? `${current} ${sentence}` : sentence;
+      }
+    }
+    if (current) grouped.push(current);
+    return grouped.flatMap((item) => (item.length > 760 ? splitAtReadableBoundary(item) : [item]));
+  }
+
+  return splitAtReadableBoundary(value);
+}
+
+function splitAtReadableBoundary(value: string) {
+  const chunks: string[] = [];
+  let remaining = value.trim();
+  while (remaining.length > 620) {
+    const window = remaining.slice(0, 620);
+    const candidates = [window.lastIndexOf("。"), window.lastIndexOf("；"), window.lastIndexOf("，"), window.lastIndexOf(","), window.lastIndexOf(" ")];
+    const boundary = Math.max(...candidates.filter((index) => index >= 360));
+    const end = boundary >= 360 ? boundary + 1 : 520;
+    chunks.push(remaining.slice(0, end).trim());
+    remaining = remaining.slice(end).trim();
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
 function reflowReadablePageLines(lines: string[]) {
   const output: string[] = [];
   let current = "";
 
   const flush = () => {
-    if (current.trim()) output.push(current.trim());
+    if (current.trim()) output.push(...splitReadableLongLine(current.trim()));
     current = "";
   };
 
@@ -425,12 +693,16 @@ function shouldJoinReadablePageLine(left: string, right: string) {
   if (looksLikeCitationLine(left) || looksLikeCitationLine(right)) return false;
   if (/^(图|表)\s*\d+|^(Figure|Table)\s+\d+/i.test(right)) return false;
   if (/^[，,、；;）)\]】]|^[a-z]/.test(right)) return true;
+  if (/\[\d+(?:[-–,，]\d+)*\]$/.test(left) && /^[\u4e00-\u9fffA-Z]/.test(right)) return true;
+  if (/[”’》]$/.test(left) && /^[\u4e00-\u9fff]/.test(right)) return true;
+  if (!/[。！？!?；;：:]$/.test(left) && isNumericValueContinuation(right)) return true;
+  if (/[◦°]$/.test(left) && /^[CFK]\b/.test(right)) return true;
   if (/[。！？!?；;]$/.test(left)) return false;
   if (/[：:]$/.test(left) || /[，,、]$/.test(left) || /[-–—]$/.test(left)) return true;
   if (/[A-Za-z]$/.test(left) && /^[a-z]/.test(right)) return true;
-  if (/[A-Za-z0-9)\]]$/.test(left) && /^[A-Za-z0-9(\[]/.test(right) && left.length < 420) return true;
+  if (/[A-Za-z0-9)\]]$/.test(left) && /^[A-Za-z0-9(\[]/.test(right) && left.length < 1400) return true;
   if (/[\u4e00-\u9fff]$/.test(left) && /^[\u4e00-\u9fff]/.test(right)) {
-    if (left.length > 420) return false;
+    if (left.length > 1000) return false;
     return !/^(本文|本研究|首先|其次|再次|最后|一方面|另一方面|结果表明|研究发现|综上|结论|总之|因此|然而|但是)/.test(right);
   }
   return false;
@@ -439,21 +711,82 @@ function shouldJoinReadablePageLine(left: string, right: string) {
 function isReadablePageBoundaryLine(line: string) {
   return (
     /^(摘要|Abstract|关键词|关键字|Keywords?|Key words?)\s*[:：]?/i.test(line) ||
-    /^(\d+(?:\.\d+)*|[一二三四五六七八九十]+)[、.．]\s*\S+/.test(line) ||
+    isReadableFrontMatterLine(line) ||
+    /^[（(](?:\d+(?:\.\d+)*|[一二三四五六七八九十]+)[）)]\s*\S+/.test(line) ||
+    /^(?:\d+(?:\.\d+)*|[一二三四五六七八九十]+)(?:[、.．]|[)）])\s*\S+/.test(line) ||
     /^(引言|绪论|文献综述|研究方法|方法与数据|数据来源|变量|实证结果|结果分析|讨论|结论|结论与建议|参考文献|References|Introduction|Methods?|Results?|Discussion|Conclusions?)$/i.test(line)
   );
+}
+
+function stripPreCaptionFigureLabels(lines: string[]) {
+  const output: string[] = [];
+  for (const line of lines) {
+    if (/^(?:图|Figure)\s*\d+\b/i.test(line)) {
+      let start = output.length;
+      while (start > 0 && output.length - start < 18 && isStandaloneFigureLabel(output[start - 1])) start -= 1;
+      if (output.length - start >= 3) output.splice(start);
+      continue;
+    }
+    output.push(line);
+  }
+  return output;
+}
+
+function isStandaloneFigureLabel(line: string) {
+  const value = normalizeLine(line);
+  if (!value || value.length > 36) return false;
+  if (/[。！？!?；;：:]$/.test(value)) return false;
+  if (isReadablePageBoundaryLine(value)) return false;
+  if (/^(?:摘要|关键词|Abstract|Keywords?|表|Table)\b/i.test(value)) return false;
+  const semantic = value.match(/[\p{L}\p{N}\u4e00-\u9fff]/gu)?.length ?? 0;
+  return semantic >= 1 && semantic <= 28;
+}
+
+function isReadableFrontMatterLine(line: string) {
+  const value = normalizeLine(line);
+  if (!value || value.length > 220) return false;
+  if (institutionPattern.test(value) && !/[.!?。！？]$/.test(value)) return true;
+  if (/\b(?:19|20)\d{2}\b/.test(value) && /(?:Journal|Review|Policy|Economics|Management|Forecasting|学报|期刊|研究|观察)/i.test(value)) return true;
+  const authorTokens = value
+    .replace(/^[,;，；]\s*/, "")
+    .replace(/\s+[a-z](?:\s*[,;*†‡]|$)/gi, "")
+    .split(/\s*(?:,|;|，|；|\band\b|&)\s*/i)
+    .filter(Boolean);
+  return authorTokens.length >= 1 && authorTokens.length <= 10 && authorTokens.every((token) => /^[A-Z][A-Za-z'.-]+(?:\s+[A-Z][A-Za-z'.-]+){1,3}$/.test(token.trim()));
 }
 
 function isReadablePageFurnitureLine(line: string) {
   const value = normalizeLine(line);
   if (!value) return true;
   if (looksLikeBrokenJournalChrome(value)) return true;
-  if (/^(?:第\s*)?\d+\s*(?:页|期|卷)?$/.test(value)) return true;
+  if (/^(?:第\s*)?\d+\s*(?:[.]|页|期|卷)?$/.test(value)) return true;
   if (/^(?:Agricultural Economics and Management|The World Bank Research Observer|China Economic Review|中国农村经济|中国农机装备|电子政务)\b/i.test(value) && value.length <= 100) return true;
   if (/^(?:基金项目|作者简介|通讯作者|收稿日期|中图分类号|文献标识码|文章编号|责任编辑)\s*[:：]/.test(value)) return true;
+  if (/^(?:ARTICLE INFO|Contents lists available at ScienceDirect|\*?\s*Corresponding author\.?|E-?mail address\s*:|Received\b|Accepted\b|Available online\b)/i.test(value)) return true;
   if (/中国知网|cnki\.net|https?:\/\/|journal homepage|all rights reserved|Public Disclosure Authorized/i.test(value)) return true;
   if (/^(?:图|表)\s*\d+|^(?:Figure|Table)\s+\d+/i.test(value) && digitRatio(value) > 0.08) return true;
   if (looksLikeReadableTableFragment(value)) return true;
+  return false;
+}
+
+export function looksLikeReadableTableFragment(value: unknown) {
+  const text = normalizeLine(String(value || ""));
+  const compact = text.replace(/\s+/g, "");
+  if (compact.length < 36) return false;
+  const numericTokens = text.match(/[-+]?\d+(?:\.\d+)?%?/g) || [];
+  const digits = compact.match(/\d/g)?.length ?? 0;
+  const digitShare = digits / Math.max(compact.length, 1);
+  const wordCount = text.match(/[A-Za-z]{2,}/g)?.length ?? 0;
+  const cjkCount = text.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
+  const sentenceLike =
+    /[。！？!?；;]/.test(text) ||
+    (wordCount >= 7 && /\b(?:is|are|was|were|did|does|show|shows|showed|found|increase|increased|decrease|decreased|how|what|why)\b/i.test(text)) ||
+    cjkCount >= 24;
+
+  const tableSignal = /(?:变量|样本量|平均值|标准差|系数|标准误|\b(?:Table|Variables|Coefficient|Mean|Min|Max|GLS|OLS|DID|TFP|SAR|SEM|SDM)\b|\bStd\.?(?=\s|$|[:=]))/i.test(text);
+  if (tableSignal && digitShare > 0.08 && numericTokens.length >= 3 && !sentenceLike) return true;
+  if (numericTokens.length >= 6 && !sentenceLike) return true;
+  if ((text.match(/\b(?:19|20)\d{2}\b/g) || []).length >= 4 && text.length < 240 && !sentenceLike) return true;
   return false;
 }
 
@@ -471,28 +804,19 @@ function looksLikeBrokenJournalChrome(value: string) {
   return false;
 }
 
-function looksLikeReadableTableFragment(line: string) {
-  const value = normalizeLine(line);
-  const compact = value.replace(/\s+/g, "");
-  if (compact.length < 36) return false;
-  const digits = compact.match(/\d/g)?.length ?? 0;
-  const digitShare = digits / Math.max(compact.length, 1);
-  if (/(变量|样本量|平均值|标准差|系数|标准误|Table|Variables|Coefficient|Std\.?|Mean|Min|Max|GLS|OLS|DID|TFP|SAR|SEM|SDM)/i.test(value) && digitShare > 0.08) return true;
-  if ((value.match(/\d+(?:\.\d+)?%?/g) || []).length >= 6 && !/[。！？!?；;]/.test(value)) return true;
-  if ((value.match(/\b(?:19|20)\d{2}\b/g) || []).length >= 4 && value.length < 240) return true;
-  return false;
-}
-
 export function choosePaperTitle(input: TitleChoiceInput) {
   const fileTitle = filenameTitle(input.fileName);
-  const manualTitle = safeCleanValue(input.manualTitle, "", 180);
+  const sourceNeedsPdfTitle =
+    hasResearchLibraryFilePrefix(input.fileName) || /(?:SSRN|preprint|chapter[_\s-]*extract)/i.test(String(input.fileName || ""));
+  const bypassFilePreference = sourceNeedsPdfTitle && !/[\u4e00-\u9fff]/.test(fileTitle);
+  const manualTitle = safeCleanValue(input.manualTitle, "", 260);
   if ((input.total ?? 1) === 1 && manualTitle) return manualTitle;
 
-  const metadataTitle = safeCleanValue(input.metadataTitle, "", 180);
+  const metadataTitle = safeCleanValue(input.metadataTitle, "", 260);
   const fileTitleUsable = isUsefulFileTitle(fileTitle);
   const metadataTitleUsable = isUsefulMetadataTitle(metadataTitle);
 
-  if (fileTitleUsable && shouldPreferFileTitle(metadataTitle, fileTitle)) {
+  if (fileTitleUsable && !bypassFilePreference && shouldPreferFileTitle(metadataTitle, fileTitle)) {
     return fileTitle;
   }
 
@@ -522,13 +846,53 @@ export function choosePaperTitle(input: TitleChoiceInput) {
   return "待识别文献";
 }
 
+export function chooseBestMetadataTitle(...values: unknown[]) {
+  const candidates = values
+    .map((value) => cleanTitleCandidate(safeCleanValue(coerceTextInput(value), "", 260)))
+    .filter((value) => isUsefulMetadataTitle(value) && !shouldRejectMetadataTitle(value));
+  let best = "";
+
+  for (const candidate of candidates) {
+    if (!best) {
+      best = candidate;
+      continue;
+    }
+
+    const candidateBodyLike = isLikelyBodySentence(candidate);
+    const bestBodyLike = isLikelyBodySentence(best);
+    if (bestBodyLike && !candidateBodyLike) {
+      best = candidate;
+      continue;
+    }
+    if (candidateBodyLike) continue;
+
+    const candidateCompact = candidate.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, "").toLowerCase();
+    const bestCompact = best.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, "").toLowerCase();
+    const related =
+      candidateCompact.includes(bestCompact) ||
+      bestCompact.includes(candidateCompact) ||
+      sharedTokenRatio(candidate, best) >= 0.28;
+
+    if (related && isMoreSpecificAcademicTitle(candidate, best)) {
+      best = candidate;
+      continue;
+    }
+    if (!isMoreSpecificAcademicTitle(best, candidate) && titleScore(candidate) >= titleScore(best) + 1.5) best = candidate;
+  }
+
+  return best || undefined;
+}
+
 export function filenameTitle(fileName?: string | null) {
   const raw = String(fileName || "").split(/[\\/]/).pop() || "";
   const withoutExt = raw.replace(/\.pdf$/i, "").replace(/^[0-9a-f]{8}-[0-9a-f-]{27}-/i, "").trim();
   let decodedRaw = decodeFileName(withoutExt)
+    .replace(/&amp;/gi, "&")
+    .replace(/&#0*38;/gi, "&")
     .replace(/^[（(][^）)]{0,20}[）)]\s*/u, "")
     .replace(/^【[^】]{0,20}】\s*/u, "")
     .replace(/[_\s-]+(?:重复|副本|copy)\s*\d*$/iu, "")
+    .replace(/^(?:[ABS][_-][^_]{1,20}[_-](?:19|20)\d{2}[_-]R\d{1,4}|(?:19|20)\d{2}[_-]L\d{1,4}|L\d{1,4})[_-]+/iu, "")
     .replace(/^(?:19|20)\d{2}[_\s-]+(?=[\u4e00-\u9fffA-Za-z])/, "");
   if (/[\u4e00-\u9fff]/.test(decodedRaw) && decodedRaw.includes("_")) {
     const parts = decodedRaw
@@ -545,6 +909,11 @@ export function filenameTitle(fileName?: string | null) {
     .replace(/\s+/g, " ")
     .trim();
   return safeCleanValue(decoded, "未命名文献", 180);
+}
+
+function hasResearchLibraryFilePrefix(fileName?: string | null) {
+  const raw = String(fileName || "").split(/[\\/]/).pop() || "";
+  return /^(?:[ABS][_-][^_]{1,20}[_-](?:19|20)\d{2}[_-]R\d{1,4}|(?:19|20)\d{2}[_-]L\d{1,4}|L\d{1,4})[_-]+/iu.test(raw);
 }
 
 function looksLikeFileAuthorSuffix(value?: string | null) {
@@ -619,6 +988,7 @@ export function isUsefulMetadataTitle(value?: string | null) {
   if (/^(abstract|摘要|keywords?|key words|关键词|references|参考文献|introduction|引言)(\s*[:：].*)?$/i.test(title)) return false;
   if (/^(microsoft word|untitled|document|pdf|latex|journal of )/i.test(title)) return false;
   if (/^10\.\d{4,9}\//.test(title)) return false;
+  if (isLikelyCorruptedPaperTitle(title)) return false;
   if (looksLikeExtractedBodyTitle(title)) return false;
   if (isLikelyBodySentence(title)) return false;
   if (/[A-Z][a-z]+(?:19|20)\d{2}[A-Za-z]+/.test(title.replace(/\s+/g, ""))) return false;
@@ -626,6 +996,44 @@ export function isUsefulMetadataTitle(value?: string | null) {
   if (isAuthorLine(title) || isInstitutionOnlyLine(title)) return false;
   if (digitCount / Math.max(compactTitle.length, 1) > 0.35 && letterCount < 18) return false;
   return true;
+}
+
+export function isLikelyCorruptedPaperTitle(value?: string | null) {
+  const title = normalizeLine(String(value || "")).trim();
+  if (!title) return true;
+  if (/\bAgEcon Search\b/i.test(title)) return true;
+  if (/^(?:Citation\s*:|REFEREED PAPER\b|Paper\s+[IVXLC]+\b|United Kingdom Reviewed by\b|\d+Dept\.)/i.test(title)) return true;
+  if (/\bUSDA Long Term Agro-?ecosystem Research Network\b/i.test(title)) return true;
+  if (/^(?:Household share\b|Average Maximum Distance\b|Production Ecology and Resource Conservation\b|Kun Zhou Supervised by\b)/i.test(title)) return true;
+  if (/^(?:Resources, Conservation\s*&\s*Recycling|Agricultural Systems)\s+\d|^Transactions of the ASABE\b/i.test(title)) return true;
+  if (/^(?:Fertilization in the Environment|Table\s+\d+|Figure\s+\d+)\b/i.test(title)) return true;
+  if (/^(?:Livestock Species Farms Total Acres|农业农村部食物与营养发展研究所)\b/i.test(title)) return true;
+  if (/^\d*\s*(?:USDA(?:-ARS)?|Department|University|Institute|School of)\b/i.test(title)) return true;
+  if (/\b(?:Proefschrift ter verkrijging|Item Type article)\b/i.test(title)) return true;
+  if (/\b(?:doi\.org\/10\.|Academic Editor\s*:|PLoS\s+ONE\s+pone\.)/i.test(title)) return true;
+  if (/\bProf\.\s*Dr\..*\b(?:openbaar te verdedigen|Aula)\b/i.test(title)) return true;
+  if (/\bPatancheru\s+\d{3}\s+\d{3}\b|Andhra Pradesh,?\s+India\s*:/i.test(title)) return true;
+  if (/[\u4e00-\u9fff]{2,4}\s*\d+(?:\s*[,，]\s*\d+)*(?:\s*[,，、;；]?\s*[\u4e00-\u9fff]{2,4}\s*\d+){1,}/u.test(title)) return true;
+  if (/\s[A-Z][A-Za-z'’.-]+(?:\s+(?:[A-Z]\.|[A-Z][A-Za-z'’.-]+|de|De|van|Van|von|Von)){1,4}\s*\d+(?:\s|,|$)/.test(title)) return true;
+  if (/\b(?:Reviewed by|Publisher(?:'s)? Note|Publication date|Document version)\b/i.test(title)) return true;
+  if (/\b(?:A Thesis(?:\s*\(Special Report\))?|Thesis submitted in fulfilment|Supervised by Professor)\b/i.test(title)) return true;
+  if (/\b(?:Academic\s+advisor|Co-advisor|Co-supervisor|Submitted\s*:)\b/i.test(title)) return true;
+  if (/#\s*The Author\(s\)\s+(?:19|20)\d{2}\b/i.test(title)) return true;
+  if (/\.\s*(?:Agriculture|Animals|Sustainability)\s*$/i.test(title)) return true;
+  return false;
+}
+
+export function isLikelyCorruptedAuthorList(value?: string | null) {
+  const authors = normalizeLine(String(value || "")).trim();
+  if (!authors) return true;
+  if (/^(?:\*|PR China|PLOS ONE|Farm Characteristics|Livestock Systems|Slaughtered Cattle|Table\s+\d+\s+Computational|Excretion Storage|Avenir Elevage\.?|Digital Literacy|Open Access|Environmental Protection|MAXIMUM NUTRIENT|Livestock Manure|Universitair Docent|American Association|Communities Animals|Pennsylvania\. In|Beef Cattl(?:e)?|Global Theme|Hoogleraar Plantaardige Productiesystemen|Denmark In|Funki Manur(?:e)?|支付意愿|吉林省|定的金额|非规模)$/i.test(authors)) return true;
+  if (/^(?:Food Crops Vegetable|Fruit Crops|Renewable Agricultur\w*|Food Systems)(?:\s*;\s*(?:Food Crops Vegetable|Fruit Crops|Renewable Agricultur\w*|Food Systems))*$/i.test(authors)) return true;
+  if (/(?:^|;\s*)(?:Denmark In|Funki Manur(?:e)?|支付意愿|吉林省)(?:\s*;|$)/i.test(authors)) return true;
+  if (/\b(?:Nutrient Transfer|Pollution Load|Cattle Manure|Slaughtered Cattle|Treatment System)\b/i.test(authors)) return true;
+  if (/\d{2,}|\b(?:ID|ORCID|total acres|average hours|household share|coefficient|standard error)\b/i.test(authors)) return true;
+  if (/\b(?:supervised by|thesis committee|computational results?|variable meaning|publication date|publisher)\b/i.test(authors)) return true;
+  if (/\b(?:Year Plan|Objectives?|Measures?|Action Plan|Energy Resources?|Agriculture Waste|Regional Representative|Centro Internacional de Agricultur\w*|International Center for Tropical Agriculture)\b/i.test(authors)) return true;
+  return false;
 }
 
 function shouldPreferFileTitle(metadataTitle: string, fileTitle: string) {
@@ -639,7 +1047,7 @@ function shouldPreferFileTitle(metadataTitle: string, fileTitle: string) {
   const cjkFile = /[\u4e00-\u9fff]/.test(fileTitle);
   const overlap = sharedTokenRatio(fileTitle, metadata);
   if (cjkFile && looksLikeTruncatedTitle(metadata, fileTitle)) return true;
-  if (fileCompact.length >= 8 && metadataCompact.includes(fileCompact) && metadataCompact.length > fileCompact.length + 2) return true;
+  if (fileCompact.length >= 8 && metadataCompact.includes(fileCompact) && metadataCompact.length > fileCompact.length + 2) return false;
   if (cjkFile && /[图表]\s*\d|关键词|摘要|作者单位|内容提要|专题研究|WorldAgriculture|^[一二三四五六七八九十]是|^[\u4e00-\u9fff]{1,4}等[:：]/i.test(metadata)) return true;
   if (cjkFile && metadata.length > fileTitle.length + 14 && /[，,。；;]/.test(metadata)) return true;
   if (cjkFile && metadata.length > 42 && overlap < 0.22 && /(引言|摘要|关键词|背景|现状|近年来|党的|党中央|包括|加工|节约|流通成本|制度|政策|机制|路径|问题|挑战|影响|促进|推动|显示|表明)/.test(metadata)) return true;
@@ -750,7 +1158,7 @@ function isReadableAbstractCandidate(value: string) {
 }
 
 export function normalizeAcademicLine(line: string) {
-  return repairAcademicSpacing(repairMojibakeArtifacts(normalizeFullwidth(line)).replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim());
+  return repairAcademicSpacing(repairMojibakeArtifacts(normalizeFullwidth(line)).replace(/[\u00a0\u00ad]/g, " ").replace(/\s+/g, " ").trim());
 }
 
 function normalizeLine(line: string) {
@@ -769,12 +1177,31 @@ function isNoiseLine(line: string) {
 }
 
 function guessTitle(lines: string[], fileName?: string | null) {
-  const pool = lines.slice(0, 70);
+  const fileTitle = filenameTitle(fileName);
+  const shouldInspectFirstPage = hasResearchLibraryFilePrefix(fileName) || /(?:SSRN|preprint|chapter[_\s-]*extract)/i.test(String(fileName || ""));
+  if (!shouldInspectFirstPage && isUsefulMetadataTitle(fileTitle) && !/^(?:paper|article|document|scan|proof|untitled)(?:[\s_-]*\d+)?$/i.test(fileTitle)) {
+    return safeCleanValue(fileTitle, "未命名文献", 180);
+  }
+  const pool = lines.slice(0, 70).map((line) => line.slice(0, 360));
   const stopIndex = pool.findIndex((line, index) => index > 0 && /^(abstract|摘要|keywords?|关键词|introduction|引言)\b/i.test(line));
   const head = pool.slice(0, stopIndex > 0 ? Math.min(stopIndex, 35) : 28);
   const candidates: { title: string; score: number }[] = [];
+  if (isUsefulMetadataTitle(fileTitle)) addTitleCandidate(candidates, fileTitle);
+  const labeledDocumentTitle = extractLabeledDocumentTitle(lines);
+  if (labeledDocumentTitle) return labeledDocumentTitle;
+  const thesisTitle = lines
+    .slice(0, 12)
+    .join(" ")
+    .match(/thesis\s+entitled\s*[:：]?\s*[“\"]([^”\"]{12,220})[”\"]/i)?.[1];
+  if (thesisTitle && isUsefulMetadataTitle(thesisTitle)) return cleanTitleCandidate(thesisTitle);
+  for (const rawLine of lines.slice(0, 12)) {
+    const anchoredTitle = extractTitleFromFileAnchor(rawLine.slice(0, 1800), fileTitle);
+    if (anchoredTitle) addTitleCandidate(candidates, anchoredTitle);
+  }
 
   for (let index = 0; index < head.length; index += 1) {
+    const anchoredTitle = extractTitleFromFileAnchor(head[index], fileTitle);
+    if (anchoredTitle) addTitleCandidate(candidates, anchoredTitle);
     const inlineTitle = extractInlineTitleAfterCitation(head[index], head[index + 1] || "");
     if (inlineTitle) addTitleCandidate(candidates, inlineTitle);
     const titleAfterJournalHeader = extractTitleAfterJournalHeader(head[index]);
@@ -791,7 +1218,37 @@ function guessTitle(lines: string[], fileName?: string | null) {
   }
 
   candidates.sort((a, b) => b.score - a.score || b.title.length - a.title.length);
-  return safeCleanValue(candidates[0]?.title || filenameTitle(fileName), "未命名文献", 180);
+  return safeCleanValue(candidates[0]?.title || filenameTitle(fileName), "未命名文献", 260);
+}
+
+function extractLabeledDocumentTitle(lines: string[]) {
+  const lead = lines.slice(0, 20).join(" ");
+  const match = lead.match(
+    /(?:Title\s*\/\s*Subtitle|Thesis\s+title|Dissertation\s+title)\s*[:\uFF1A]\s*(.{12,320}?)(?=\s+(?:Academic\s+advisor|Co-advisor|Supervisor|Co-supervisor|Promotor|Submitted|Submission\s+date|Name\s+of\s+department|Department\s*[:\uFF1A])|$)/i,
+  );
+  const title = cleanTitleCandidate(match?.[1]);
+  return isUsefulMetadataTitle(title) ? title : "";
+}
+
+function extractTitleFromFileAnchor(line: string, fileTitle: string) {
+  const source = normalizeLine(line);
+  const anchor = cleanTitleCandidate(fileTitle);
+  if (!source || !isUsefulFileTitle(anchor) || anchor.length < 14) return "";
+  let start = source.toLocaleLowerCase().lastIndexOf(anchor.toLocaleLowerCase());
+  if (start < 0 && /[A-Za-z]/.test(anchor)) {
+    const words = anchor.match(/[A-Za-z0-9][A-Za-z0-9'’-]*/g)?.slice(0, 9) || [];
+    if (words.length >= 5) {
+      const pattern = words.map(escapeRegExp).join("[^A-Za-z0-9]{0,5}");
+      const matches = Array.from(source.matchAll(new RegExp(pattern, "ig")));
+      start = matches.at(-1)?.index ?? -1;
+    }
+  }
+  if (start < 0) return "";
+  return cleanTitleCandidate(source.slice(start));
+}
+
+function escapeRegExp(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function extractInlineTitleAfterCitation(line: string, nextLine: string) {
@@ -848,18 +1305,25 @@ function addTitleCandidate(candidates: { title: string; score: number }[], candi
 }
 
 function cleanTitleCandidate(candidate?: string | null) {
-  let value = normalizeLine(String(candidate || ""))
-    .replace(/^(title|题名|论文题目)\s*[:：]\s*/i, "")
+  let value = normalizeLine(String(candidate || "").slice(0, 480))
+    .replace(/^(?:article\s+title|title|题名|论文题目)\s*[:：]\s*/i, "")
+    .replace(/^(?:country\s+report|research\s+article|original\s+article(?:\s+open\s+access)?|review\s+article|article|paper\s+[IVXLC]+)\s*[:：-]?\s*/i, "")
     .replace(/^\d+\s+/, "")
     .replace(/[※*†‡§]+/g, "")
     .replace(/\s+([,.;:!?，。；：！？])/g, "$1")
+    .replace(/(?<=[A-Za-z])([’'])(?=[A-Za-z]{4,}\b)/g, "$1 ")
     .trim();
 
   if (!value) return "";
+  if (/^Citation\s*:/i.test(value) && /[.)]\s*Article\s+(?=[A-Z])/i.test(value)) {
+    value = value.replace(/^.*[.)]\s*Article\s+(?=[A-Z])/i, "");
+  }
+  if (/^(?:author names?|affiliations?)\s*[:：]/i.test(value)) return "";
   if (value.includes("|")) value = value.split("|").pop()?.trim() || value;
   const abstractIndex = value.search(/(?:^|[\s)）])(abstract|摘要)\s*[:：]?/i);
   if (abstractIndex > 8) value = value.slice(0, abstractIndex).trim();
-  value = stripKnownJournalPrefix(value)
+  value = value.replace(/\s+Author names?\s*[:：].*$/i, "").trim();
+  value = stripInlineChineseNumberedAuthorTail(stripInlineEnglishAuthorTail(stripKnownJournalPrefix(value)))
     .replace(/\s*Public Disclosure Authorized.*$/i, "")
     .replace(/^(专题研究[一二三四五六七八九十\d]*[:：]?)\s*/i, "")
     .replace(/^World\s*Agriculture\s*\d{2,4}[^A-Za-z\u4e00-\u9fff]+/i, "")
@@ -867,15 +1331,73 @@ function cleanTitleCandidate(candidate?: string | null) {
     .replace(/([\u4e00-\u9fffA-Za-z?？:：——\-]{8,})\s*(?:①|②|\d+\s*,?\s*)+$/, "$1")
     .replace(/\s+[\u4e00-\u9fff]{2,4}\s*[（(].*$/, "")
     .replace(/\s+\d{4}\s*[-,，].*$/, "")
+    .replace(/[?？]?\s*[\u4e00-\u9fff]{2,4}\d(?:\s*[\u4e00-\u9fff]{2,4}\d){1,10}\s*[（(]\s*\d.*$/u, "")
+    .trim();
+  value = value
+    .replace(/\s*\.?\s*(?:https?:\/\/)?(?:dx\.)?doi\.org\/10\..*$/i, "")
+    .replace(/\s*\.\s*PLoS\s+ONE\s+(?:pone\.)?\d+.*$/i, "")
+    .replace(/\s+Academic Editor\s*:.*$/i, "")
+    .replace(/\s+(?:Academic\s+advisor|Co-advisor|Supervisor|Co-supervisor|Promotor|Submitted|Submission\s+date)\s*[:\uFF1A].*$/i, "")
+    .replace(/\.\s*Patancheru\s+\d{3}\s+\d{3}.*$/i, "")
+    .replace(/\s*[&|]+\s*$/g, "")
+    .replace(/\s+\.?\s*(?:Renewable Agriculture and|Food Systems|Agronomy|Sustainability|Animals)\s*$/i, "")
+    .replace(/(?<=[a-z])(?=China(?:'s|’s|\b))/g, " ")
     .trim();
   return dedupeRepeatedTitle(value);
 }
 
+function stripInlineChineseNumberedAuthorTail(value: string) {
+  const match = normalizeLine(value).match(
+    /^(.{8,}?)[?？]?\s*(?:[\u4e00-\u9fff]{2,4})\s*\d+(?:\s*[,，]\s*\d+)*(?:\s*[,，、;；]?\s*[\u4e00-\u9fff]{2,4}\s*\d+(?:\s*[,，]\s*\d+)*){0,10}(?:\s*[（(].*)?$/u,
+  );
+  return match?.[1]?.replace(/\s+([—–])/g, "$1").replace(/[?？,，、;；\s]+$/g, "").trim() || value;
+}
+
+function stripInlineEnglishAuthorTail(value: string) {
+  const authorStart =
+    value.match(
+      /^(.{16,}?)(?=\s+[A-Z][A-Za-z'’.-]+(?:\s+[A-Z]\.)?(?:\s+[A-Z][A-Za-z'’.-]+){1,2}ID\s*\d)/,
+    )?.[1] ||
+    value.match(
+      /^(.{16,}?)(?=\s+(?:and\s+)?[A-Z][A-Za-z'’.-]+(?:\s+(?:[A-Z]\.|[A-Z][A-Za-z'’.-]+|de|De|van|Van|von|Von)){1,4}\s*\d+(?:\s*,\s*\d+)*(?=\s*[,;&*]|\s+(?:and\s+)?[A-Z]|$))/,
+    )?.[1] ||
+    value.match(
+      /^(.{16,}?)(?=\s+[A-Z][A-Za-z'’.-]+\s+(?:[A-Z]\.|de\s+|van\s+|von\s+)?[A-Z][A-Za-z'’.-]+[a-f]\s*[,;])/,
+    )?.[1] ||
+    value.match(
+      /^(.{16,}?)(?=\s+[A-Z][A-Za-z'.-]+\s+[A-Z][A-Za-z'.-]+(?:\s*[a-f]|\s*\d+(?:,\d+)*)(?:\s*[,;&*]|$))/,
+    )?.[1] ||
+    value.match(
+      /^(.{16,}?)(?=\s+[A-Z][A-Za-z'.-]+(?:\s+[A-Z]\.){1,3}\s+[A-Z][A-Za-z'.-]+(?:\s*[a-f]|\s*\d+(?:,\d+)*)(?:\s*[,;&*]|$))/,
+    )?.[1] ||
+    value.match(
+      /^(.{16,}?)(?=\s+[A-Z][A-Za-z'.-]+\s+(?:De|de|Da|da|Van|van|Von|von|Del|del|La|la)\s+[A-Z][A-Za-z'.-]+\d+(?:\s|,|$))/,
+    )?.[1] ||
+    value.match(/^(.{16,}?)(?=\s+[A-Z][a-z]+[A-Z][A-Za-z'.-]+\s*\d+(?:\s|,|$))/)?.[1] ||
+    value.match(
+      /^(.{20,}?)(?=\s+[A-Z][A-Za-z'.-]+\s+[A-Z][A-Za-z'.-]+\s*,\s*[A-Z][A-Za-z'.-]+\s+[A-Z][A-Za-z'.-]+)/,
+    )?.[1];
+  if (!authorStart) return value;
+  let title = authorStart.trim();
+  let tail = value.slice(authorStart.length).trim();
+  while (tail) {
+    const token = tail.match(/^(?:and\s+)?([A-Z][A-Za-z'’.-]+)/)?.[1];
+    if (!token) break;
+    const normalized = token.toLowerCase();
+    const needsTitleWord = /\b(?:from|in|of|for|to)$/i.test(title) || englishAuthorStopWords.has(normalized) || titleGeographyWords.has(normalized);
+    if (!needsTitleWord) break;
+    title = `${title} ${token}`.trim();
+    tail = tail.replace(/^(?:and\s+)?[A-Z][A-Za-z'’.-]+\s*/i, "");
+  }
+  return title;
+}
+
 function shouldJoinTitleLines(left: string, right: string) {
   if (!left || !right) return false;
-  if (left.length + right.length > 180) return false;
+  if (left.length + right.length > 260) return false;
   if (!isUsefulMetadataTitle(left) && left.length > 30) return false;
   if (isBadTitleLine(right) || isAuthorLine(right) || isLikelyJournalLine(right)) return false;
+  if (/^(?:[-—–]+\s*)?(?:Evidence from|Empirical evidence|Based on|A case study|来自|基于)\b/i.test(right)) return true;
   if (/[。！？.!?]$/.test(left)) return false;
   return right.length >= 6 && right.length <= 120;
 }
@@ -886,7 +1408,7 @@ function titleScore(title: string) {
   const digits = compact.match(/\d/g)?.length ?? 0;
   const words = title.match(/[A-Za-z][A-Za-z-]{2,}/g)?.length ?? 0;
   let score = 0;
-  if (title.length >= 14 && title.length <= 150) score += 4;
+  if (title.length >= 14 && title.length <= 260) score += 4;
   if (letters >= 10) score += 3;
   if (words >= 4 || /[\u4e00-\u9fff]{6,}/.test(title)) score += 2;
   if (/[：:,-]/.test(title)) score += 0.5;
@@ -920,9 +1442,27 @@ function isBadTitleLine(line: string) {
 function guessAuthors(lines: string[], title?: string) {
   const titleClean = cleanTitleCandidate(title);
   const pool = lines.slice(0, 35).map((line) => normalizeLine(line));
+  const explicitDocumentAuthor = extractExplicitDocumentAuthor(pool);
+  if (explicitDocumentAuthor) return explicitDocumentAuthor;
+  const inlineChineseAuthors = extractChineseAuthorsNearTitle(pool, titleClean);
+  if (inlineChineseAuthors) return inlineChineseAuthors;
+  const numberedChineseAuthors = extractNumberedChineseAuthors(pool);
+  if (numberedChineseAuthors) return numberedChineseAuthors;
 
   for (const rawLine of pool) {
-    if (!rawLine || rawLine === titleClean || rawLine.includes(titleClean)) continue;
+    if (!rawLine || rawLine === titleClean) continue;
+    const labeledEnglishAuthors = extractLabeledEnglishAuthors(rawLine);
+    if (labeledEnglishAuthors) return labeledEnglishAuthors;
+    const inlineEnglishAuthors = extractInlineEnglishAuthors(rawLine);
+    if (inlineEnglishAuthors) return inlineEnglishAuthors;
+    if (/^(?:Cite this article|Citation\s*:|Download date|UVM ScholarWorks)\b/i.test(rawLine)) continue;
+    const structuredEnglishAuthors = extractStructuredEnglishAuthors(rawLine, titleClean);
+    if (structuredEnglishAuthors) return structuredEnglishAuthors;
+    if (titleClean && rawLine.includes(titleClean)) {
+      const inlineAuthors = extractTrailingChineseAuthorsFromTitleLine(rawLine, titleClean);
+      if (inlineAuthors) return inlineAuthors;
+      continue;
+    }
     const line = rawLine.replace(/\d+$/g, "").trim();
     const englishBeforeAbstract = line.match(/^(.{8,140}?)\s+(?=(What|This|The|We|In this|To help|Results?|Abstract)\b)/i)?.[1];
     if (englishBeforeAbstract && isEnglishAuthorLine(englishBeforeAbstract)) return normalizeAuthorList(englishBeforeAbstract);
@@ -947,6 +1487,112 @@ function guessAuthors(lines: string[], title?: string) {
       ? firstLineWithTitle?.slice(trailingStart).match(/^([\u4e00-\u9fff]{2,4})(?=(本文|本研究|文章|电子商务|农村|农业|基于|随着|在|从|通过|能够|可以|对|为|是|,|，|。))/)?.[1]
       : undefined;
   return trailingChineseAuthor ? normalizeAuthorList(trailingChineseAuthor) : inlineTrailingAuthor ? normalizeAuthorList(inlineTrailingAuthor) : undefined;
+}
+
+function extractExplicitDocumentAuthor(lines: string[]) {
+  const lead = lines.slice(0, 20).join(" ");
+  const match = lead.match(
+    /\bAuthor\s*[:\uFF1A]\s*([A-Z][A-Za-z'.-]+(?:\s+[A-Z][A-Za-z'.-]+){1,3})(?=\s+(?:Title\s*\/\s*Subtitle|Academic\s+advisor|Co-advisor|Supervisor|Co-supervisor|Submitted|Department\s*[:\uFF1A]))/,
+  );
+  const author = normalizeLine(match?.[1] || "");
+  return author && isEnglishAuthorName(author) ? author : undefined;
+}
+
+function extractChineseAuthorsNearTitle(lines: string[], title: string) {
+  if (!title || !/[\u4e00-\u9fff]/u.test(title)) return undefined;
+  for (const line of lines.slice(0, 35)) {
+    const titleIndex = line.indexOf(title);
+    if (titleIndex < 0) continue;
+    const tail = line
+      .slice(titleIndex + title.length)
+      .replace(/^[\s.…·—-]+/u, "")
+      .replace(/[（(]\s*\d{1,4}\s*[）)].*$/u, "")
+      .trim();
+    const match = tail.match(/^([\u4e00-\u9fff]{2,4}(?:\s*[,，、;；]\s*[\u4e00-\u9fff]{2,4}){1,10})/u)?.[1];
+    if (!match) continue;
+    const names = normalizeAuthorList(match).split("; ").filter((name) => commonChineseSurnameChars.includes(name[0] || ""));
+    if (names.length >= 2) return names.join("; ");
+  }
+  return undefined;
+}
+
+function extractNumberedChineseAuthors(lines: string[]) {
+  const names: string[] = [];
+  for (const line of lines.slice(0, 24)) {
+    const abstractIndex = line.search(/(?:摘要|Abstract)\s*[:：]/i);
+    const frontMatter = abstractIndex >= 0 ? line.slice(0, abstractIndex) : line;
+    if (/^(?:摘要|关键词|Abstract|Keywords?)\b/i.test(line)) break;
+    for (const match of frontMatter.matchAll(/(?:^|[?？,，、;；\s])([\u4e00-\u9fff]{2,4})\s*\d+(?:\s*[,，]\s*\d+)*\s*[*＊]?/gu)) {
+      const name = match[1];
+      if (!commonChineseSurnameChars.includes(name[0] || "") || inlineAuthorStopWords.has(name)) continue;
+      if (!names.includes(name)) names.push(name);
+    }
+    if (abstractIndex >= 0) break;
+  }
+  return names.length >= 2 && names.length <= 12 ? names.join("; ") : undefined;
+}
+
+function extractStructuredEnglishAuthors(line: string, title: string) {
+  const source = normalizeLine(line);
+  let candidate = source;
+  if (title) {
+    const titleIndex = source.toLocaleLowerCase().lastIndexOf(title.toLocaleLowerCase());
+    if (titleIndex >= 0) candidate = source.slice(titleIndex + title.length);
+  }
+  candidate = candidate
+    .replace(/^\s*(?:&|and)\s+/i, "")
+    .replace(/\b(?:Affiliations?|Departments?|Abstract|Keywords?|Correspondence|Citation)\b[\s\S]*$/i, "")
+    .trim();
+  if (!candidate || candidate.length > 900) return undefined;
+
+  const found: Array<{ index: number; name: string }> = [];
+  const pattern = /(?:^|[,;]\s*|\s+and\s+|\s+)([A-Z][A-Za-zÀ-ÖØ-öø-ÿ'’.-]+(?:\s+(?:[A-Z]\.|(?:de|De|van|Van|von|Von|da|Da|del|Del|la|La)|[A-Z][A-Za-zÀ-ÖØ-öø-ÿ'’.-]+)){1,3}?)(?:ID)?\s*(\d+(?:\s*,\s*\d+)*|[a-f])(?=\s*(?:[,;*⁎]|\band\b|[A-Z]|$))/gu;
+  for (const match of candidate.matchAll(pattern)) {
+    const name = normalizeLine(match[1]).replace(/\s+/g, " ").trim();
+    const tokens = name.split(/\s+/).filter(Boolean);
+    if (tokens.length < 2 || tokens.length > 5) continue;
+    if (tokens.some((token) => englishAuthorStopWords.has(token.replace(/[^A-Za-z]/g, "").toLowerCase()))) continue;
+    found.push({ index: match.index ?? 0, name });
+  }
+  const names = Array.from(new Map(found.sort((a, b) => a.index - b.index).map((item) => [item.name, item.name])).values());
+  return names.length >= 2 && names.length <= 12 ? names.join("; ") : undefined;
+}
+
+function extractLabeledEnglishAuthors(line: string) {
+  const candidate = line.match(/\bAuthor names?\s*[:：]\s*(.+?)(?=\s*[*†‡§]*\s*Affiliations?\s*[:：]|$)/i)?.[1]?.trim();
+  if (!candidate) return undefined;
+  const rawNames = candidate.split(/\s*(?:,|;|\band\b)\s*/i).map((name) => name.replace(/[*†‡§]+$/g, "").trim()).filter(Boolean);
+  if (!rawNames.length || rawNames.length > 12) return undefined;
+  const affiliationMarkers = rawNames
+    .map((name) => name.match(/[A-Za-z'.-]{3,}([a-f])$/)?.[1])
+    .filter((marker): marker is string => Boolean(marker));
+  const hasAffiliationSuffixes = new Set(affiliationMarkers).size >= 2;
+  const names = rawNames.map((name) => {
+    if (!hasAffiliationSuffixes) return name;
+    const parts = name.split(/\s+/);
+    const last = parts.at(-1) || "";
+    if (/^[A-Za-z'.-]{3,}[a-f]$/.test(last)) parts[parts.length - 1] = last.slice(0, -1);
+    return parts.join(" ");
+  });
+  return names.every(isEnglishAuthorName) ? names.join("; ") : undefined;
+}
+
+function extractInlineEnglishAuthors(line: string) {
+  const names = Array.from(
+    line.matchAll(/(?:^|[,;]\s*|\s)([A-Z][A-Za-z'.-]+\s+[A-Z][A-Za-z'.-]+)\s+[a-f](?=\s*(?:[,;*]|$))/g),
+    (match) => match[1].trim(),
+  );
+  const unique = Array.from(new Set(names));
+  if (unique.length < 2 || unique.length > 12 || !unique.every(isEnglishAuthorName)) return undefined;
+  return unique.join("; ");
+}
+
+function extractTrailingChineseAuthorsFromTitleLine(line: string, title: string) {
+  const titleEnd = line.lastIndexOf(title) + title.length;
+  if (titleEnd < title.length) return undefined;
+  const tail = line.slice(titleEnd).replace(/^[\s_:：—-]+/, "").trim();
+  const match = tail.match(/^([\u4e00-\u9fff]{2,4}(?:\s*[,，、;；]\s*[\u4e00-\u9fff]{2,4}){1,8})(?:\s*[(（]|$)/)?.[1];
+  return match ? normalizeAuthorList(match) : undefined;
 }
 
 function isChineseAuthorLine(line: string) {
@@ -1067,12 +1713,15 @@ function guessPublicationYear(lines: string[], fileName?: string | null, title?:
   if (fileYear && !isHistoricalRangeYear(Number(fileYear), String(fileName || ""))) return Number(fileYear);
 
   const titleClean = cleanTitleCandidate(title);
-  const joinedHeadYear = guessPublicationYearFromContext(lines.slice(0, 35).join(" "));
+  // Some extractors collapse the whole article into one line. Bound the header
+  // window so dates in references or sample periods cannot become publication years.
+  const joinedHeadYear = guessPublicationYearFromContext(lines.slice(0, 35).join(" ").slice(0, 2500));
   if (joinedHeadYear) return joinedHeadYear;
 
   for (const [index, rawLine] of lines.slice(0, 28).entries()) {
-    const line = normalizeSpacedYearText(normalizeLine(rawLine));
+    const line = normalizeSpacedYearText(normalizeLine(rawLine).slice(0, 2500));
     if (!line) continue;
+    if (/^(?:\u53c2\u8003\u6587\u732e|references?|bibliography)(?:\s|[:：]|$)/i.test(line)) break;
     if (index <= 3 && /^(一|1)[、.．]?\s*(引\s*言|绪\s*论)|^introduction$/i.test(line)) return undefined;
     if (index <= 3 && looksLikeCitationLine(line)) return undefined;
     if (isLikelyBodySentence(line) && !/收稿日期|年第?\d*期|第\s*\d+\s*期|总第\s*\d+\s*期|Vol\.|No\./i.test(line)) continue;
@@ -1171,6 +1820,9 @@ function stripKnownJournalPrefix(value: string) {
   let result = value
     .replace(/^\d+\s*(?:19|20)\d{2}\s*年?\s*第?\s*\d*\s*期?\s*/i, "")
     .replace(/^第\s*\d+\s*期\s*/i, "")
+    .replace(/^www\.[^\s]+\s+/i, "")
+    .replace(/^(?:Land Use Policy|Agricultural Systems|Scientific Data|Scientific Reports|Sustainability|Animals|Agronomy|PLOS ONE|Renewable Agriculture and Food Systems)\s+(?:Research\s+Article|Original\s+Article|Article)?\s*/i, "")
+    .replace(/^[([（]?(?:19|20)\d{2}[)\]）]?\s+\d{4,9}\s+/i, "")
     .trim();
   for (const journal of [...knownChineseJournals].sort((left, right) => compactCjk(right).length - compactCjk(left).length)) {
     if (result.startsWith(journal) && result.length > journal.length + 6) {
@@ -1201,8 +1853,9 @@ function isLikelyBodySentence(line: string) {
   if (/^摘要\s*[:：]/.test(text)) return true;
   if (/e-?mail|研究方向|作者简介|通讯作者/i.test(text)) return true;
   if (/(本文|本研究|研究结果|结果表明|研究表明|目的|方法|结论|发现|认为|指出|阐释|提出|首先|最后|近年来|当前|随着|This paper|We examine|Results show|Using data)/i.test(text) && text.length > 48) return true;
+  if (/^(?:Though|Although|However|Therefore|Moreover|Furthermore|In addition|Consequently|These|This|Our|We)\b/i.test(text) && text.length > 45) return true;
   const punctuationCount = text.match(/[，,。.;；]/g)?.length ?? 0;
-  return text.length > 105 && punctuationCount >= 2;
+  return text.length > 160 && punctuationCount >= 4 && /[.!?。！？]$/.test(text);
 }
 
 function normalizeFullwidth(text: string) {
@@ -1246,6 +1899,10 @@ function repairAcademicSpacing(text: string) {
     .replace(/\b([A-Za-z])- (?=[A-Za-z])/g, "$1")
     .replace(/([A-Za-z])\s+([’'])\s*s\b/g, "$1$2s");
 
+  value = value
+    .replace(/([A-Za-z0-9]{2}[.!?])(?=[A-Z][a-z])/g, "$1 ")
+    .replace(/([,;:])(?=[A-Za-z])/g, "$1 ");
+
   for (let index = 0; index < 5; index += 1) {
     value = value.replace(/([\u4e00-\u9fff])\s+([\u4e00-\u9fff])/g, "$1$2");
   }
@@ -1255,7 +1912,7 @@ function repairAcademicSpacing(text: string) {
     .replace(/\bActaEcologicaSinica\b/g, "Acta Ecologica Sinica")
     .replace(/\bDOI\s*(?=10\.)/gi, "DOI: ")
     .replace(/\bAbstract(?=[A-Z])/g, "Abstract: ")
-    .replace(/\bKey\s*Words?(?=[A-Za-z])/gi, "Keywords: ")
+    .replace(/\bKey\s+Words?\b(?=[A-Za-z])/gi, "Keywords: ")
     .replace(/\bT he\b/g, "The")
     .replace(/\bA bstract\b/gi, "Abstract")
     .replace(/\bK ey\s*words?\b/gi, "Keywords")

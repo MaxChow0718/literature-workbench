@@ -1,7 +1,7 @@
 import { PrismaClient } from "@prisma/client";
 
 const prisma = new PrismaClient();
-const baseUrl = process.env.WORKBENCH_URL || "http://127.0.0.1:3000";
+const baseUrl = process.argv.find((arg) => arg.startsWith("--base-url="))?.slice("--base-url=".length) || process.env.WORKBENCH_URL || "http://127.0.0.1:3000";
 const limit = Math.max(1, Number(process.argv.find((arg) => arg.startsWith("--limit="))?.split("=")[1] || 10));
 const timeoutMs = Math.max(20_000, Number(process.argv.find((arg) => arg.startsWith("--timeout="))?.split("=")[1] || 90_000));
 

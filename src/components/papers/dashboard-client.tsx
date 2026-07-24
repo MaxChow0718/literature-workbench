@@ -3,8 +3,8 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
-import { ArrowRight, BookOpen, CheckCircle2, FilePlus2, FileSearch, GitBranch, Grid2X2, Network, ShieldCheck } from "lucide-react";
-import { Badge, Button, Panel } from "@/components/ui";
+import { ArrowRight, BookOpen, CheckCircle2, FileSearch, GitBranch, Grid2X2, Network, ShieldCheck } from "lucide-react";
+import { Badge, Button, Panel, ProgressMeter } from "@/components/ui";
 import type { Excerpt, Note, Paper } from "@/components/papers/types";
 
 type WorkbenchTask = {
@@ -135,29 +135,43 @@ export function DashboardClient() {
   const primaryAction = buildDashboardPrimaryAction({ data, command, firstTask, recentPaper });
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6 pb-10">
-      <section className="rounded-md border border-[#d9ded7] bg-white p-6 shadow-[0_18px_54px_rgba(28,37,50,0.07)]">
-        <div className="flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
-          <div>
-            <div className="text-xs font-medium uppercase tracking-wide text-[#0f766e]">Literature Workbench</div>
-            <h1 className="mt-2 text-3xl font-semibold tracking-normal text-[#18212f]">今天只处理一件事</h1>
-            <p className="mt-3 max-w-2xl text-sm leading-6 text-[#667085]">
-              不用先理解所有功能。工作台会告诉你当前该上传、确认、阅读还是生成综述；复杂的证据链和知识网络先收起来，等需要时再打开。
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Link href="/library">
-              <Button>
-                <FilePlus2 className="h-4 w-4" aria-hidden />
-                上传并整理
-              </Button>
-            </Link>
-            <Link href={primaryAction.href}>
-              <Button variant="secondary">
+    <div className="mx-auto max-w-6xl space-y-5 pb-10">
+      <section className="lw-panel lw-command-deck">
+        <div className="grid lg:grid-cols-[minmax(0,1fr)_340px]">
+          <div className="p-6 pl-7 sm:p-8 sm:pl-9">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="lw-stage-dot text-[var(--accent)]" aria-hidden />
+              <span className="text-[11px] font-bold uppercase text-[var(--muted)]">今日焦点</span>
+              <Badge tone={primaryAction.tone}>下一步</Badge>
+              {taskCount ? <Badge tone="amber">{taskCount} 项待处理</Badge> : <Badge tone="green">暂无高优先待办</Badge>}
+            </div>
+            <h1 className="mt-4 max-w-3xl text-[27px] font-bold leading-[1.3] text-[var(--foreground)]">{primaryAction.title}</h1>
+            <p className="mt-3 max-w-3xl text-sm leading-6 text-[var(--muted)]">{primaryAction.reason}</p>
+            <div className="mt-5 flex flex-wrap items-center gap-3">
+              <Link href={primaryAction.href} className="lw-button lw-button-primary">
                 {primaryAction.label}
                 <ArrowRight className="h-4 w-4" aria-hidden />
-              </Button>
-            </Link>
+              </Link>
+              {primaryAction.href !== "/library" ? (
+                <Link href="/library" className="lw-button lw-button-secondary">查看文献库</Link>
+              ) : null}
+            </div>
+            <div className="mt-5 max-w-3xl rounded-md border border-[var(--line)] bg-[var(--panel-subtle)] px-3 py-2.5 text-xs leading-5 text-[var(--muted)]">
+              <span className="font-bold text-[var(--foreground)]">完成后：</span>{primaryAction.after}
+            </div>
+          </div>
+
+          <div className="border-t border-[var(--line)] bg-[#f7fafb] p-5 lg:border-l lg:border-t-0">
+            <div className="flex items-center justify-between gap-3">
+              <div className="lw-section-label">工作区信号</div>
+              <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold text-[var(--accent)]"><span className="lw-stage-dot" />实时</span>
+            </div>
+            <div className="mt-4 grid grid-cols-2 gap-x-5 gap-y-6">
+              <HeroMetric label="全部文献" value={data?.stats.total ?? 0} />
+              <HeroMetric label="核心文献" value={data?.stats.core ?? 0} />
+              <HeroMetric label="已经阅读" value={data?.stats.read ?? 0} />
+              <HeroMetric label="等待阅读" value={data?.stats.toRead ?? 0} />
+            </div>
           </div>
         </div>
       </section>
@@ -165,42 +179,10 @@ export function DashboardClient() {
       <HomeFlowStrip
         taskCount={taskCount}
         recentPaper={recentPaper}
-        evidenceReady={(command?.evidence.reliable ?? 0) > 0}
-        networkReady={(command?.network.confirmedCount ?? 0) > 0}
+        reliableEvidenceCount={command?.evidence.reliable ?? 0}
+        pendingEvidenceCount={(command?.evidence.candidate ?? 0) + (command?.evidence.needsEvidence ?? 0)}
+        confirmedNodeCount={command?.network.confirmedCount ?? 0}
       />
-
-      <section className="grid gap-4 lg:grid-cols-[1.3fr_0.7fr]">
-        <Panel className="p-5">
-          <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge tone={primaryAction.tone}>当前只做一步</Badge>
-                {taskCount ? <Badge tone="amber">{taskCount} 项待处理</Badge> : <Badge tone="green">当前无高优先待办</Badge>}
-              </div>
-              <h2 className="mt-3 text-xl font-semibold text-[#18212f]">{primaryAction.title}</h2>
-              <p className="mt-2 text-sm leading-6 text-[#667085]">{primaryAction.reason}</p>
-              <div className="mt-3 rounded-md border border-[#d9ded7] bg-[#fafbf8] p-3 text-sm leading-6 text-[#475467]">
-                <span className="font-semibold text-[#18212f]">完成后：</span>
-                {primaryAction.after}
-              </div>
-            </div>
-            <Link href={primaryAction.href} className="inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-md border border-[#0f766e] bg-[#0f766e] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0b5f59]">
-              {primaryAction.label}
-              <ArrowRight className="h-4 w-4" aria-hidden />
-            </Link>
-          </div>
-        </Panel>
-
-        <Panel className="p-5">
-          <div className="text-sm font-semibold text-[#18212f]">总体进度</div>
-          <div className="mt-3 grid grid-cols-2 gap-3">
-            <MiniMetric label="文献" value={data?.stats.total ?? 0} />
-            <MiniMetric label="核心" value={data?.stats.core ?? 0} />
-            <MiniMetric label="已读" value={data?.stats.read ?? 0} />
-            <MiniMetric label="待读" value={data?.stats.toRead ?? 0} />
-          </div>
-        </Panel>
-      </section>
 
       <details className="rounded-md border border-[#d9ded7] bg-white">
         <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#18212f]">
@@ -414,65 +396,70 @@ function ResearchRadar({ report, repairing, onRepair }: { report: ResearchWorksp
 function HomeFlowStrip({
   taskCount,
   recentPaper,
-  evidenceReady,
-  networkReady,
+  reliableEvidenceCount,
+  pendingEvidenceCount,
+  confirmedNodeCount,
 }: {
   taskCount: number;
   recentPaper?: Paper;
-  evidenceReady: boolean;
-  networkReady: boolean;
+  reliableEvidenceCount: number;
+  pendingEvidenceCount: number;
+  confirmedNodeCount: number;
 }) {
+  const hasReliableEvidence = reliableEvidenceCount > 0;
+  const reviewAvailable = hasReliableEvidence && confirmedNodeCount > 0;
   const steps = [
     {
       title: "上传整理",
       href: "/library",
-      status: taskCount ? "当前" : "完成",
+      status: taskCount ? "当前" : "基础可用",
       tone: taskCount ? "amber" : "green",
-      text: taskCount ? `${taskCount} 项待处理` : "题录可用",
+      text: taskCount ? `${taskCount} 项待处理` : "题录已过基础检查",
     },
     {
       title: "阅读摘录",
       href: recentPaper ? `/reader?paperId=${recentPaper.id}` : "/reader",
-      status: recentPaper ? "可做" : "等待",
+      status: recentPaper ? "可开始" : "等待",
       tone: recentPaper ? "green" : "neutral",
       text: recentPaper ? "保存原文证据" : "先上传文献",
     },
     {
       title: "确认证据",
       href: "/evidence",
-      status: evidenceReady ? "完成" : "待做",
-      tone: evidenceReady ? "green" : "neutral",
-      text: evidenceReady ? "已有可靠观点" : "摘录变观点",
+      status: hasReliableEvidence ? "进行中" : "待做",
+      tone: hasReliableEvidence ? "amber" : "neutral",
+      text: hasReliableEvidence
+        ? `已确认 ${reliableEvidenceCount} 条；${pendingEvidenceCount ? "下一条候选等待核对" : "继续补页码与反证"}`
+        : "把摘录核成观点",
     },
     {
       title: "生成综述",
       href: "/review",
-      status: networkReady ? "可做" : "待做",
-      tone: networkReady ? "green" : "neutral",
-      text: networkReady ? "进入矩阵" : "先补证据",
+      status: reviewAvailable ? "可准备" : "待做",
+      tone: reviewAvailable ? "amber" : "neutral",
+      text: reviewAvailable ? "先生成候选，再核验跨文献判断" : "先补正式证据与节点",
     },
   ] as const;
 
   return (
-    <Panel className="p-4">
-      <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+    <Panel className="overflow-hidden">
+      <div className="flex flex-col gap-2 border-b border-[var(--line)] px-4 py-3 md:flex-row md:items-center md:justify-between">
         <div>
-          <h2 className="text-base font-semibold text-[#18212f]">四步就够了</h2>
-          <p className="mt-1 text-sm leading-6 text-[#667085]">默认只走这条路。高级功能会在需要时出现，不需要先学习整个系统。</p>
+          <h2 className="text-sm font-bold text-[var(--foreground)]">研究流水线</h2>
+          <p className="mt-1 text-xs leading-5 text-[var(--muted)]">每一步只交付一个明确成果。</p>
         </div>
-        <Link href="/library" className="inline-flex min-h-9 items-center justify-center rounded-md border border-[#d9ded7] bg-white px-3 py-2 text-sm font-semibold text-[#344054] hover:bg-[#eef6f3]">
-          回到上传整理
-        </Link>
       </div>
-      <div className="mt-4 grid gap-3 md:grid-cols-4">
+      <div className="grid md:grid-cols-4">
         {steps.map((step, index) => (
-          <Link key={step.title} href={step.href} className="rounded-md border border-[#e4e7e2] bg-[#fbfcf9] p-3 transition hover:bg-[#eef6f3]">
+          <Link key={step.title} href={step.href} className={`group min-h-[108px] p-4 transition hover:bg-[var(--panel-subtle)] ${index ? "border-t border-[var(--line)] md:border-l md:border-t-0" : ""}`}>
             <div className="flex items-start justify-between gap-2">
-              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[#d9ded7] bg-white text-sm font-semibold text-[#0f766e]">{index + 1}</span>
+              <span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md border bg-white transition group-hover:border-current ${["lw-stage-upload", "lw-stage-read", "lw-stage-evidence", "lw-stage-review"][index]}`}>
+                {index === 0 ? <FileSearch className="h-4 w-4" aria-hidden /> : index === 1 ? <BookOpen className="h-4 w-4" aria-hidden /> : index === 2 ? <GitBranch className="h-4 w-4" aria-hidden /> : <Grid2X2 className="h-4 w-4" aria-hidden />}
+              </span>
               <Badge tone={step.tone}>{step.status}</Badge>
             </div>
-            <div className="mt-3 text-sm font-semibold text-[#18212f]">{step.title}</div>
-            <div className="mt-1 text-xs leading-5 text-[#667085]">{step.text}</div>
+            <div className="mt-2.5 flex items-center gap-2 text-sm font-bold text-[var(--foreground)]"><span className="text-[10px] text-[var(--muted)]">0{index + 1}</span>{step.title}</div>
+            <div className="mt-1 text-xs leading-5 text-[var(--muted)]">{step.text}</div>
           </Link>
         ))}
       </div>
@@ -490,9 +477,7 @@ function ScoreCard({ icon, title, score, description, href, action }: { icon: Re
       </div>
       <h2 className="mt-4 text-lg font-semibold text-[#18212f]">{title}</h2>
       <p className="mt-2 min-h-16 text-sm leading-6 text-[#667085]">{description}</p>
-      <div className="mt-4 h-2 rounded-full bg-[#e4e7e2]">
-        <div className="h-2 rounded-full bg-[#0f766e]" style={{ width: `${Math.max(4, Math.min(score, 100))}%` }} />
-      </div>
+      <ProgressMeter value={score} tone={tone} compact showValue={false} className="mt-4" />
       <Link href={href} className="mt-4 inline-flex items-center gap-1 text-sm font-semibold text-[#0f766e]">
         {action}
         <ArrowRight className="h-4 w-4" aria-hidden />
@@ -523,6 +508,15 @@ function MiniMetric({ label, value }: { label: string; value: number }) {
     <div className="rounded-md border border-[#e4e7e2] bg-[#fafbf8] p-3">
       <div className="text-2xl font-semibold text-[#18212f]">{value}</div>
       <div className="mt-1 text-xs text-[#667085]">{label}</div>
+    </div>
+  );
+}
+
+function HeroMetric({ label, value }: { label: string; value: number }) {
+  return (
+    <div>
+      <div className="font-mono text-3xl font-semibold text-[var(--foreground)]">{value}</div>
+      <div className="mt-1 text-xs text-[var(--muted)]">{label}</div>
     </div>
   );
 }
@@ -570,9 +564,9 @@ function buildDashboardPrimaryAction({
   }
   if ((command?.evidence.reliable ?? 0) > 0) {
     return {
-      title: "已有可靠证据，可以生成综述素材",
-      reason: "系统已经发现有原文支撑的观点。现在适合进入综述工作台，把观点、证据和文献来源组织成可核验的写作材料。",
-      after: "复制任何段落前，回到原文核对语境、页码和引用格式。",
+      title: "已有单篇可靠证据，可以准备综述素材",
+      reason: "系统已经找到有原文支撑的单篇观点。现在可以进入综述工作台做跨文献比较，但单篇证据不等于领域共识。",
+      after: "先核验跨文献判断和核心文献，再复制段落；正式写作仍要回到原文核对语境、页码和引用格式。",
       href: "/review",
       label: "生成综述素材",
       tone: "green",

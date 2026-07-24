@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import type { FormEvent, ReactNode } from "react";
 import { useEffect, useState } from "react";
 import { Download, FileText, KeyRound, Plus, RefreshCw, Settings2 } from "lucide-react";
@@ -85,6 +86,25 @@ type ZoteroStatusResponse = {
   nextAction: string;
 };
 
+type ZoteroImportItem = {
+  key: string;
+  title: string;
+  authors: string[];
+  journal?: string;
+  year?: number;
+  doi?: string;
+  localPaperId?: string | null;
+};
+
+type ZoteroImportResponse = {
+  ok?: boolean;
+  configured?: boolean;
+  source?: "web" | "local" | "none";
+  items?: ZoteroImportItem[];
+  message?: string;
+  error?: string;
+};
+
 export function SettingsClient() {
   const [terms, setTerms] = useState<Term[]>([]);
   const [styles, setStyles] = useState<CitationStyle[]>([]);
@@ -99,12 +119,16 @@ export function SettingsClient() {
   const [zoteroStatus, setZoteroStatus] = useState<ZoteroStatusResponse | null>(null);
   const [testingZotero, setTestingZotero] = useState(false);
   const [zoteroError, setZoteroError] = useState<string | null>(null);
+  const [zoteroPull, setZoteroPull] = useState<ZoteroImportResponse | null>(null);
+  const [pullingZotero, setPullingZotero] = useState(false);
+  const [zoteroActionKey, setZoteroActionKey] = useState<string | null>(null);
+  const [zoteroNotice, setZoteroNotice] = useState<string | null>(null);
 
   const load = async () => {
     const [termRes, styleRes, statusRes, zoteroRes] = await Promise.all([
       fetch("/api/settings/glossary"),
       fetch("/api/settings/citation-styles"),
-      fetch("/api/settings/ai-status"),
+      fetch("/api/settings/ai-status", { cache: "no-store" }),
       fetch("/api/zotero/status").catch(() => null),
     ]);
     const nextStatus = await statusRes.json();
@@ -125,7 +149,7 @@ export function SettingsClient() {
     void Promise.all([
       fetch("/api/settings/glossary"),
       fetch("/api/settings/citation-styles"),
-      fetch("/api/settings/ai-status"),
+      fetch("/api/settings/ai-status", { cache: "no-store" }),
       fetch("/api/zotero/status").catch(() => null),
     ]).then(async ([termRes, styleRes, statusRes, zoteroRes]) => {
       if (!active) return;
@@ -143,6 +167,23 @@ export function SettingsClient() {
     return () => {
       active = false;
     };
+  }, []);
+
+  useEffect(() => {
+    const openHashTarget = () => {
+      const id = window.location.hash.slice(1);
+      if (!id) return;
+      const target = document.getElementById(id);
+      if (!target) return;
+      if (target instanceof HTMLDetailsElement) target.open = true;
+      const parentDisclosure = target.closest("details");
+      if (parentDisclosure instanceof HTMLDetailsElement) parentDisclosure.open = true;
+      window.requestAnimationFrame(() => target.scrollIntoView({ behavior: "smooth", block: "start" }));
+    };
+
+    openHashTarget();
+    window.addEventListener("hashchange", openHashTarget);
+    return () => window.removeEventListener("hashchange", openHashTarget);
   }, []);
 
   async function addTerm(event: FormEvent<HTMLFormElement>) {
@@ -234,6 +275,46 @@ export function SettingsClient() {
     }
   }
 
+  async function previewZoteroItems() {
+    setPullingZotero(true);
+    setZoteroNotice(null);
+    try {
+      const response = await fetch("/api/zotero/import", { cache: "no-store" });
+      const payload = (await response.json().catch(() => ({}))) as ZoteroImportResponse;
+      if (!response.ok) throw new Error(payload.error || "读取 Zotero 题录失败。");
+      setZoteroPull(payload);
+    } catch (error) {
+      setZoteroPull({ ok: false, source: "none", items: [], message: error instanceof Error ? error.message : "读取 Zotero 题录失败。" });
+    } finally {
+      setPullingZotero(false);
+    }
+  }
+
+  async function pullZoteroItem(item: ZoteroImportItem, mode: "import" | "update") {
+    setZoteroActionKey(item.key);
+    setZoteroNotice(null);
+    try {
+      const response = await fetch("/api/zotero/import", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ key: item.key, mode }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as { paperId?: string; message?: string; error?: string };
+      if (!response.ok) throw new Error(payload.error || "Zotero 题录同步失败。");
+      setZoteroNotice(payload.message || "Zotero 题录已同步。 ");
+      if (payload.paperId) {
+        setZoteroPull((current) => current ? {
+          ...current,
+          items: current.items?.map((candidate) => candidate.key === item.key ? { ...candidate, localPaperId: payload.paperId } : candidate),
+        } : current);
+      }
+    } catch (error) {
+      setZoteroNotice(error instanceof Error ? error.message : "Zotero 题录同步失败。");
+    } finally {
+      setZoteroActionKey(null);
+    }
+  }
+
   function applyAiPreset(provider: string) {
     setAiConnectionTouched(true);
     const preset = status?.presets?.find((item) => item.provider === provider);
@@ -248,9 +329,9 @@ export function SettingsClient() {
 
   return (
     <>
-      <PageHeader eyebrow="系统设置" title="设置" description="这里负责检查真实 AI、OCR、术语表、引用格式和导出能力。演示前建议先确认 AI 状态是否为“真实 AI 可用”。" />
+      <PageHeader eyebrow="系统设置" title="设置" description="集中管理 AI、OCR、术语、引用与导出。开始精读前先确认真实 AI 是否可用。" />
 
-      <Panel className={`mb-5 p-4 ${status?.ai.configured ? "border-[#bfe8d8] bg-[#f0fbf6]" : "border-[#f0d698] bg-[#fffaf0]"}`}>
+      <Panel className={`lw-command-deck mb-5 p-5 pl-6 ${status?.ai.configured ? "border-[#bfe8d8]" : "border-[#f0d698]"}`}>
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <div className="flex flex-wrap items-center gap-2">
@@ -274,8 +355,14 @@ export function SettingsClient() {
         </div>
       </Panel>
 
-      <div className="grid gap-5 xl:grid-cols-3">
-        <Panel>
+      <div className="space-y-3">
+        <details className="lw-disclosure">
+          <summary>
+            <span>翻译术语与引用模板</span>
+            <span className="text-xs font-medium text-[#667085]">{terms.length} 条术语 · {styles.length} 个模板</span>
+          </summary>
+          <div className="grid gap-4 p-4 xl:grid-cols-2">
+            <Panel>
           <PanelHeader title="术语表" />
           <form onSubmit={addTerm} className="space-y-3 p-4">
             <Field label="原文术语">
@@ -314,9 +401,9 @@ export function SettingsClient() {
               </div>
             ))}
           </div>
-        </Panel>
+            </Panel>
 
-        <Panel>
+            <Panel>
           <PanelHeader title="引用格式模板" />
           <form onSubmit={addStyle} className="space-y-3 p-4">
             <Field label="名称">
@@ -344,10 +431,17 @@ export function SettingsClient() {
               </div>
             ))}
           </div>
-        </Panel>
+            </Panel>
+          </div>
+        </details>
 
-        <div className="space-y-5">
-          <Panel>
+        <details id="ai-settings" className="lw-disclosure scroll-mt-24">
+          <summary>
+            <span>AI 模型配置</span>
+            <Badge tone={status?.ai.configured ? "green" : "amber"}>{status?.ai.configured ? "已连接" : "待配置"}</Badge>
+          </summary>
+          <div className="p-4">
+            <Panel>
             <PanelHeader title="AI 接口配置" />
             <div className="space-y-3 p-4">
               <Field label="Provider">
@@ -452,9 +546,24 @@ export function SettingsClient() {
                 环境变量：`AI_SERVICE_PROVIDER`、`AI_MODEL`、`AI_API_KEY` 或各厂商专用 Key。未配置时应用仍可运行。
               </div>
             </div>
-          </Panel>
+            </Panel>
+          </div>
+        </details>
 
-          <Panel>
+        <details className="lw-disclosure">
+          <summary>
+            <span>OCR 与 Zotero</span>
+            <span className="flex flex-wrap items-center gap-2">
+              <Badge tone={status?.ocr.pdftoppm && status?.ocr.tesseractJs ? "green" : "amber"}>
+                {status?.ocr.pdftoppm && status?.ocr.tesseractJs ? "OCR 可用" : "OCR 待检查"}
+              </Badge>
+              <Badge tone={zoteroStatus?.local.ok || zoteroStatus?.web.ok ? "green" : "neutral"}>
+                {zoteroStatus?.local.ok || zoteroStatus?.web.ok ? "Zotero 已连接" : "Zotero 按需配置"}
+              </Badge>
+            </span>
+          </summary>
+          <div className="grid gap-4 p-4 xl:grid-cols-2">
+            <Panel>
             <PanelHeader title="OCR 运行状态" />
             <div className="space-y-3 p-4 text-sm text-[#344054]">
               <div className="flex items-center justify-between">
@@ -469,9 +578,9 @@ export function SettingsClient() {
                 默认语言：{status?.ocr.defaultLanguage ?? "eng+chi_sim"}；单次最多 OCR {status?.ocr.maxPages ?? 5} 页。扫描版全文 OCR 可在文献详情页手动触发。
               </div>
             </div>
-          </Panel>
+            </Panel>
 
-          <Panel>
+            <Panel id="zotero-settings" className="scroll-mt-24">
             <PanelHeader
               title="Zotero 题录同步"
               action={
@@ -489,33 +598,89 @@ export function SettingsClient() {
                 message={zoteroStatus?.local.message ?? "尚未检测。打开 Zotero Desktop 后点击检测。"}
               />
               <ZoteroStatusLine
-                label="Web API 写入"
+                label="Web API 双向同步"
                 ok={Boolean(zoteroStatus?.web.ok)}
                 configured={Boolean(zoteroStatus?.web.configured)}
-                message={zoteroStatus?.web.message ?? "未检测。配置 ZOTERO_API_KEY 和 ZOTERO_USER_ID 后可写入题录。"}
+                message={zoteroStatus?.web.message ?? "未检测。配置 ZOTERO_API_KEY 和 ZOTERO_USER_ID 后可读取并回写题录。"}
               />
               {zoteroError ? <div className="rounded-md border border-[#fed7aa] bg-[#fff8e6] p-3 text-xs leading-5 text-[#92400e]">{zoteroError}</div> : null}
               <div className="rounded-md border border-[#d9ded7] bg-[#fafbf8] p-3 text-xs leading-5 text-[#667085]">
-                {zoteroStatus?.nextAction ?? "当前先支持 BibTeX/RIS 导出和题录同步预览；写入 Zotero 需要配置 Web API Key。"}
+                {zoteroStatus?.nextAction ?? "打开 Zotero Desktop 可读取本地题录；配置 Web API 后可读取并回写云端题录。"}
                 <br />
                 环境变量：`ZOTERO_LOCAL_API_URL`、`ZOTERO_LIBRARY_TYPE`、`ZOTERO_USER_ID` 或 `ZOTERO_LIBRARY_ID`、`ZOTERO_API_KEY`。
               </div>
+              <div className="border-t border-[#e4e7e2] pt-3">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <p className="font-semibold text-[#18212f]">从 Zotero 取回题录</p>
+                    <p className="mt-1 text-xs leading-5 text-[#667085]">先预览最近题录，再逐条导入或更新。本地 PDF、摘录和知识网络不会被覆盖。</p>
+                  </div>
+                  <Button type="button" variant="secondary" onClick={() => void previewZoteroItems()} disabled={pullingZotero}>
+                    <Download className="h-4 w-4" aria-hidden />
+                    {pullingZotero ? "读取中" : zoteroPull ? "刷新预览" : "预览题录"}
+                  </Button>
+                </div>
+                {zoteroPull ? (
+                  <div className="mt-3">
+                    <div className={`rounded-md border px-3 py-2 text-xs leading-5 ${zoteroPull.ok ? "border-[#bfe8d8] bg-[#f0fbf6] text-[#0f766e]" : "border-[#fed7aa] bg-[#fff8e6] text-[#92400e]"}`}>
+                      {zoteroPull.message}
+                    </div>
+                    {zoteroPull.items?.length ? (
+                      <div className="mt-2 divide-y divide-[#e4e7e2] border-y border-[#e4e7e2]">
+                        {zoteroPull.items.map((item) => (
+                          <div key={item.key} className="flex flex-col gap-2 py-3 sm:flex-row sm:items-start sm:justify-between">
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold leading-5 text-[#18212f]">{item.title}</p>
+                              <p className="mt-1 text-xs leading-5 text-[#667085]">{[item.authors?.slice(0, 3).join("、"), item.year, item.journal].filter(Boolean).join(" · ") || "题录信息待补"}</p>
+                            </div>
+                            <div className="flex shrink-0 flex-wrap gap-2">
+                              {item.localPaperId ? (
+                                <>
+                                  <Link href={`/papers/${item.localPaperId}`} className="inline-flex min-h-9 items-center rounded-md px-3 py-2 text-sm font-semibold text-[#0f766e] hover:bg-[#eef8f5]">打开本地</Link>
+                                  <Button type="button" variant="secondary" onClick={() => void pullZoteroItem(item, "update")} disabled={zoteroActionKey === item.key}>
+                                    {zoteroActionKey === item.key ? "更新中" : "用 Zotero 更新"}
+                                  </Button>
+                                </>
+                              ) : (
+                                <Button type="button" variant="secondary" onClick={() => void pullZoteroItem(item, "import")} disabled={zoteroActionKey === item.key}>
+                                  {zoteroActionKey === item.key ? "导入中" : "加入文献库"}
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                    {zoteroNotice ? <p className="mt-2 text-xs leading-5 text-[#0f766e]">{zoteroNotice}</p> : null}
+                  </div>
+                ) : null}
+              </div>
             </div>
-          </Panel>
+            </Panel>
+          </div>
+        </details>
 
-          <Panel>
+        <details className="lw-disclosure">
+          <summary>
+            <span>数据导出</span>
+            <span className="text-xs font-medium text-[#667085]">Word、CSV、BibTeX、RIS 与 Markdown</span>
+          </summary>
+          <div className="p-4">
+            <Panel>
             <PanelHeader title="数据导出" />
             <div className="space-y-3 p-4 text-sm">
-              <ExportLink href="/api/export/word" icon={<FileText className="h-4 w-4" aria-hidden />} title="Word 兼容综述素材" description="把文献矩阵、APA、GB/T 7714 和引用完整性检查合成一份 Markdown，可直接粘到 Word 再加工。" />
+              <ExportLink href="/api/export/word" icon={<FileText className="h-4 w-4" aria-hidden />} title="Word 原生引用文档" description="导出正式 .docx，内含 Word 来源列表、可更新引用字段、参考文献字段和逐篇综述素材。" />
+              <ExportLink href="/api/export/word?format=markdown" icon={<FileText className="h-4 w-4" aria-hidden />} title="综述素材 Markdown" description="保留可迁移的纯文本版本，适合继续放进 Obsidian、Notion 或版本管理。" />
               <ExportLink href="/api/export/matrix" icon={<Download className="h-4 w-4" aria-hidden />} title="文献矩阵 CSV" description="适合放进 Excel，按主题、方法、理论、结论继续筛选和对比。" />
               <ExportLink href="/api/export/bibtex" icon={<Download className="h-4 w-4" aria-hidden />} title="参考文献 BibTeX" description="适合 Zotero、LaTeX 和其他文献管理工具；会尽量带上摘要和关键词。" />
               <ExportLink href="/api/export/ris" icon={<Download className="h-4 w-4" aria-hidden />} title="参考文献 RIS" description="适合 EndNote、Zotero、NoteExpress 等工具迁移。" />
               <ExportLink href="/api/export/evidence" icon={<KeyRound className="h-4 w-4" aria-hidden />} title="证据链 Markdown" description="导出观点、原文、中文解释和适用位置，适合写综述前集中复核。" />
               <ExportLink href="/api/export/excerpts" icon={<FileText className="h-4 w-4" aria-hidden />} title="摘录 Markdown" description="只导出原文摘录和备注，适合做个人阅读笔记备份。" />
-              <div className="rounded-md bg-[#fff8e6] p-3 text-xs leading-5 text-[#92400e]">正式 .docx、Word 插件和完整 CSL 样式属于下一阶段；当前先保证本地导出内容可读、可迁移、可复核。</div>
+              <div className="rounded-md bg-[#f8faf7] p-3 text-xs leading-5 text-[#667085]">Word 文档使用 Word 原生引用字段；需要 Zotero 动态引用时，请先同步题录，再在 Word 中使用 Zotero 官方插件插入引用。两类引用域不要混用。</div>
             </div>
-          </Panel>
-        </div>
+            </Panel>
+          </div>
+        </details>
       </div>
     </>
   );

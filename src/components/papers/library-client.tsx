@@ -5,21 +5,27 @@ import type { ChangeEvent, DragEvent, FormEvent } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Archive,
   ArrowRight,
   Check,
   ClipboardCheck,
+  Clock3,
   Download,
   FileText,
   FileUp,
   Pencil,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
 } from "lucide-react";
-import { Badge, Button, Field, Input, Panel, Select, Textarea, WorkflowGuide } from "@/components/ui";
+import { Badge, Button, Field, Input, PageHeader, Panel, ProgressMeter, Select, Textarea, WorkflowGuide } from "@/components/ui";
 import type { Folder, Paper, Tag } from "@/components/papers/types";
+import { analyzePaperHealth, type PaperHealthCheck } from "@/lib/research-intelligence";
+import { duplicatePaperInfoById, findDuplicatePaperGroups } from "@/lib/paper-identity.mjs";
+import { inferPublicationKind, type PublicationKind } from "@/lib/text-quality";
 
 type ImportResult = {
   importedCount?: number;
@@ -59,6 +65,7 @@ type UploadProcessingResult = {
     doi?: string;
     keywords?: string;
     abstract?: string;
+    publicationKind?: PublicationKind;
   };
   missingFields: string[];
   steps: UploadProcessingStep[];
@@ -93,27 +100,40 @@ type OrganizePlan = {
 
 type ActiveTab = "upload" | "organize" | "review" | "recent" | "advanced";
 type SelectedUploadFile = { name: string; size: number; kind: "pdf" | "zip" | "other" };
-type WorkbenchTask = {
-  id: string;
-  type: string;
-  title: string;
-  description: string;
-  paperTitle?: string | null;
-  href: string;
-  actionLabel: string;
-  priority: "high" | "medium" | "low";
+type AutoReviewState = {
+  status: "idle" | "running" | "done" | "failed";
+  message: string;
+  score?: number;
+  paragraphCount?: number;
 };
-
-export function LibraryClient() {
+type AutoReviewResult = {
+  meta?: { generatedAt?: string };
+  reviewDraft?: { fullDraft?: string };
+  submissionCandidate?: { score?: number; paragraphs?: unknown[] };
+};
+type DuplicatePaperInfo = {
+  count: number;
+  preferredId: string;
+  isPreferred: boolean;
+  reason: "same_doi" | "same_title";
+  key: string;
+};
+type DuplicatePaperGroup = {
+  key: string;
+  reason: "same_doi" | "same_title";
+  preferredId: string;
+  papers: Paper[];
+};
+export function LibraryClient({ initialQuery = "", initialTab = "upload" }: { initialQuery?: string; initialTab?: ActiveTab }) {
   const [papers, setPapers] = useState<Paper[]>([]);
   const [tags, setTags] = useState<Tag[]>([]);
   const [folders, setFolders] = useState<Folder[]>([]);
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery);
   const [status, setStatus] = useState("");
   const [tag, setTag] = useState("");
   const [folderId, setFolderId] = useState("");
   const [sort, setSort] = useState("updated");
-  const [activeTab, setActiveTab] = useState<ActiveTab>("upload");
+  const [activeTab, setActiveTab] = useState<ActiveTab>(initialTab);
   const [busy, setBusy] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
   const [bibtex, setBibtex] = useState("");
@@ -121,46 +141,74 @@ export function LibraryClient() {
   const [batchFolderId, setBatchFolderId] = useState("");
   const [importResult, setImportResult] = useState<ImportResult | null>(null);
   const [selectedFiles, setSelectedFiles] = useState<SelectedUploadFile[]>([]);
-  const [tasks, setTasks] = useState<WorkbenchTask[]>([]);
+  const [libraryLoading, setLibraryLoading] = useState(true);
+  const [libraryLoadError, setLibraryLoadError] = useState("");
+  const [autoReview, setAutoReview] = useState<AutoReviewState>({ status: "idle", message: "" });
+  const [visibleLibraryCount, setVisibleLibraryCount] = useState(24);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
   const exportIds = useMemo(() => (selected.length ? selected : papers.map((paper) => paper.id)), [papers, selected]);
   const latestImportedPaper = importResult?.papers?.[0];
   const latestProcessing = importResult?.processing?.[0];
   const reviewPapers = papers.filter(needsReview);
-  const organizedPapers = papers.filter((paper) => !needsReview(paper));
+  const importedPaperIds = new Set((importResult?.papers ?? []).map((paper) => paper.id));
+  const priorityReviewPapers = prioritizeReviewPapers(reviewPapers, importedPaperIds, 6);
+  const organizedPapers = papers.filter(isLibraryReady);
   const recentPapers = papers.slice(0, 5);
   const needsOcrCount = papers.filter((paper) => paper.ocrStatus === "needs_ocr").length;
-  const allSelected = papers.length > 0 && papers.every((paper) => selected.includes(paper.id));
+  const matchingPaperList = visiblePapers(activeTab, papers, priorityReviewPapers, recentPapers);
+  const visiblePaperList = activeTab === "advanced" ? matchingPaperList.slice(0, visibleLibraryCount) : matchingPaperList;
+  const hiddenPaperCount = Math.max(matchingPaperList.length - visiblePaperList.length, 0);
+  const allVisibleSelected = visiblePaperList.length > 0 && visiblePaperList.every((paper) => selected.includes(paper.id));
+  const duplicateGroups = useMemo(() => findDuplicatePaperGroups(papers) as DuplicatePaperGroup[], [papers]);
+  const duplicateInfo = useMemo(() => duplicatePaperInfoById(papers) as Record<string, DuplicatePaperInfo>, [papers]);
 
   const load = async () => {
+    setLibraryLoading(true);
+    setLibraryLoadError("");
     const params = buildParams({ query, status, tag, folderId, sort });
-    const [paperRes, tagRes, folderRes, taskRes] = await Promise.all([
-      fetch(`/api/papers?${params.toString()}`),
-      fetch("/api/tags"),
-      fetch("/api/folders"),
-      fetch("/api/tasks?limit=5"),
-    ]);
-    setPapers((await paperRes.json()).papers ?? []);
-    setTags((await tagRes.json()).tags ?? []);
-    setFolders((await folderRes.json()).folders ?? []);
-    setTasks((await taskRes.json()).tasks ?? []);
+    try {
+      const [paperRes, tagRes, folderRes] = await Promise.all([
+        fetch(`/api/papers?${params.toString()}`),
+        fetch("/api/tags"),
+        fetch("/api/folders"),
+      ]);
+      if (!paperRes.ok || !tagRes.ok || !folderRes.ok) throw new Error("library-load-failed");
+      setPapers((await paperRes.json()).papers ?? []);
+      setTags((await tagRes.json()).tags ?? []);
+      setFolders((await folderRes.json()).folders ?? []);
+    } catch {
+      setLibraryLoadError("文献库暂时没有读取成功。你的文献仍保存在本地，可以重新读取。");
+    } finally {
+      setLibraryLoading(false);
+    }
   };
 
   useEffect(() => {
     let cancelled = false;
     const params = buildParams({ query, status, tag, folderId, sort });
-
-    void Promise.all([fetch(`/api/papers?${params.toString()}`), fetch("/api/tags"), fetch("/api/folders"), fetch("/api/tasks?limit=5")]).then(async ([paperRes, tagRes, folderRes, taskRes]) => {
+    const timer = window.setTimeout(() => {
       if (cancelled) return;
-      setPapers((await paperRes.json()).papers ?? []);
-      setTags((await tagRes.json()).tags ?? []);
-      setFolders((await folderRes.json()).folders ?? []);
-      setTasks((await taskRes.json()).tasks ?? []);
-    });
+      setLibraryLoading(true);
+      setLibraryLoadError("");
+
+      void Promise.all([fetch(`/api/papers?${params.toString()}`), fetch("/api/tags"), fetch("/api/folders")]).then(async ([paperRes, tagRes, folderRes]) => {
+        if (!paperRes.ok || !tagRes.ok || !folderRes.ok) throw new Error("library-load-failed");
+        const [paperPayload, tagPayload, folderPayload] = await Promise.all([paperRes.json(), tagRes.json(), folderRes.json()]);
+        if (cancelled) return;
+        setPapers(paperPayload.papers ?? []);
+        setTags(tagPayload.tags ?? []);
+        setFolders(folderPayload.folders ?? []);
+      }).catch(() => {
+        if (!cancelled) setLibraryLoadError("文献库暂时没有读取成功。你的文献仍保存在本地，可以重新读取。");
+      }).finally(() => {
+        if (!cancelled) setLibraryLoading(false);
+      });
+    }, 0);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [query, status, tag, folderId, sort]);
 
@@ -175,18 +223,92 @@ export function LibraryClient() {
     setImportResult(null);
     const formElement = event.currentTarget;
     const form = new FormData(formElement);
+    try {
+      const taskResponse = await fetch("/api/background-tasks", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "paper_import",
+          title: selectedFiles.length > 1 ? `导入并整理 ${selectedFiles.length} 个文件` : `导入并整理 ${selectedFiles[0]?.name || "文献"}`,
+          totalItems: selectedFiles.length,
+          resultUrl: "/library?tab=review",
+        }),
+      });
+      if (taskResponse.ok) {
+        const taskData = await taskResponse.json();
+        if (taskData.task?.id) form.set("backgroundTaskId", taskData.task.id);
+        window.dispatchEvent(new Event("lw-background-tasks-refresh"));
+      }
+    } catch {
+      // 任务记录失败不应阻止用户上传，服务端会补建记录。
+    }
     const response = await fetch("/api/papers", { method: "POST", body: form });
     const data = await response.json().catch(() => ({}));
     setBusy(false);
+    window.dispatchEvent(new Event("lw-background-tasks-refresh"));
 
     if (response.ok) {
       setImportResult(data);
       setActiveTab("review");
       setSelectedFiles([]);
       formElement.reset();
+      const importedIds = Array.isArray(data.papers)
+        ? data.papers.map((paper: { id?: string }) => paper.id).filter((id: unknown): id is string => typeof id === "string" && Boolean(id))
+        : [];
+      const reviewPaperIds = Array.from(new Set([...papers.map((paper) => paper.id), ...importedIds]));
       await load();
+      void generateAutomaticReview(reviewPaperIds);
     } else {
       setImportResult({ message: data.error || "上传失败", errors: data.errors ?? [] });
+    }
+  }
+
+  async function generateAutomaticReview(paperIds: string[]) {
+    if (!paperIds.length) return;
+    const topic = window.localStorage.getItem("lw.personalResearchTopic") || "";
+    setAutoReview({
+      status: "running",
+      message: `正在把本次新文献与现有 ${paperIds.length} 篇文献重新比较，生成可核验的综述候选稿。`,
+    });
+    window.dispatchEvent(new Event("lw-background-tasks-refresh"));
+    try {
+      const response = await fetch("/api/review/top-journal", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ paperIds, researchTopic: topic }),
+      });
+      const result = (await response.json().catch(() => null)) as AutoReviewResult | null;
+      if (!response.ok || !result?.meta?.generatedAt || !result.reviewDraft?.fullDraft) {
+        throw new Error("综述候选稿暂时没有生成成功，可稍后在综述工作台重新生成。");
+      }
+      try {
+        window.localStorage.setItem("lw.latestReviewWorkspace.v1", JSON.stringify({
+          savedAt: new Date().toISOString(),
+          topic,
+          selectedIds: paperIds,
+          draft: result.reviewDraft.fullDraft,
+          result,
+        }));
+      } catch {
+        // 浏览器存储空间不足时仍保留服务端生成结果和任务记录。
+      }
+      const paragraphCount = result.submissionCandidate?.paragraphs?.length ?? 0;
+      const score = result.submissionCandidate?.score ?? 0;
+      setAutoReview({
+        status: "done",
+        score,
+        paragraphCount,
+        message: paragraphCount
+          ? `已自动生成 ${paragraphCount} 个跨文献候选段落。系统没有跳过证据核验，进入综述工作台可直接查看正文和待补项。`
+          : "已完成整库比较，但当前证据不足以形成跨文献段落；综述工作台已列出需要补的证据。",
+      });
+    } catch (error) {
+      setAutoReview({
+        status: "failed",
+        message: error instanceof Error ? error.message : "自动综述生成失败，可稍后在综述工作台重试。",
+      });
+    } finally {
+      window.dispatchEvent(new Event("lw-background-tasks-refresh"));
     }
   }
 
@@ -363,7 +485,8 @@ export function LibraryClient() {
   }
 
   function toggleSelectAll() {
-    setSelected(allSelected ? [] : papers.map((paper) => paper.id));
+    const visibleIds = visiblePaperList.map((paper) => paper.id);
+    setSelected((current) => (allVisibleSelected ? current.filter((id) => !visibleIds.includes(id)) : Array.from(new Set([...current, ...visibleIds]))));
   }
 
   function resetFilters() {
@@ -404,29 +527,44 @@ export function LibraryClient() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-5 pb-10">
-      <header className="space-y-2 pt-1">
-        <h1 className="text-3xl font-semibold tracking-normal text-[#18212f]">上传后的文献都在这里</h1>
-        <p className="text-sm leading-6 text-[#667085]">这里负责三件事：上传、找回、整理。PDF 会保存到本地文献库；列表中每篇文献都会显示它现在该确认、阅读，还是可以进入综述。</p>
-      </header>
+      <PageHeader
+        eyebrow="01 · 上传整理"
+        title="上传与整理"
+        description="上传后会自动进入“我的文献”。你只需处理本轮最重要的少量确认项。"
+        actions={libraryLoading ? <Badge>正在读取文献库</Badge> : papers.length ? <Badge tone="green">{papers.length} 篇文献</Badge> : <Badge>空文献库</Badge>}
+      />
 
-      <section className="rounded-md border border-[#d9ded7] bg-white p-2 shadow-[0_18px_54px_rgba(28,37,50,0.08)]">
+      {libraryLoadError ? (
+        <div className="flex flex-col gap-3 rounded-md border border-[#efc17a] bg-[#fff8e8] px-4 py-3 text-sm text-[#8a4b0f] sm:flex-row sm:items-center sm:justify-between" role="alert">
+          <span>{libraryLoadError}</span>
+          <Button type="button" variant="secondary" onClick={() => void load()} disabled={libraryLoading}>
+            {libraryLoading ? "正在读取" : "重新读取"}
+          </Button>
+        </div>
+      ) : null}
+
+      <section className="lw-panel lw-command-deck p-2 pl-3">
         <label className="relative block">
           <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-[#0f766e]" aria-hidden />
           <Input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="搜索我的文献：题名、作者、关键词、摘要、笔记"
-            className="h-12 border-transparent pl-11 text-base focus:border-[#0f766e]"
+            className="h-12 border-transparent bg-transparent pl-11 pr-28 text-base focus:border-[var(--accent)] focus:bg-white"
           />
+          <span className="pointer-events-none absolute right-4 top-1/2 hidden -translate-y-1/2 items-center gap-1.5 text-[11px] font-semibold text-[var(--muted)] sm:flex">
+            <Search className="h-3.5 w-3.5" aria-hidden />
+            全库检索
+          </span>
         </label>
       </section>
 
-      <nav className="flex flex-wrap gap-2">
+      <nav className="lw-segmented thin-scrollbar max-w-full overflow-x-auto" aria-label="文献库视图">
         <TabButton active={activeTab === "upload"} onClick={() => setActiveTab("upload")}>
-          上传
+          <FileUp className="h-4 w-4" aria-hidden />上传
         </TabButton>
         <TabButton active={activeTab === "organize"} onClick={() => setActiveTab("organize")}>
-          整理 {papers.length || ""}
+          <Archive className="h-4 w-4" aria-hidden />我的文献 {papers.length || ""}
         </TabButton>
         <TabButton
           active={activeTab === "review"}
@@ -437,7 +575,7 @@ export function LibraryClient() {
             setFolderId("");
           }}
         >
-          待确认 {reviewPapers.length || ""}
+          <ClipboardCheck className="h-4 w-4" aria-hidden />优先确认 {priorityReviewPapers.length || ""}
         </TabButton>
         <TabButton
           active={activeTab === "recent"}
@@ -446,17 +584,25 @@ export function LibraryClient() {
             resetFilters();
           }}
         >
-          最近
+          <Clock3 className="h-4 w-4" aria-hidden />最近
         </TabButton>
         <TabButton active={activeTab === "advanced"} onClick={() => setActiveTab("advanced")}>
-          高级
+          <SlidersHorizontal className="h-4 w-4" aria-hidden />高级
         </TabButton>
       </nav>
 
-      <WorkflowGuide
-        title="这页怎么用"
-        description="找不到文献时先看“整理”；要补信息时看“待确认”；想批量导出或打标签再进“高级”。"
-        steps={[
+      <details className="lw-disclosure group">
+        <summary className="flex min-h-12 cursor-pointer items-center justify-between gap-4 px-4 py-3 text-sm font-bold text-[var(--foreground)]">
+          <span>第一次使用？展开查看三步说明</span>
+          <span className="text-xs font-normal text-[var(--muted)] group-open:hidden">不影响当前操作</span>
+          <span className="hidden text-xs font-normal text-[var(--accent)] group-open:inline">收起说明</span>
+        </summary>
+        <div className="border-t border-[var(--line)] p-3">
+          <WorkflowGuide
+            className="border-0 shadow-none"
+            title="这页怎么用"
+            description="上传后的文件都在“我的文献”；系统每轮只推送最多 6 篇优先确认；批量导出和打标签放在“高级”。"
+            steps={[
           {
             title: "选择 PDF 或 ZIP",
             status: selectedFiles.length ? "done" : "active",
@@ -470,10 +616,12 @@ export function LibraryClient() {
           {
             title: "只确认低把握项",
             status: reviewPapers.length ? "warning" : importResult ? "done" : "todo",
-            description: reviewPapers.length ? `还有 ${reviewPapers.length} 篇需要人工确认。确认后引用、矩阵和知识网络会更稳。` : "识别不稳的字段会集中进入“待确认”，不会分散在各个页面让你找。",
+            description: reviewPapers.length
+              ? `本轮优先显示 ${priorityReviewPapers.length} 篇；其余 ${Math.max(0, reviewPapers.length - priorityReviewPapers.length)} 篇保留在文献库，不影响先阅读。`
+              : "识别不稳的字段会集中进入“优先确认”，不会分散在各个页面让你找。",
             action: reviewPapers.length ? (
               <button type="button" className="text-sm font-semibold text-[#0f766e] hover:underline" onClick={() => setActiveTab("review")}>
-                去待确认
+                去优先确认
               </button>
             ) : null,
           },
@@ -492,42 +640,41 @@ export function LibraryClient() {
               </div>
             ),
           },
-        ]}
-      />
+            ]}
+          />
+        </div>
+      </details>
 
       {importResult ? <ImportNotice result={importResult} onPaperUpdated={handleImportedPaperUpdated} /> : null}
-      {tasks.length && activeTab !== "upload" && activeTab !== "organize" ? <TaskActionStrip tasks={tasks} /> : null}
-      {reviewPapers.length && activeTab !== "upload" && activeTab !== "organize" ? (
-        <ReviewQueueSummary papers={reviewPapers} onReview={() => setActiveTab("review")} />
+      {autoReview.status !== "idle" ? <AutomaticReviewNotice state={autoReview} /> : null}
+      {priorityReviewPapers.length && activeTab === "review" ? (
+        <ReviewQueueSummary papers={priorityReviewPapers} totalCount={reviewPapers.length} />
       ) : null}
 
       {activeTab === "organize" ? (
         <LibraryOrganizer
           papers={papers}
-          reviewPapers={reviewPapers}
           organizedPapers={organizedPapers}
+          duplicateGroups={duplicateGroups}
+          duplicateInfo={duplicateInfo}
           onReview={() => setActiveTab("review")}
           onUpload={() => setActiveTab("upload")}
         />
       ) : null}
 
       {activeTab === "upload" ? (
-      <section className="grid gap-5 lg:grid-cols-[1.1fr_0.9fr]">
-        <Panel className="p-6">
+      <section className="grid gap-5 lg:grid-cols-[minmax(0,1.25fr)_360px]">
+        <Panel className="lw-command-deck p-6 pl-7">
           <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
             <div>
               <h2 className="text-xl font-semibold tracking-normal text-[#18212f]">上传 PDF</h2>
-              <p className="mt-2 text-sm leading-6 text-[#667085]">支持多个 PDF 或 ZIP。系统会先识别，没把握的内容会放进“待确认”。</p>
+              <p className="mt-2 text-sm leading-6 text-[#667085]">支持多个 PDF 或 ZIP。选择后先核对文件名，再一次确认上传。</p>
             </div>
-            <Button type="submit" form="paper-upload-form" disabled={busy || !selectedFiles.length}>
-              <Upload className="h-4 w-4" aria-hidden />
-              {busy ? "正在处理..." : "开始上传"}
-            </Button>
           </div>
 
           <form id="paper-upload-form" onSubmit={uploadPaper} className="mt-6 space-y-4">
             <label
-              className="flex min-h-40 cursor-pointer flex-col items-center justify-center rounded-md border border-dashed border-[#98cfc4] bg-[#f0faf7] px-5 py-8 text-center transition hover:bg-[#e9f7f3]"
+              className="flex min-h-44 cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed border-[#88c4ba] bg-[var(--accent-soft)] px-5 py-8 text-center transition hover:border-[var(--accent)] hover:bg-[#def1ed]"
               onDragOver={(event) => event.preventDefault()}
               onDrop={handleUploadDrop}
             >
@@ -552,6 +699,24 @@ export function LibraryClient() {
                 if (uploadInputRef.current) uploadInputRef.current.value = "";
               }}
             />
+
+            {selectedFiles.length ? (
+              <Button type="submit" disabled={busy} className="w-full justify-center sm:w-auto">
+                <Upload className="h-4 w-4" aria-hidden />
+                {busy ? "正在上传并解析..." : `确认上传并自动整理 ${selectedFiles.length} 个文件`}
+              </Button>
+            ) : null}
+
+            {busy ? (
+              <div className="rounded-md border border-[#b9ded6] bg-[var(--accent-soft)] px-4 py-3">
+                <ProgressMeter
+                  indeterminate
+                  label="后台正在读取与整理文献"
+                  detail="正在保存文件、提取文字层、识别题录并生成候选建议。任务完成后会自动显示每篇文献的结果和下一步。"
+                  tone="green"
+                />
+              </div>
+            ) : null}
 
             <details className="rounded-md border border-[#e4e7e2] bg-[#fafbf8] p-3">
               <summary className="cursor-pointer text-sm font-medium text-[#344054]">可选：给这批文献添加统一信息</summary>
@@ -581,10 +746,17 @@ export function LibraryClient() {
           </div>
         </Panel>
 
-        <Panel className="p-6">
-          <h2 className="text-xl font-semibold tracking-normal text-[#18212f]">最近识别结果</h2>
-          <p className="mt-2 text-sm leading-6 text-[#667085]">只看一篇代表结果，完整清单在下面。</p>
-          <ReviewCard paper={latestImportedPaper ?? reviewPapers[0] ?? papers[0]} processing={latestProcessing} />
+        <Panel className="p-5">
+          <div className="flex items-center gap-2 text-[var(--info)]"><span className="lw-stage-dot" /><span className="text-[11px] font-bold uppercase">解析回执</span></div>
+          <h2 className="mt-2 text-lg font-semibold tracking-normal text-[var(--foreground)]">最近识别结果</h2>
+          <p className="mt-2 text-sm leading-6 text-[#667085]">上传完成后，这里会显示题名、文本质量和唯一下一步。</p>
+          {latestImportedPaper || latestProcessing ? (
+            <ReviewCard paper={latestImportedPaper} processing={latestProcessing} duplicate={latestImportedPaper ? duplicateInfo[latestImportedPaper.id] : undefined} />
+          ) : (
+            <div className="mt-4 rounded-md border border-dashed border-[#cbd5d1] bg-[#fafbf8] px-4 py-8 text-center text-sm leading-6 text-[#667085]">
+              尚未上传新文件。左侧选择 PDF 后，识别回执会出现在这里。
+            </div>
+          )}
         </Panel>
       </section>
       ) : null}
@@ -593,8 +765,8 @@ export function LibraryClient() {
       <details className="rounded-md border border-[#d9ded7] bg-white">
         <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#18212f]">接下来可以做什么</summary>
         <section className="grid gap-4 border-t border-[#e4e7e2] p-4 md:grid-cols-3">
-          <NextTask title="待确认" action={`去处理 ${reviewPapers.length || 0} 项`} onAction={() => setActiveTab("review")}>
-            只列出需要你判断的标题、作者、期刊和 AI 建议。
+          <NextTask title="优先确认" action={`处理本轮 ${priorityReviewPapers.length || 0} 篇`} onAction={() => setActiveTab("review")}>
+            每轮最多显示 6 篇，先处理题录缺项，再核对 AI 精读判断。
           </NextTask>
           <NextTask title="开始阅读" action="打开最近文献" href={recentPapers[0] ? `/reader?paperId=${recentPapers[0].id}` : "/reader"}>
             进入干净阅读页，默认只有 PDF、摘录和翻译。
@@ -637,13 +809,19 @@ export function LibraryClient() {
         />
       ) : null}
 
-      {activeTab !== "organize" ? (
-      <section className="space-y-3">
+      {activeTab === "review" || activeTab === "recent" || activeTab === "advanced" ? (
+      <section id={activeTab === "review" ? "priority-review-list" : undefined} className="scroll-mt-20 space-y-3">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
           <div>
-            <h2 className="text-xl font-semibold tracking-normal text-[#18212f]">{activeTab === "review" ? "待确认文献" : "最近文献"}</h2>
+            <h2 className="text-xl font-semibold tracking-normal text-[#18212f]">
+              {activeTab === "review" ? "本轮优先确认" : activeTab === "advanced" ? "全部文献" : "最近文献"}
+            </h2>
             <p className="mt-1 text-sm text-[#667085]">
-              当前显示 {visiblePapers(activeTab, papers, reviewPapers, recentPapers).length} 篇。完整筛选和批量操作在“高级”里。
+              {activeTab === "review"
+                ? `当前只显示最值得先处理的 ${visiblePaperList.length} 篇；完成后系统会自动补入下一批。`
+                : activeTab === "advanced"
+                  ? `当前显示 ${visiblePaperList.length} / ${matchingPaperList.length} 篇；继续向下加载不会丢失筛选结果。`
+                  : `当前显示 ${visiblePaperList.length} 篇。完整筛选和批量操作在“高级”里。`}
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -652,13 +830,34 @@ export function LibraryClient() {
               刷新
             </Button>
             <Button variant="secondary" onClick={toggleSelectAll} title="勾选或取消勾选当前列表">
-              {allSelected ? "取消全选" : "全选"}
+              {allVisibleSelected ? "取消本页全选" : "本页全选"}
             </Button>
           </div>
         </div>
 
+        {selected.length ? (
+          <div className="sticky top-[64px] z-20 flex items-center gap-2 overflow-x-auto rounded-md border border-[#9fd8ce] bg-[#f0faf7]/96 px-3 py-2 shadow-[0_10px_28px_rgba(20,32,29,0.09)] backdrop-blur" role="toolbar" aria-label="已选文献批量操作">
+            <div className="mr-auto flex min-w-max items-center gap-2 pr-4 text-sm font-semibold text-[#0f766e]">
+              <Check className="h-4 w-4" aria-hidden />
+              已选 {selected.length} 篇
+            </div>
+            <Button className="shrink-0 whitespace-nowrap" variant="secondary" onClick={() => setSelected([])}>
+              取消选择
+            </Button>
+            <Button className="shrink-0 whitespace-nowrap" variant="secondary" onClick={() => { setActiveTab("advanced"); window.scrollTo({ top: 0, behavior: "smooth" }); }}>
+              批量归档
+            </Button>
+            <button type="button" onClick={() => void downloadFile("/api/export/bibtex", "references.bib")} className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-[#c8d3cf] bg-white text-[#45534f] hover:bg-[#f8faf9]" title="导出所选文献为 BibTeX" aria-label="导出所选文献为 BibTeX">
+              <Download className="h-4 w-4" aria-hidden />
+            </button>
+            <button type="button" onClick={() => void deleteSelected()} className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-[#e5b1ad] bg-white text-[#c53a32] hover:bg-[#ffebe9]" title="删除所选文献" aria-label="删除所选文献">
+              <Trash2 className="h-4 w-4" aria-hidden />
+            </button>
+          </div>
+        ) : null}
+
         <div className="space-y-2">
-          {visiblePapers(activeTab, papers, reviewPapers, recentPapers).map((paper) => (
+          {visiblePaperList.map((paper) => (
             <PaperRow
               key={paper.id}
               paper={paper}
@@ -666,19 +865,28 @@ export function LibraryClient() {
               onCheckedChange={(checked) => setSelected((prev) => (checked ? [...prev, paper.id] : prev.filter((id) => id !== paper.id)))}
               onDelete={() => void deletePaper(paper)}
               onQuickUpdate={(patch) => void updatePaperQuick(paper.id, patch)}
+              duplicate={duplicateInfo[paper.id]}
             />
           ))}
-          {visiblePapers(activeTab, papers, reviewPapers, recentPapers).length === 0 ? (
+          {visiblePaperList.length === 0 ? (
             <Panel className="p-8 text-sm leading-6 text-[#667085]">
               暂无匹配文献。先上传 PDF 或 ZIP，系统会自动识别标题、保存文件，并把需要你判断的内容放入待复核。
             </Panel>
+          ) : null}
+          {hiddenPaperCount > 0 ? (
+            <div className="flex flex-col items-center gap-2 rounded-md border border-dashed border-[#cbd5d1] bg-[#fafbf8] px-4 py-4 text-center">
+              <p className="text-sm text-[#667085]">还有 {hiddenPaperCount} 篇符合当前条件，文献仍完整保存在库中。</p>
+              <Button type="button" variant="secondary" onClick={() => setVisibleLibraryCount((count) => count + 24)}>
+                加载下 24 篇
+              </Button>
+            </div>
           ) : null}
         </div>
       </section>
       ) : null}
 
       <div className="sr-only" aria-live="polite">
-        当前文献 {papers.length} 篇，需 OCR {needsOcrCount} 篇。
+        {libraryLoading ? "正在读取文献库。" : `当前文献 ${papers.length} 篇，需 OCR ${needsOcrCount} 篇。`}
       </div>
     </div>
   );
@@ -686,17 +894,20 @@ export function LibraryClient() {
 
 function LibraryOrganizer({
   papers,
-  reviewPapers,
   organizedPapers,
+  duplicateGroups,
+  duplicateInfo,
   onReview,
   onUpload,
 }: {
   papers: Paper[];
-  reviewPapers: Paper[];
   organizedPapers: Paper[];
+  duplicateGroups: DuplicatePaperGroup[];
+  duplicateInfo: Record<string, DuplicatePaperInfo>;
   onReview: () => void;
   onUpload: () => void;
 }) {
+  const [visibleCount, setVisibleCount] = useState(12);
   const readablePapers = organizedPapers.filter((paper) => paper.status !== "read").slice(0, 6);
   const outputReadyPapers = organizedPapers.filter((paper) => paper.status === "read" || paper.isCore || (paper.keyInfoExtractions ?? []).some((item) => item.status === "confirmed")).slice(0, 6);
   const organizePlans = papers.map((paper) => ({ paper, plan: organizePlanForPaper(paper) })).sort((left, right) => left.plan.rank - right.plan.rank || new Date(right.paper.updatedAt).getTime() - new Date(left.paper.updatedAt).getTime());
@@ -705,6 +916,8 @@ function LibraryOrganizer({
   const readCount = organizePlans.filter((item) => item.plan.stage === "read").length;
   const organizeCount = organizePlans.filter((item) => item.plan.stage === "organize").length;
   const outputCount = organizePlans.filter((item) => item.plan.stage === "output").length;
+  const visibleOrganizePlans = organizePlans.slice(0, visibleCount);
+  const hiddenOrganizeCount = Math.max(organizePlans.length - visibleOrganizePlans.length, 0);
 
   return (
     <section className="space-y-4">
@@ -714,7 +927,7 @@ function LibraryOrganizer({
             <div className="flex flex-wrap items-center gap-2">
               <Badge tone="green">{papers.length} 篇在库</Badge>
               <Badge tone={repairCount ? "amber" : "green"}>{repairCount} 篇先修复</Badge>
-              <Badge tone="green">{readCount} 篇可阅读</Badge>
+              <Badge tone="green">{organizedPapers.length} 篇可阅读</Badge>
               <Badge tone="neutral">{organizeCount + outputCount} 篇可整理/产出</Badge>
             </div>
             <h2 className="mt-3 text-xl font-semibold text-[#18212f]">我的文献放在哪里？</h2>
@@ -729,20 +942,22 @@ function LibraryOrganizer({
         </div>
       </Panel>
 
+      {duplicateGroups.length ? <DuplicateLibraryPanel groups={duplicateGroups} /> : null}
+
       {currentPlan ? <OrganizeCurrentFocus paper={currentPlan.paper} plan={currentPlan.plan} /> : null}
 
       <div className="grid gap-4 lg:grid-cols-3">
         <OrganizeLane
-          title="1. 先处理待确认"
-          count={repairCount || reviewPapers.length}
-          text="标题、作者、期刊、年份或 AI 建议不稳时会出现在这里。先确认这些，后面的引用和矩阵才不会错。"
+          title="1. 先修复基础问题"
+          count={repairCount}
+          text="这里只计算 OCR、全文和题录缺项。AI 建议尚未确认不会阻止你先阅读。"
           action="去确认"
           onAction={onReview}
-          tone={repairCount || reviewPapers.length ? "amber" : "green"}
+          tone={repairCount ? "amber" : "green"}
         />
         <OrganizeLane
           title="2. 再开始阅读"
-          count={readCount || readablePapers.length}
+          count={organizedPapers.length}
           text="基础信息可用后，进入阅读页选中原文关键句，保存为摘录或证据候选。"
           action="读最近一篇"
           href={readablePapers[0] ? `/reader?paperId=${readablePapers[0].id}` : "/reader"}
@@ -763,7 +978,7 @@ function LibraryOrganizer({
           <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
             <div>
               <h2 className="text-base font-semibold text-[#18212f]">文献整理清单</h2>
-              <p className="mt-1 text-sm text-[#667085]">这里就是上传后的文献位置。系统已按“先修复 → 去阅读 → 整理证据 → 生成材料”排序，每篇只保留一个主动作。</p>
+              <p className="mt-1 text-sm text-[#667085]">这里就是上传后的文献位置。当前显示 {visibleOrganizePlans.length} / {organizePlans.length} 篇，系统按“先修复 → 去阅读 → 整理证据 → 生成材料”排序。</p>
             </div>
             <div className="flex flex-wrap gap-2 text-xs">
               <Badge tone={repairCount ? "amber" : "green"}>先修复 {repairCount}</Badge>
@@ -774,17 +989,69 @@ function LibraryOrganizer({
           </div>
         </div>
         <div className="divide-y divide-[#e4e7e2]">
-          {organizePlans.slice(0, 12).map(({ paper, plan }) => (
-            <OrganizePaperCard key={paper.id} paper={paper} plan={plan} />
+          {visibleOrganizePlans.map(({ paper, plan }) => (
+            <OrganizePaperCard key={paper.id} paper={paper} plan={plan} duplicate={duplicateInfo[paper.id]} />
           ))}
           {!organizePlans.length ? (
             <div className="p-8 text-sm leading-6 text-[#667085]">
               还没有文献。点击“继续上传”，选择 PDF 或 ZIP 后，文献会出现在这里。
             </div>
           ) : null}
+          {hiddenOrganizeCount > 0 ? (
+            <div className="flex flex-col items-center gap-2 p-4 text-center">
+              <p className="text-sm text-[#667085]">还有 {hiddenOrganizeCount} 篇已收好，不会被隐藏丢失。</p>
+              <Button type="button" variant="secondary" onClick={() => setVisibleCount((count) => count + 12)}>
+                继续显示 12 篇
+              </Button>
+            </div>
+          ) : null}
         </div>
       </Panel>
     </section>
+  );
+}
+
+function DuplicateLibraryPanel({ groups }: { groups: DuplicatePaperGroup[] }) {
+  const extraRecords = groups.reduce((count, group) => count + Math.max(0, group.papers.length - 1), 0);
+  return (
+    <details className="rounded-md border border-[#efc17a] bg-[#fff8e8]">
+      <summary className="flex min-h-12 cursor-pointer items-center justify-between gap-3 px-4 py-3 text-sm text-[#7a4515]">
+        <span className="font-semibold">发现 {groups.length} 组疑似重复文献，共 {extraRecords} 条需要判断</span>
+        <span className="text-xs">展开比较，不会自动删除</span>
+      </summary>
+      <div className="space-y-3 border-t border-[#efc17a] p-4">
+        <p className="text-sm leading-6 text-[#7a4515]">系统按 DOI 与规范化题名分组，并把信息更完整的一条标为“主记录候选”。请核对 PDF、作者和笔记后再删除重复项，避免丢失摘录或证据。</p>
+        {groups.map((group) => {
+          const preferred = group.papers.find((paper) => paper.id === group.preferredId) || group.papers[0];
+          return (
+            <div key={group.key} className="rounded-md border border-[#ead6ad] bg-white p-3">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge tone="amber">{group.reason === "same_doi" ? "相同 DOI" : "相同题名"}</Badge>
+                    <Badge tone="neutral">{group.papers.length} 条记录</Badge>
+                  </div>
+                  <h3 className="mt-2 text-sm font-semibold leading-6 text-[#18212f]">{displayTitle(preferred)}</h3>
+                  <p className="mt-1 text-xs leading-5 text-[#667085]">主记录候选：{preferred.fileName || "仅题录"}；当前不会自动合并。</p>
+                </div>
+                <Link href={`/library?tab=advanced&q=${encodeURIComponent(preferred.title)}`} className="inline-flex min-h-9 shrink-0 items-center justify-center rounded-md border border-[#c08a32] bg-white px-3 py-2 text-sm font-semibold text-[#8a4b0f] hover:bg-[#fff4d9]">
+                  比较并处理
+                </Link>
+              </div>
+              <div className="mt-3 grid gap-2 md:grid-cols-2">
+                {group.papers.map((paper) => (
+                  <Link key={paper.id} href={`/papers/${paper.id}`} className="rounded-md border border-[#e4e7e2] bg-[#fafbf8] px-3 py-2 text-xs leading-5 text-[#667085] hover:border-[#88c4ba] hover:bg-[#f4fbf8]">
+                    <span className="font-semibold text-[#344054]">{paper.id === group.preferredId ? "主记录候选" : "重复候选"}</span>
+                    <span className="mt-0.5 block break-all">{paper.fileName || paper.title}</span>
+                    <span className="block">{(paper.authorNames ?? []).join("、") || "作者待确认"}{paper.year ? ` · ${paper.year}` : ""}</span>
+                  </Link>
+                ))}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </details>
   );
 }
 
@@ -863,7 +1130,7 @@ function OrganizeCurrentFocus({ paper, plan }: { paper: Paper; plan: OrganizePla
   );
 }
 
-function OrganizePaperCard({ paper, plan }: { paper: Paper; plan: OrganizePlan }) {
+function OrganizePaperCard({ paper, plan, duplicate }: { paper: Paper; plan: OrganizePlan; duplicate?: DuplicatePaperInfo }) {
   const ready = paperReadyStatus(paper);
   const missing = compactMissingFields(paper);
   const folderName = paper.folder?.name || "未放入文件夹";
@@ -876,6 +1143,7 @@ function OrganizePaperCard({ paper, plan }: { paper: Paper; plan: OrganizePlan }
           <Badge tone={ready.tone}>{ready.label}</Badge>
           <Badge tone={paper.storageKey ? "green" : "neutral"}>{paper.storageKey ? "PDF 已保存" : "仅题录"}</Badge>
           {missing.length ? <Badge tone="amber">缺 {missing.slice(0, 3).join("、")}</Badge> : null}
+          {duplicate ? <Badge tone="amber">疑似重复 {duplicate.count} 条 · {duplicate.isPreferred ? "主记录候选" : "待比较"}</Badge> : null}
         </div>
         <Link href={`/papers/${paper.id}`} className="line-clamp-2 text-base font-semibold leading-6 text-[#18212f] hover:text-[#0f766e]">
           {displayTitle(paper)}
@@ -998,17 +1266,33 @@ function organizePlanForPaper(paper: Paper): OrganizePlan {
     };
   }
 
+  if (hasPendingKeyInfo && !hasEvidence) {
+    return {
+      stage: "read",
+      stageLabel: "精读一篇",
+      tone: "green",
+      rank: 30,
+      problem: "题录和全文可用，AI 精读候选已准备，但还没有原文证据。",
+      why: "可以直接阅读；核对一条 AI 判断并保存证据后，才会进入正式矩阵和知识网络。",
+      primaryAction: "查看精读建议",
+      primaryHref: `/papers/${paper.id}#key-info-review`,
+      secondaryAction: "直接阅读原文",
+      secondaryHref: `/reader?paperId=${paper.id}`,
+      progress,
+    };
+  }
+
   if (hasPendingKeyInfo) {
     return {
-      stage: "repair",
-      stageLabel: "确认 AI",
-      tone: "amber",
-      rank: 30,
-      problem: "AI 已生成主题、理论、方法或结论候选，但还没有人工确认。",
-      why: "确认后的内容才会进入正式文献矩阵、知识网络和综述素材，避免错判被继续放大。",
-      primaryAction: "确认 AI 判断",
+      stage: "organize",
+      stageLabel: "确认判断",
+      tone: "green",
+      rank: 45,
+      problem: "已有原文证据，尚有 AI 学术判断等待核对。",
+      why: "确认后会进入正式矩阵和知识网络；暂不确认也不影响继续阅读。",
+      primaryAction: "核对 AI 判断",
       primaryHref: `/papers/${paper.id}#key-info-review`,
-      secondaryAction: "打开原文核对",
+      secondaryAction: "继续阅读",
       secondaryHref: `/reader?paperId=${paper.id}`,
       progress,
     };
@@ -1148,7 +1432,43 @@ function SelectedFileList({ files, onClear }: { files: SelectedUploadFile[]; onC
   );
 }
 
-function ReviewQueueSummary({ papers, onReview }: { papers: Paper[]; onReview: () => void }) {
+function AutomaticReviewNotice({ state }: { state: AutoReviewState }) {
+  if (state.status === "running") {
+    return (
+      <Panel className="p-4">
+        <ProgressMeter
+          indeterminate
+          label="上传已完成，正在自动更新综述候选稿"
+          detail={state.message}
+          tone="green"
+        />
+        <p className="mt-2 text-xs leading-5 text-[#667085]">你可以先阅读或核对题录；综述生成在后台继续，不会阻止其他操作。</p>
+      </Panel>
+    );
+  }
+
+  return (
+    <Panel className={`p-4 ${state.status === "done" ? "border-[#bfe8d8] bg-[#f0fbf6]" : "border-[#fecdca] bg-[#fff5f5]"}`}>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Sparkles className={`h-4 w-4 ${state.status === "done" ? "text-[#0f766e]" : "text-[#b42318]"}`} aria-hidden />
+            <span className="text-sm font-semibold text-[#18212f]">{state.status === "done" ? "综述候选稿已自动更新" : "综述候选稿暂未更新"}</span>
+            {state.status === "done" && typeof state.score === "number" ? <Badge tone={state.score >= 85 ? "green" : "amber"}>候选质量 {state.score}/100</Badge> : null}
+            {state.status === "done" && state.paragraphCount ? <Badge>{state.paragraphCount} 个跨文献段落</Badge> : null}
+          </div>
+          <p className={`mt-1 text-sm leading-6 ${state.status === "done" ? "text-[#0f766e]" : "text-[#b42318]"}`}>{state.message}</p>
+        </div>
+        <Link href="/review#review-draft-panel" className="inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-md border border-[#0f766e] bg-[#0f766e] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0b5f59]">
+          {state.status === "done" ? "查看候选稿" : "去综述工作台"}
+          <ArrowRight className="h-4 w-4" aria-hidden />
+        </Link>
+      </div>
+    </Panel>
+  );
+}
+
+function ReviewQueueSummary({ papers, totalCount }: { papers: Paper[]; totalCount: number }) {
   const ocrCount = papers.filter((paper) => paper.ocrStatus === "needs_ocr").length;
   const metadataCount = papers.filter((paper) => compactMissingFields(paper).length > 0).length;
   const keyInfoCount = papers.filter((paper) => paper.keyInfoExtractions?.some((item) => item.status === "pending")).length;
@@ -1157,13 +1477,15 @@ function ReviewQueueSummary({ papers, onReview }: { papers: Paper[]; onReview: (
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-lg font-semibold text-[#18212f]">识别结果确认队列</h2>
-            <Badge tone="amber">{papers.length} 篇待确认</Badge>
+            <h2 className="text-lg font-semibold text-[#18212f]">本轮优先确认</h2>
+            <Badge tone="amber">本轮 {papers.length} 篇</Badge>
           </div>
-          <p className="mt-1 text-sm leading-6 text-[#667085]">像系统综述工具一样，先把“不确定项”集中处理。确认后再阅读、进矩阵和知识网络。</p>
+          <p className="mt-1 text-sm leading-6 text-[#667085]">
+            系统按 OCR、题名身份、题录缺项和 AI 判断排序。其余 {Math.max(0, totalCount - papers.length)} 篇仍在库中，可随时阅读。
+          </p>
         </div>
-        <Button variant="secondary" onClick={onReview}>
-          只看待确认
+        <Button variant="secondary" onClick={() => document.getElementById("priority-review-list")?.scrollIntoView({ behavior: "smooth", block: "start" })}>
+          开始处理第一篇
           <ArrowRight className="h-4 w-4" aria-hidden />
         </Button>
       </div>
@@ -1171,29 +1493,6 @@ function ReviewQueueSummary({ papers, onReview }: { papers: Paper[]; onReview: (
         <QueueMetric label="元数据缺项" value={metadataCount} text="作者、期刊、年份或摘要待补" />
         <QueueMetric label="需要 OCR" value={ocrCount} text="避免乱码进入摘要和矩阵" />
         <QueueMetric label="AI 待确认" value={keyInfoCount} text="主题、方法、理论、结论候选" />
-      </div>
-      <div className="mt-4 grid gap-2 lg:grid-cols-3">
-        {papers.slice(0, 3).map((paper) => {
-          const ready = paperReadyStatus(paper);
-          const missing = compactMissingFields(paper);
-          const hasPendingKeyInfo = paper.keyInfoExtractions?.some((item) => item.status === "pending");
-          return (
-            <Link key={paper.id} href={`/papers/${paper.id}`} className="rounded-md border border-[#e4e7e2] bg-[#fafbf8] p-3 hover:bg-[#eef6f3]">
-              <div className="line-clamp-2 text-sm font-semibold text-[#18212f]">{displayTitle(paper)}</div>
-              <div className="mt-2 flex flex-wrap gap-1">
-                <Badge tone={ready.tone}>{ready.label}</Badge>
-                {paper.ocrStatus === "needs_ocr" ? <Badge tone="amber">OCR</Badge> : null}
-                {missing.slice(0, 4).map((field) => (
-                  <Badge key={field} tone="amber">
-                    缺{field}
-                  </Badge>
-                ))}
-                {hasPendingKeyInfo ? <Badge tone="green">AI 建议待确认</Badge> : null}
-              </div>
-              <div className="mt-2 text-xs leading-5 text-[#667085]">{ready.detail}</div>
-            </Link>
-          );
-        })}
       </div>
     </Panel>
   );
@@ -1238,9 +1537,7 @@ function TabButton({ active, children, onClick }: { active: boolean; children: R
     <button
       type="button"
       onClick={onClick}
-      className={`min-h-9 rounded-md border px-3 py-2 text-sm font-semibold transition ${
-        active ? "border-[#b9dcd4] bg-[#dff2ed] text-[#0f766e]" : "border-[#d9ded7] bg-white text-[#667085] hover:bg-[#f3f5f2]"
-      }`}
+      className={`lw-segmented-item shrink-0 whitespace-nowrap ${active ? "lw-segmented-item-active" : ""}`}
     >
       {children}
     </button>
@@ -1272,42 +1569,6 @@ function ImportNotice({ result, onPaperUpdated }: { result: ImportResult; onPape
         </ul>
       ) : null}
     </div>
-  );
-}
-
-function TaskActionStrip({ tasks }: { tasks: WorkbenchTask[] }) {
-  return (
-    <section className="rounded-md border border-[#cfe6df] bg-[#f7fcfa] p-4">
-      <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
-        <div className="flex items-start gap-2">
-          <ClipboardCheck className="mt-0.5 h-5 w-5 shrink-0 text-[#0f766e]" aria-hidden />
-          <div>
-            <h2 className="font-semibold text-[#18212f]">系统建议你先处理这些</h2>
-            <p className="mt-1 text-sm leading-6 text-[#667085]">这里不是普通提醒，而是会影响知识网络、证据链和文献矩阵质量的待办。</p>
-          </div>
-        </div>
-        <Link href="/" className="inline-flex items-center gap-1 text-sm font-medium text-[#0f766e]">
-          查看完整工作台
-          <ArrowRight className="h-4 w-4" aria-hidden />
-        </Link>
-      </div>
-      <div className="mt-3 grid gap-3 lg:grid-cols-3">
-        {tasks.slice(0, 3).map((task) => (
-          <Link key={task.id} href={task.href} className="rounded-md border border-[#d9ded7] bg-white p-3 transition hover:border-[#0f766e] hover:bg-[#fbfdfb]">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge tone={taskPriorityTone(task.priority)}>{taskPriorityLabel(task.priority)}</Badge>
-              <Badge tone="neutral">{taskTypeLabel(task.type)}</Badge>
-            </div>
-            <div className="mt-2 line-clamp-2 text-sm font-semibold leading-5 text-[#18212f]">{task.title}</div>
-            {task.paperTitle ? <div className="mt-1 line-clamp-1 text-xs text-[#667085]">{task.paperTitle}</div> : null}
-            <div className="mt-3 inline-flex items-center gap-1 text-sm font-medium text-[#0f766e]">
-              {task.actionLabel}
-              <ArrowRight className="h-4 w-4" aria-hidden />
-            </div>
-          </Link>
-        ))}
-      </div>
-    </section>
   );
 }
 
@@ -1904,7 +2165,7 @@ function buildQuickMetadataPayload(fields: QuickMetadataFields) {
 }
 
 function mergeProcessingWithPaper(item: UploadProcessingResult, paper: Paper): UploadProcessingResult {
-  const missingFields = compactMissingFields(paper);
+  const missingFields = compactMissingFields(paper, item.metadata.publicationKind);
   const nextAction = missingFields.length ? `还需要补充 ${missingFields.slice(0, 3).join("、")}；补齐后矩阵和知识网络会更稳。` : "关键字段已补齐，可以进入详情页确认 AI 建议，或直接阅读摘录。";
 
   return {
@@ -1944,6 +2205,7 @@ function mergeProcessingWithPaper(item: UploadProcessingResult, paper: Paper): U
 }
 
 function metadataCheckMessages(item: UploadProcessingResult): MetadataCheckMessage[] {
+  const journalRequired = (item.metadata.publicationKind || "journal-article") === "journal-article";
   return [
     {
       label: "题名",
@@ -1956,9 +2218,15 @@ function metadataCheckMessages(item: UploadProcessingResult): MetadataCheckMessa
       detail: item.metadata.authors?.trim() ? "已可用于引用格式生成。" : "仍缺作者，APA/GB/T 引用会不完整。",
     },
     {
-      label: "期刊",
-      ok: Boolean(item.metadata.journal?.trim()),
-      detail: item.metadata.journal?.trim() ? "已可用于筛选和引用。" : "仍缺期刊，文献矩阵会标为待确认。",
+      label: journalRequired ? "期刊" : "文献类型",
+      ok: !journalRequired || Boolean(item.metadata.journal?.trim()),
+      detail: journalRequired
+        ? item.metadata.journal?.trim()
+          ? "已可用于筛选和引用。"
+          : "仍缺期刊，文献矩阵会标为待确认。"
+        : item.metadata.publicationKind === "dissertation"
+          ? "已识别为学位论文，不需要填写期刊。"
+          : "该文献类型不强制要求期刊。",
     },
     {
       label: "年份",
@@ -1991,7 +2259,7 @@ function stepStatusText(status: ProcessingStepStatus) {
   );
 }
 
-function ReviewCard({ paper, processing }: { paper?: Paper; processing?: UploadProcessingResult }) {
+function ReviewCard({ paper, processing, duplicate }: { paper?: Paper; processing?: UploadProcessingResult; duplicate?: DuplicatePaperInfo }) {
   if (!paper) {
     return (
       <div className="mt-5 rounded-md border border-[#e4e7e2] bg-[#fafbf8] p-5 text-sm leading-6 text-[#667085]">
@@ -2008,6 +2276,11 @@ function ReviewCard({ paper, processing }: { paper?: Paper; processing?: UploadP
         <span>{paper.ocrStatus === "needs_ocr" ? "全文仍需 OCR" : "可读文本"}</span>
       </div>
       <h3 className="line-clamp-3 text-base font-semibold leading-6 text-[#18212f]">{displayTitle(paper)}</h3>
+      {duplicate ? (
+        <div className="mt-3 rounded-md border border-[#efc17a] bg-[#fff8e8] px-3 py-2 text-sm leading-6 text-[#7a4515]">
+          已发现 {duplicate.count} 条疑似同一文献记录；本次上传{duplicate.isPreferred ? "被标为信息更完整的主记录候选" : "需要与已有记录比较"}。系统没有自动覆盖或删除任何内容。
+        </div>
+      ) : null}
       <div className="mt-3 space-y-1 text-sm leading-6 text-[#667085]">
         <div>
           原文件名：<strong className="break-all text-[#18212f]">{paper.fileName || "无 PDF 文件"}</strong>
@@ -2062,28 +2335,6 @@ function NextTask({ title, action, href, onAction, children }: { title: string; 
         </button>
       )}
     </Panel>
-  );
-}
-
-function taskPriorityTone(priority: WorkbenchTask["priority"]) {
-  return ({ high: "amber", medium: "green", low: "neutral" } as const)[priority];
-}
-
-function taskPriorityLabel(priority: WorkbenchTask["priority"]) {
-  return ({ high: "优先处理", medium: "建议处理", low: "可稍后" } as const)[priority];
-}
-
-function taskTypeLabel(type: string) {
-  return (
-    {
-      metadata: "补全文献",
-      ocr: "文本质量",
-      key_info: "确认提取",
-      knowledge: "知识网络",
-      evidence: "证据链",
-      review_matrix: "文献矩阵",
-      ai_failed: "解析重试",
-    }[type] ?? "待办"
   );
 }
 
@@ -2250,16 +2501,21 @@ function PaperRow({
   onCheckedChange,
   onDelete,
   onQuickUpdate,
+  duplicate,
 }: {
   paper: Paper;
   checked: boolean;
   onCheckedChange: (checked: boolean) => void;
   onDelete: () => void;
   onQuickUpdate: (patch: Record<string, unknown>) => void;
+  duplicate?: DuplicatePaperInfo;
 }) {
   const aiSummary = latestPaperAiSummary(paper);
   const ready = paperReadyStatus(paper);
+  const health = analyzePaperHealth(paper);
   const nextAction = nextLibraryAction(paper);
+  const plan = organizePlanForPaper(paper);
+  const primaryOpensReader = plan.primaryHref.startsWith("/reader");
   const canMarkRead = paper.status !== "read";
   const canMarkCore = !paper.isCore;
   return (
@@ -2275,20 +2531,51 @@ function PaperRow({
           {paper.year ? ` · ${paper.year}` : ""}
           {paper.journal ? ` · ${paper.journal}` : " · 期刊待识别"}
         </p>
-        <div className={`mt-2 rounded-md border px-3 py-2 text-xs leading-5 ${readyStatusPanelClass(ready.tone)}`}>
-          <span className="font-semibold text-[#344054]">状态：</span>
-          {ready.detail}
-          <br />
-          <span className="font-semibold text-[#344054]">下一步：</span>
-          {nextAction}
+        <details className="group mt-3 rounded-md border border-[var(--line)] bg-[var(--panel-subtle)] px-3 py-3">
+          <summary className="cursor-pointer list-none">
+            <ProgressMeter
+              value={health.score}
+              label="文献完成度"
+              tone={health.tone}
+              compact
+              detail={
+                <>
+                  {ready.detail} <span className="font-semibold text-[var(--foreground)]">下一步：</span>{nextAction}
+                </>
+              }
+            />
+            <div className="mt-2 text-xs font-semibold text-[var(--accent)] group-open:hidden">查看缺失项与处理入口</div>
+          </summary>
+          <div className="mt-3 border-t border-[var(--line)] pt-3">
+            {health.polishChecks.length ? (
+              <div className="space-y-2">
+                {health.polishChecks.slice(0, 5).map((check) => {
+                  const target = libraryHealthCheckTarget(paper, check);
+                  return (
+                    <div key={check.id} className="flex flex-col gap-2 rounded-md border border-[var(--line)] bg-white px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[var(--foreground)]">{check.label}</div>
+                        <div className="mt-0.5 text-xs leading-5 text-[var(--muted)]">{check.detail}</div>
+                      </div>
+                      <Link href={target.href} className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-[var(--accent)] hover:underline">
+                        {target.label}
+                        <ArrowRight className="h-3.5 w-3.5" aria-hidden />
+                      </Link>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="text-xs leading-5 text-[var(--accent)]">当前检查项已经通过，可以继续精读、整理证据或进入综述矩阵。</div>
+            )}
+          </div>
           {aiSummary ? (
-            <>
-              <br />
-              <span className="font-semibold text-[#344054]">AI候选（待复核）：</span>
-              {aiSummary}
-            </>
+            <details className="mt-2 border-t border-[var(--line)] pt-2 text-xs leading-5 text-[var(--muted)]">
+              <summary className="cursor-pointer font-semibold text-[var(--muted-strong)]">查看 AI 候选（待复核）</summary>
+              <p className="mt-1">{aiSummary}</p>
+            </details>
           ) : null}
-        </div>
+        </details>
         <div className="mt-2 flex flex-wrap gap-2">
           <Badge tone={ready.tone}>{ready.label}</Badge>
           <Badge tone={paper.status === "processed" || paper.status === "read" ? "green" : paper.status === "important" ? "red" : "amber"}>{statusLabel(paper.status)}</Badge>
@@ -2298,37 +2585,76 @@ function PaperRow({
               需要 OCR
             </Badge>
           ) : null}
+          {duplicate ? <Badge tone="amber">疑似重复 {duplicate.count} 条 · {duplicate.isPreferred ? "主记录候选" : "待比较"}</Badge> : null}
           {(paper.tagNames ?? []).slice(0, 3).map((name) => (
             <Badge key={name}>{name}</Badge>
           ))}
         </div>
       </div>
       <div className="flex flex-wrap gap-2 md:justify-end">
+        <Link
+          href={plan.primaryHref}
+          className="inline-flex min-h-10 items-center justify-center gap-2 rounded-md border border-[#0f766e] bg-[#0f766e] px-3 py-2 text-sm font-semibold text-white transition hover:bg-[#0b5f59]"
+        >
+          {plan.primaryAction}
+          <ArrowRight className="h-4 w-4" aria-hidden />
+        </Link>
+        {!primaryOpensReader ? (
+          <Link
+            href={`/reader?paperId=${paper.id}`}
+            className="inline-flex min-h-10 items-center justify-center gap-2 rounded-md border border-[#cbd5d1] bg-white px-3 py-2 text-sm font-medium text-[#344054] transition hover:bg-[#f3f5f2]"
+            title="进入 PDF 阅读页"
+          >
+            <FileText className="h-4 w-4" aria-hidden />
+            阅读
+          </Link>
+        ) : null}
         {canMarkRead ? (
-          <Button variant="secondary" onClick={() => onQuickUpdate({ status: "read", readingStatus: "read" })} title="标为已读后，首页“已读”数量会增加">
-            已读
-          </Button>
+          <button
+            type="button"
+            onClick={() => onQuickUpdate({ status: "read", readingStatus: "read" })}
+            className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-[#cbd5d1] bg-white text-[#344054] hover:bg-[#eef6f3]"
+            title="标为已读后，首页“已读”数量会增加"
+            aria-label="标为已读"
+          >
+            <Check className="h-4 w-4" aria-hidden />
+          </button>
         ) : null}
         {canMarkCore ? (
-          <Button variant="secondary" onClick={() => onQuickUpdate({ isCore: true })} title="标为核心文献后，可用于后续重点筛选">
-            核心
-          </Button>
+          <button
+            type="button"
+            onClick={() => onQuickUpdate({ isCore: true })}
+            className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-[#cbd5d1] bg-white text-[#344054] hover:bg-[#eef6f3]"
+            title="标为核心文献后，可用于后续重点筛选"
+            aria-label="标为核心文献"
+          >
+            <Sparkles className="h-4 w-4" aria-hidden />
+          </button>
         ) : null}
-        <Link
-          href={`/reader?paperId=${paper.id}`}
-          className="inline-flex min-h-9 items-center justify-center gap-2 rounded-md border border-[#cbd5d1] bg-white px-3 py-2 text-sm font-medium text-[#344054] transition hover:bg-[#f3f5f2]"
-          title="进入 PDF 阅读页"
+        <button
+          type="button"
+          onClick={onDelete}
+          className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-[#e5b1ad] bg-white text-[#c53a32] hover:bg-[#ffebe9]"
+          title="删除这篇文献，并同步删除本地 PDF、笔记、摘录、翻译和改写"
+          aria-label="删除文献"
         >
-          <FileText className="h-4 w-4" aria-hidden />
-          阅读
-        </Link>
-        <Button variant="danger" onClick={onDelete} title="删除这篇文献，并同步删除本地 PDF、笔记、摘录、翻译和改写">
           <Trash2 className="h-4 w-4" aria-hidden />
-          删除
-        </Button>
+        </button>
       </div>
     </article>
   );
+}
+
+function libraryHealthCheckTarget(paper: Paper, check: PaperHealthCheck) {
+  if (["title", "authors", "journal", "year", "abstract", "sourceMatch"].includes(check.id)) {
+    return { href: `/papers/${paper.id}#metadata-review`, label: check.action || "补全文献信息" };
+  }
+  if (check.id === "text") return { href: `/papers/${paper.id}#ocr-action-panel`, label: check.action || "处理全文" };
+  if (check.id === "keyInfo") return { href: `/papers/${paper.id}#key-info-review`, label: check.action || "确认精读" };
+  if (check.id === "evidence") return { href: `/reader?paperId=${paper.id}`, label: check.action || "保存证据" };
+  if (check.id === "knowledge") return { href: `/knowledge?q=${encodeURIComponent(displayTitle(paper))}`, label: check.action || "关联知识" };
+  if (check.id === "reviewed") return { href: `/reader?paperId=${paper.id}`, label: check.action || "阅读确认" };
+  return { href: `/papers/${paper.id}`, label: check.action || "去处理" };
 }
 
 function paperReadyStatus(paper: Paper): ReadyStatus {
@@ -2486,6 +2812,39 @@ function visiblePapers(activeTab: ActiveTab, papers: Paper[], reviewPapers: Pape
   return papers;
 }
 
+function prioritizeReviewPapers(papers: Paper[], importedPaperIds: Set<string>, limit: number) {
+  return [...papers]
+    .sort((left, right) => {
+      const importDelta = Number(importedPaperIds.has(right.id)) - Number(importedPaperIds.has(left.id));
+      if (importDelta) return importDelta;
+      const priorityDelta = reviewPriorityScore(right) - reviewPriorityScore(left);
+      if (priorityDelta) return priorityDelta;
+      return new Date(right.updatedAt).getTime() - new Date(left.updatedAt).getTime();
+    })
+    .slice(0, limit);
+}
+
+function reviewPriorityScore(paper: Paper) {
+  const missing = compactMissingFields(paper);
+  let score = 0;
+  if (paper.ocrStatus === "needs_ocr") score += 120;
+  if (missing.includes("题名")) score += 100;
+  if (missing.includes("作者")) score += 80;
+  if (missing.includes("期刊")) score += 35;
+  if (missing.includes("年份")) score += 35;
+  if (missing.includes("摘要")) score += 20;
+  if ((paper.tagNames ?? []).includes("待复核")) score += 20;
+  if (paper.keyInfoExtractions?.some((item) => item.status === "pending")) score += 10;
+  return score;
+}
+
+function isLibraryReady(paper: Paper) {
+  if (paper.ocrStatus === "needs_ocr") return false;
+  if (isWeakDisplayTitle(paper.title, paper.fileName)) return false;
+  if (!(paper.authorNames ?? []).length) return false;
+  return paperHasReadableText(paper);
+}
+
 function needsReview(paper: Paper) {
   const tagNames = paper.tagNames ?? [];
   return (
@@ -2496,11 +2855,12 @@ function needsReview(paper: Paper) {
   );
 }
 
-function compactMissingFields(paper: Paper) {
+function compactMissingFields(paper: Paper, knownKind?: PublicationKind) {
   const missing: string[] = [];
+  const publicationKind = knownKind || inferPublicationKind({ fileName: paper.fileName, title: paper.title, source: paper.publisher });
   if (isWeakDisplayTitle(paper.title, paper.fileName)) missing.push("题名");
   if (!(paper.authorNames ?? []).length) missing.push("作者");
-  if (!paper.journal) missing.push("期刊");
+  if (!paper.journal && publicationKind === "journal-article") missing.push("期刊");
   if (!paper.year) missing.push("年份");
   if (!paper.abstract) missing.push("摘要");
   return missing;
@@ -2551,6 +2911,7 @@ function statusLabel(status: string) {
       to_read: "待读",
       reading: "阅读中",
       read: "已读",
+      reviewed: "已核验",
       important: "重点阅读",
     }[status] ?? status
   );

@@ -2,10 +2,19 @@
 
 import Link from "next/link";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, Download, FileCheck2, Link2, Plus, Sparkles } from "lucide-react";
-import { Badge, Button, Field, Input, PageHeader, Panel, PanelHeader, Select, Textarea } from "@/components/ui";
+import { Check, Copy, Download, FileCheck2, Link2, Plus, SlidersHorizontal, Sparkles } from "lucide-react";
+import { Badge, Button, Field, Input, PageHeader, Panel, PanelHeader, ProgressMeter, Select, Textarea } from "@/components/ui";
 import type { Paper } from "@/components/papers/types";
 import { analyzeClaimTrust } from "@/lib/research-intelligence";
+import { hasExactTag } from "@/lib/tag-state.mjs";
+import {
+  assessEvidenceDecisionSet,
+  assessEvidenceReviewState,
+  extractEvidenceDecision,
+  markEvidenceTagsConfirmed,
+} from "@/lib/evidence-confirmation.mjs";
+import { canonicalPaperKey } from "@/lib/paper-identity.mjs";
+import { assessCrossPaperStatementCoherence } from "@/lib/review-synthesis.mjs";
 
 type Claim = {
   id: string;
@@ -33,11 +42,37 @@ type Claim = {
     pageNumber?: number | null;
     writingUse?: string | null;
     credibilityNote?: string | null;
+    tags?: string | null;
     relationToTopic?: string | null;
     userNote?: string | null;
     excerpt?: { id: string; content?: string | null; pageNumber?: number | null } | null;
     paper: Paper;
   }[];
+  trace?: {
+    status: "complete" | "partial" | "blocked";
+    score: number;
+    sourceCount: number;
+    usableCount: number;
+    completeCount: number;
+    paperCount: number;
+    pageCoverage: number;
+    sourceTextCoverage: number;
+    summary: string;
+    nextAction: string;
+    missing: Array<{ field: string; label: string; count: number }>;
+    sources: Array<{
+      traceId: string;
+      evidenceId: string;
+      paperId: string;
+      paperTitle: string;
+      pageNumber: number | null;
+      locatorLabel: string;
+      readerHref: string;
+      status: "complete" | "usable" | "blocked";
+      score: number;
+      originalText: string;
+    }>;
+  };
 };
 
 type AiSuggestion = {
@@ -86,6 +121,7 @@ type OrganizePlan = {
 
 type ClaimMaterialQuality = {
   canDraft: boolean;
+  userConfirmed: boolean;
   label: string;
   tone: "green" | "amber" | "red";
   reasons: string[];
@@ -108,19 +144,42 @@ type EvidenceOutputFocus = {
   profile?: ClaimEvidenceProfile;
 };
 
+function textsNearDuplicate(left?: string | null, right?: string | null) {
+  const a = normalizeForDisplayCompare(left);
+  const b = normalizeForDisplayCompare(right);
+  if (!a || !b) return false;
+  if (a.includes(b) || b.includes(a)) return true;
+  const leftPairs = new Set(Array.from({ length: Math.max(0, a.length - 1) }, (_, index) => a.slice(index, index + 2)));
+  const rightPairs = new Set(Array.from({ length: Math.max(0, b.length - 1) }, (_, index) => b.slice(index, index + 2)));
+  if (!leftPairs.size || !rightPairs.size) return false;
+  let overlap = 0;
+  for (const pair of leftPairs) {
+    if (rightPairs.has(pair)) overlap += 1;
+  }
+  return overlap / Math.min(leftPairs.size, rightPairs.size) >= 0.72;
+}
+
 export function KnowledgeClient() {
   const [claims, setClaims] = useState<Claim[]>([]);
   const [papers, setPapers] = useState<Paper[]>([]);
   const [suggestions, setSuggestions] = useState<AiSuggestion[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [topicFilter, setTopicFilter] = useState(() => getInitialSearchParam("topic"));
+  const [focusClaimId, setFocusClaimId] = useState(() => getInitialSearchParam("claimId"));
   const [evidenceFilter, setEvidenceFilter] = useState<EvidenceFilter>("all");
   const [acceptedClaimId, setAcceptedClaimId] = useState("");
   const [showAllSuggestions, setShowAllSuggestions] = useState(false);
   const [showAllClaims, setShowAllClaims] = useState(false);
+  const [reviewMode, setReviewMode] = useState(true);
+  const [controlsOpen, setControlsOpen] = useState(false);
+  const [reviewQueueIndex, setReviewQueueIndex] = useState(0);
+  const [reviewQueueInitialCount, setReviewQueueInitialCount] = useState(0);
   const suggestionPanelRef = useRef<HTMLDetailsElement | null>(null);
   const claimsPanelRef = useRef<HTMLDivElement | null>(null);
+  const autoReviewStartedRef = useRef(false);
 
   const parsedSuggestionItems = useMemo(
     () =>
@@ -135,14 +194,38 @@ export function KnowledgeClient() {
   const visibleSuggestions = showAllSuggestions ? parsedSuggestions : parsedSuggestions.slice(0, 3);
   const foldedSuggestionCount = Math.max(parsedSuggestions.length - visibleSuggestions.length, 0);
 
-  const topicMatchedClaims = useMemo(() => filterClaimsByTopic(claims, topicFilter), [claims, topicFilter]);
+  const allTopicMatchedClaims = useMemo(() => filterClaimsByTopic(claims, topicFilter), [claims, topicFilter]);
+  const quarantinedClaimCount = useMemo(() => allTopicMatchedClaims.filter(isClaimUnusable).length, [allTopicMatchedClaims]);
+  const topicMatchedClaims = useMemo(() => allTopicMatchedClaims.filter((claim) => !isClaimUnusable(claim)), [allTopicMatchedClaims]);
   const similarClaimGroups = useMemo(() => findSimilarClaimGroups(topicMatchedClaims), [topicMatchedClaims]);
   const mergeClaimIds = useMemo(() => new Set(similarClaimGroups.flatMap((group) => group.claims.map((claim) => claim.id))), [similarClaimGroups]);
   const visibleClaims = useMemo(() => filterClaimsByEvidenceStatus(topicMatchedClaims, evidenceFilter, mergeClaimIds), [topicMatchedClaims, evidenceFilter, mergeClaimIds]);
+  const unconfirmedClaims = useMemo(
+    () => topicMatchedClaims.filter((claim) => !isClaimUnusable(claim) && !hasExactTag(claim.tags, "用户确认")),
+    [topicMatchedClaims],
+  );
+  const pendingReviewClaims = useMemo(
+    () =>
+      unconfirmedClaims
+        .filter((claim) => assessClaimMaterialQuality(claim).usableEvidenceCount > 0)
+        .sort((left, right) => claimReviewPriority(right) - claimReviewPriority(left)),
+    [unconfirmedClaims],
+  );
+  const pendingRepairCount = unconfirmedClaims.length - pendingReviewClaims.length;
+  const pendingCrossPaperCount = useMemo(
+    () => pendingReviewClaims.filter((claim) => {
+      const profile = buildClaimEvidenceProfile(claim);
+      return hasExactTag(claim.tags, "AI跨文献综合") && profile.paperCount >= 2 && profile.materialQuality.usableEvidenceCount >= 2;
+    }).length,
+    [pendingReviewClaims],
+  );
+  const activeReviewIndex = pendingReviewClaims.length ? Math.min(reviewQueueIndex, pendingReviewClaims.length - 1) : 0;
+  const focusedReviewClaim = focusClaimId ? topicMatchedClaims.find((claim) => claim.id === focusClaimId) : undefined;
+  const activeReviewClaim = focusedReviewClaim ?? pendingReviewClaims[activeReviewIndex];
   const visibleClaimCards = useMemo(() => (showAllClaims ? visibleClaims : visibleClaims.slice(0, 12)), [showAllClaims, visibleClaims]);
   const foldedClaimCount = Math.max(visibleClaims.length - visibleClaimCards.length, 0);
   const evidenceCount = topicMatchedClaims.reduce((sum, claim) => sum + getClaimEvidenceItems(claim).length, 0);
-  const supportedPaperCount = new Set(topicMatchedClaims.flatMap((claim) => getClaimEvidenceItems(claim).map((link) => link.paper.id))).size;
+  const supportedPaperCount = new Set(topicMatchedClaims.flatMap((claim) => getClaimEvidenceItems(claim).map((link) => canonicalPaperKey(link.paper)))).size;
   const strongClaimCount = topicMatchedClaims.filter((claim) => buildClaimEvidenceProfile(claim).canDraft).length;
   const usableClaimCount = topicMatchedClaims.filter((claim) => getClaimEvidenceItems(claim).length > 0).length;
   const weakClaimCount = topicMatchedClaims.filter((claim) => getClaimEvidenceItems(claim).length === 0).length;
@@ -157,27 +240,64 @@ export function KnowledgeClient() {
     [topicMatchedClaims, parsedSuggestions.length, similarClaimGroups.length],
   );
 
+  useEffect(() => {
+    if (autoReviewStartedRef.current || !pendingReviewClaims.length) return;
+    autoReviewStartedRef.current = true;
+    setReviewQueueIndex(0);
+    setReviewQueueInitialCount(pendingReviewClaims.length);
+    setReviewMode(true);
+  }, [pendingReviewClaims.length]);
+
+  useEffect(() => {
+    if (!focusClaimId || !claims.some((claim) => claim.id === focusClaimId)) return;
+    const frame = window.requestAnimationFrame(() => {
+      setAcceptedClaimId(focusClaimId);
+      setShowAllClaims(true);
+      setEvidenceFilter("all");
+      const queueIndex = pendingReviewClaims.findIndex((claim) => claim.id === focusClaimId);
+      if (queueIndex >= 0) {
+        autoReviewStartedRef.current = true;
+        setReviewMode(true);
+        setReviewQueueIndex(queueIndex);
+        setReviewQueueInitialCount(pendingReviewClaims.length);
+      }
+      window.setTimeout(() => document.getElementById(`claim-${focusClaimId}`)?.scrollIntoView({ behavior: "smooth", block: "start" }), 120);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [claims, focusClaimId, pendingReviewClaims]);
+
   async function load() {
     const [claimRes, paperRes, suggestionRes] = await Promise.all([
       fetch("/api/claims"),
       fetch("/api/papers"),
       fetch("/api/ai-suggestions?type=evidence_claim&status=pending"),
     ]);
-    setClaims((await claimRes.json()).claims ?? []);
-    setPapers((await paperRes.json()).papers ?? []);
-    setSuggestions((await suggestionRes.json()).suggestions ?? []);
+    const nextClaims = (await claimRes.json()).claims ?? [];
+    const nextPapers = (await paperRes.json()).papers ?? [];
+    const nextSuggestions = (await suggestionRes.json()).suggestions ?? [];
+    setClaims(nextClaims);
+    setPapers(nextPapers);
+    setSuggestions(nextSuggestions);
+    return { claims: nextClaims as Claim[], papers: nextPapers as Paper[], suggestions: nextSuggestions as AiSuggestion[] };
   }
 
   useEffect(() => {
     let cancelled = false;
-    void Promise.all([fetch("/api/claims"), fetch("/api/papers"), fetch("/api/ai-suggestions?type=evidence_claim&status=pending")]).then(
-      async ([claimRes, paperRes, suggestionRes]) => {
+    void Promise.all([fetch("/api/claims"), fetch("/api/papers"), fetch("/api/ai-suggestions?type=evidence_claim&status=pending")])
+      .then(async ([claimRes, paperRes, suggestionRes]) => {
+        if (!claimRes.ok || !paperRes.ok || !suggestionRes.ok) throw new Error("证据材料读取失败");
+        const [claimData, paperData, suggestionData] = await Promise.all([claimRes.json(), paperRes.json(), suggestionRes.json()]);
         if (cancelled) return;
-        setClaims((await claimRes.json()).claims ?? []);
-        setPapers((await paperRes.json()).papers ?? []);
-        setSuggestions((await suggestionRes.json()).suggestions ?? []);
-      },
-    );
+        setClaims(claimData.claims ?? []);
+        setPapers(paperData.papers ?? []);
+        setSuggestions(suggestionData.suggestions ?? []);
+      })
+      .catch((error) => {
+        if (!cancelled) setLoadError(error instanceof Error ? error.message : "证据材料读取失败");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
     return () => {
       cancelled = true;
     };
@@ -221,9 +341,29 @@ export function KnowledgeClient() {
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "强证据链生成失败");
-      await load();
-      setMessage(result.message || "已从知识网络生成强证据链。");
-      requestAnimationFrame(() => claimsPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
+      const loaded = await load();
+      const generated = [...(result.created || []), ...(result.refined || [])] as Array<{ id: string; title: string; evidenceCount?: number; paperCount?: number }>;
+      const target = generated[0];
+      const baseMessage = result.message || "已完成跨文献证据综合。";
+      if (target) {
+        const allPending = loaded.claims.filter((claim) => !isClaimUnusable(claim) && !hasExactTag(claim.tags, "用户确认"));
+        const targetIndex = Math.max(0, allPending.findIndex((claim) => claim.id === target.id));
+        setTopicFilter("");
+        setEvidenceFilter("all");
+        setShowAllClaims(true);
+        setAcceptedClaimId(target.id);
+        setReviewQueueIndex(targetIndex);
+        setReviewQueueInitialCount(allPending.length);
+        setReviewMode(true);
+        setMessage(
+          `${baseMessage} 现在显示“${target.title}”：${target.paperCount ?? "多"} 篇文献、${target.evidenceCount ?? "多"} 条原文证据。请依次核对 AI 判断、中文解释、原文和页码，再决定是否确认。`,
+        );
+        window.setTimeout(() => document.getElementById(`claim-${target.id}`)?.scrollIntoView({ behavior: "smooth", block: "start" }), 120);
+      } else {
+        const reasons = (result.skipped || []).slice(0, 3).map((item: { nodeTitle?: string; reason?: string }) => `${item.nodeTitle || "候选节点"}：${item.reason || "未通过"}`);
+        setMessage(`${baseMessage}${reasons.length ? ` 未生成原因：${reasons.join("；")}` : ""}`);
+        requestAnimationFrame(() => claimsPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
+      }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "强证据链生成失败");
     } finally {
@@ -260,7 +400,7 @@ export function KnowledgeClient() {
         title: form.get("title"),
         statement: form.get("statement"),
         explanation: form.get("explanation"),
-        tags: form.get("tags"),
+        tags: [String(form.get("tags") || "").trim(), "用户确认"].filter(Boolean).join(","),
         applicableSection: form.get("applicableSection"),
         evidenceLinks,
       }),
@@ -384,60 +524,77 @@ export function KnowledgeClient() {
     setShowAllClaims(false);
   }
 
+  function startReviewQueue() {
+    setFocusClaimId("");
+    setReviewQueueIndex(0);
+    setReviewQueueInitialCount(pendingReviewClaims.length);
+    setControlsOpen(false);
+    setReviewMode(true);
+  }
+
+  function moveReviewQueue(step: number) {
+    setFocusClaimId("");
+    setReviewQueueIndex((current) => Math.max(0, Math.min(current + step, Math.max(0, pendingReviewClaims.length - 1))));
+  }
+
   return (
     <>
       <PageHeader
-        eyebrow="观点证据链"
-        title="把原文证据变成综述材料"
-        description="这里把摘录整理成“观点、原文、中文解释、来源文献、适用位置”。AI 只能生成候选观点，你确认后才进入正式证据链和综述素材。"
+        eyebrow="03 · 确认证据"
+        title="观点与证据"
+        description="把候选判断核对成“观点—原文—页码—来源”。只有确认后的材料才能进入综述。"
         actions={
-          <>
-            <a href="/api/export/evidence">
-              <Button variant="secondary">
-                <Download className="h-4 w-4" aria-hidden />
-                Markdown
-              </Button>
-            </a>
-            <a href="/api/export/evidence?format=csv">
-              <Button variant="secondary">
-                <Download className="h-4 w-4" aria-hidden />
-                CSV
-              </Button>
-            </a>
-            <Button onClick={generateSuggestions} disabled={busy || !papers.length}>
-              <Sparkles className="h-4 w-4" aria-hidden />
-              {busy ? "正在精读" : "AI 精读推荐"}
-            </Button>
-            <Button onClick={strengthenFromKnowledgeNetwork} disabled={busy} variant="secondary">
-              <Link2 className="h-4 w-4" aria-hidden />
-              从知识网络生成强证据链
-            </Button>
-          </>
+          <details className="group relative">
+              <summary className="lw-button lw-button-secondary cursor-pointer">更多操作</summary>
+              <div className="absolute right-0 top-12 z-30 w-60 rounded-[7px] border border-[var(--line)] bg-white p-2 shadow-[var(--shadow-md)]">
+                <button type="button" onClick={strengthenFromKnowledgeNetwork} disabled={busy} className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm text-[var(--muted-strong)] hover:bg-[var(--panel-subtle)]">
+                  <Link2 className="h-4 w-4" aria-hidden />从知识网络补强
+                </button>
+                <a href="/api/export/evidence" className="flex items-center gap-2 rounded-md px-3 py-2 text-sm text-[var(--muted-strong)] hover:bg-[var(--panel-subtle)]"><Download className="h-4 w-4" aria-hidden />Markdown 导出</a>
+                <a href="/api/export/evidence?format=csv" className="flex items-center gap-2 rounded-md px-3 py-2 text-sm text-[var(--muted-strong)] hover:bg-[var(--panel-subtle)]"><Download className="h-4 w-4" aria-hidden />CSV 导出</a>
+              </div>
+          </details>
         }
       />
 
-      <EvidenceCommandBar
-        suggestionCount={parsedSuggestions.length}
-        strongClaimCount={strongClaimCount}
-        usableClaimCount={usableClaimCount}
-        weakClaimCount={weakClaimCount}
-        mergeGroupCount={similarClaimGroups.length}
-        evidenceCount={evidenceCount}
-        busy={busy}
-        onGenerate={generateSuggestions}
-      />
-
-      <div className="grid gap-5 xl:grid-cols-[320px_minmax(0,1fr)]">
-        <aside className="space-y-5">
-          <Panel className="p-4">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#18212f]">
-              <FileCheck2 className="h-4 w-4 text-[#0f766e]" aria-hidden />
-              这个页面只做两件事
+      {loading || loadError ? (
+        <Panel className="p-6">
+          <div className="flex items-start gap-3">
+            <div className={`mt-1 h-2.5 w-2.5 rounded-full ${loadError ? "bg-[#d92d20]" : "animate-pulse bg-[#0f766e]"}`} aria-hidden />
+            <div>
+              <div className="font-semibold text-[#18212f]">{loadError ? "证据材料暂时读取失败" : "正在读取观点、原文和来源"}</div>
+              <p className="mt-1 text-sm leading-6 text-[#667085]">
+                {loadError ? `${loadError}。请刷新页面重试；系统不会把加载中的空状态误当成没有证据。` : "文献较多时需要几秒钟。读取完成前不会显示“0 条证据”或引导你重新生成。"}
+              </p>
             </div>
-            <p className="mt-2 text-sm leading-6 text-[#667085]">
-              先确认一条“观点-原文-来源”，再决定它能不能写进引言、文献综述、理论机制或讨论。没有原文支撑的观点先不要进入正式材料。
-            </p>
-          </Panel>
+          </div>
+        </Panel>
+      ) : null}
+
+      {!loading && !loadError && !reviewMode ? (
+        <EvidenceCommandBar
+          suggestionCount={parsedSuggestions.length}
+          strongClaimCount={strongClaimCount}
+          usableClaimCount={usableClaimCount}
+          weakClaimCount={weakClaimCount}
+          mergeGroupCount={similarClaimGroups.length}
+          evidenceCount={evidenceCount}
+          busy={busy}
+          onGenerate={generateSuggestions}
+          controlsOpen={controlsOpen}
+          onToggleControls={() => setControlsOpen((open) => !open)}
+        />
+      ) : null}
+
+      <div className={`${loading || loadError ? "hidden" : "grid"} gap-4 ${controlsOpen ? "xl:grid-cols-[300px_minmax(0,1fr)]" : "grid-cols-1"}`}>
+        <aside className={`space-y-4 xl:sticky xl:top-[72px] xl:self-start ${controlsOpen ? "block" : "hidden"}`}>
+          <details className="lw-disclosure group">
+            <summary className="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 text-sm font-bold text-[var(--foreground)]">
+              <span className="flex items-center gap-2"><FileCheck2 className="h-4 w-4 text-[var(--accent)]" aria-hidden />这页怎么用</span>
+              <span className="text-xs font-normal text-[var(--muted)] group-open:hidden">展开</span>
+            </summary>
+            <p className="border-t border-[var(--line)] px-4 py-3 text-xs leading-6 text-[var(--muted)]">确认“观点—原文—来源”，再决定它适合引言、综述、理论机制还是讨论。没有原文支撑的观点不进入正式材料。</p>
+          </details>
 
           <Panel className="p-4">
             <div className="grid grid-cols-3 gap-2 text-center">
@@ -448,6 +605,9 @@ export function KnowledgeClient() {
             <div className="mt-4 rounded-md border border-[#e4e7e2] bg-[#fafbf8] p-3 text-sm leading-6 text-[#667085]">
               建议流程：先生成推荐证据，确认可靠的原文句，再补充页码、解释和写作用途。
             </div>
+            {quarantinedClaimCount ? (
+              <p className="mt-3 text-xs leading-5 text-[#92400e]">已隔离 {quarantinedClaimCount} 条原文无法定位或 AI 复核未通过的历史观点，不再进入确认队列和综述。</p>
+            ) : null}
           </Panel>
 
           <Panel className="p-4">
@@ -462,7 +622,7 @@ export function KnowledgeClient() {
             </div>
           </Panel>
 
-          <details className="rounded-md border border-[#d9ded7] bg-white">
+          <details className="lw-disclosure">
             <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-[#18212f]">手动新建证据链（高级）</summary>
             <form onSubmit={createClaim} className="space-y-3 border-t border-[#e4e7e2] p-4">
               <Field label="研究主题">
@@ -539,11 +699,53 @@ export function KnowledgeClient() {
         </aside>
 
         <main className="space-y-5">
+          {message ? (
+            <div role="status" className="rounded-md border border-[#bfe8d8] bg-[#f0fbf6] px-4 py-3 text-sm leading-6 text-[#315c59]">
+              <div className="font-semibold text-[#18212f]">本次操作结果</div>
+              <p className="mt-1">{message}</p>
+            </div>
+          ) : null}
+          <EvidenceReviewQueuePanel
+            pendingCount={pendingReviewClaims.length}
+            pendingRepairCount={pendingRepairCount}
+            pendingCrossPaperCount={pendingCrossPaperCount}
+            initialCount={reviewQueueInitialCount}
+            activeIndex={activeReviewIndex}
+            activeTitle={activeReviewClaim?.title || activeReviewClaim?.statement || ""}
+            reviewMode={reviewMode}
+            onStart={startReviewQueue}
+            onStop={() => {
+              setFocusClaimId("");
+              setReviewMode(false);
+            }}
+            onPrevious={() => moveReviewQueue(-1)}
+            onNext={() => moveReviewQueue(1)}
+          />
+
+          {reviewMode ? (
+            activeReviewClaim ? (
+              <div className="space-y-3">
+                <div className="rounded-md border border-[#bfe8d8] bg-[#f0fbf6] px-4 py-3 text-sm leading-6 text-[#315c59]">
+                  下方只显示当前这一条。先核对学术判断与原文来源；点击“确认这条观点”后，系统会自动换成下一条待确认材料。
+                </div>
+                <ClaimCard key={activeReviewClaim.id} claim={activeReviewClaim} highlight onReload={load} />
+              </div>
+            ) : (
+              <Panel className="p-8 text-center">
+                <div className="text-base font-semibold text-[#18212f]">当前范围内的观点已全部确认</div>
+                <p className="mt-2 text-sm leading-6 text-[#667085]">下一步补齐页码和第二篇文献，再进入综述材料。</p>
+                <Button type="button" className="mt-4" onClick={() => setReviewMode(false)}>返回证据链总览</Button>
+              </Panel>
+            )
+          ) : null}
+
+          {!reviewMode ? (
+          <div className="space-y-5">
           <Panel className="p-4">
             <div className="flex flex-wrap items-center gap-2 text-sm text-[#667085]">
               <Badge tone="green">待确认 {parsedSuggestions.length}</Badge>
               {hiddenSuggestionCount > 0 ? <Badge tone="amber">已隐藏低质量推荐 {hiddenSuggestionCount}</Badge> : null}
-              {message ? <span>{message}</span> : <span>推荐只会作为候选，确认前不会写入正式证据链。</span>}
+              <span>推荐只会作为候选，确认前不会写入正式证据链。</span>
             </div>
           </Panel>
 
@@ -589,7 +791,7 @@ export function KnowledgeClient() {
             <div className="mx-4 mt-4 rounded-md border border-[#d7eee7] bg-[#f3fbf8] p-3 text-sm leading-6 text-[#0f766e]">
               <div className="font-semibold text-[#18212f]">这一栏只做一件事：把候选证据变成可追溯材料</div>
               <p className="mt-1">
-                先看“建议观点”和“AI 概括”是否像一个学术判断；再点“先打开原文核对”查看语境；确认无误后点“确认并生成证据链卡片”。确认前不会进入正式证据链，也不会影响综述素材。
+                先看“AI 学术判断”和“为什么能支撑”是否说得通；再点“先打开原文核对”查看语境；确认无误后点“确认并生成证据链卡片”。确认前不会进入正式证据链，也不会影响综述素材。
               </p>
             </div>
             <div className="grid gap-3 p-4 lg:grid-cols-2">
@@ -604,7 +806,7 @@ export function KnowledgeClient() {
               ))}
               {!parsedSuggestions.length ? (
                 <div className="rounded-md border border-[#e4e7e2] bg-[#fafbf8] p-5 text-sm leading-6 text-[#667085] lg:col-span-2">
-                  暂无可用推荐。点击“AI 精读推荐”，系统会优先调用真实 AI 生成“学术判断 + 原文证据 + 中文解释”，模型不可用时才使用本地规则兜底。
+                  暂无可用推荐。点击“AI 精读推荐”，系统会优先调用真实 AI 生成“学术判断 + 为什么能支撑 + 原文证据 + 写作边界”，模型不可用时才使用本地规则兜底。
                 </div>
               ) : null}
             </div>
@@ -638,7 +840,7 @@ export function KnowledgeClient() {
               </Panel>
             ) : null}
             {visibleClaimCards.map((claim) => (
-              <ClaimCard key={claim.id} claim={claim} highlight={acceptedClaimId === claim.id} />
+              <ClaimCard key={claim.id} claim={claim} highlight={acceptedClaimId === claim.id} onReload={load} />
             ))}
             {visibleClaims.length === 0 ? (
               <Panel className="p-8 text-sm leading-6 text-[#667085]">
@@ -648,6 +850,8 @@ export function KnowledgeClient() {
               </Panel>
             ) : null}
           </div>
+          </div>
+          ) : null}
         </main>
       </div>
     </>
@@ -692,6 +896,87 @@ function evidenceFilterLabel(filter: EvidenceFilter) {
   return labels[filter];
 }
 
+function EvidenceReviewQueuePanel({
+  pendingCount,
+  pendingRepairCount,
+  pendingCrossPaperCount,
+  initialCount,
+  activeIndex,
+  activeTitle,
+  reviewMode,
+  onStart,
+  onStop,
+  onPrevious,
+  onNext,
+}: {
+  pendingCount: number;
+  pendingRepairCount: number;
+  pendingCrossPaperCount: number;
+  initialCount: number;
+  activeIndex: number;
+  activeTitle: string;
+  reviewMode: boolean;
+  onStart: () => void;
+  onStop: () => void;
+  onPrevious: () => void;
+  onNext: () => void;
+}) {
+  const completedCount = Math.max(0, initialCount - pendingCount);
+  const progress = initialCount ? Math.round((completedCount / initialCount) * 100) : 0;
+  return (
+    <Panel className="p-4">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="text-sm font-semibold text-[#18212f]">逐条审核观点</div>
+            <Badge tone={pendingCount ? "amber" : "green"}>{pendingCount ? `待确认 ${pendingCount}` : "已全部确认"}</Badge>
+            {pendingCrossPaperCount ? <Badge tone="violet">优先核验跨文献 {pendingCrossPaperCount}</Badge> : null}
+            {pendingRepairCount ? <Badge tone="amber">证据先修 {pendingRepairCount}</Badge> : null}
+            {reviewMode && pendingCount ? <Badge tone="green">第 {activeIndex + 1} 条</Badge> : null}
+            {reviewMode && initialCount ? <Badge tone="neutral">本轮已确认 {completedCount}</Badge> : null}
+          </div>
+          <p className="mt-1 text-sm leading-6 text-[#667085]">
+            {reviewMode && pendingCount
+              ? `当前：${activeTitle || "未命名观点"}。确认后只改变观点状态，缺页码或缺交叉文献仍会继续提示。`
+              : reviewMode
+                ? "本轮待确认观点已处理完毕。下一步补齐页码和第二篇文献，再进入综述材料。"
+              : pendingCount
+                ? pendingCrossPaperCount
+                  ? `先核验 ${pendingCrossPaperCount} 条跨文献综合，再处理单篇候选；开启后一次只看一条“判断-解释-原文-来源”。`
+                  : `开启后一次只核对一条“判断-解释-原文-来源”${pendingRepairCount ? `；另有 ${pendingRepairCount} 条因解释或原文不足留在修复区。` : "。"}`
+                : pendingRepairCount
+                  ? `还有 ${pendingRepairCount} 条观点的原文或解释未达确认门槛，请先回原文修复。`
+                  : "观点表述已经确认完毕；接下来应补页码和跨文献证据。"}
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {reviewMode && pendingCount ? (
+            <>
+              <Button type="button" variant="secondary" onClick={onPrevious} disabled={!pendingCount || activeIndex === 0}>上一条</Button>
+              <Button type="button" variant="secondary" onClick={onNext} disabled={!pendingCount || activeIndex >= pendingCount - 1}>下一条</Button>
+              <Button type="button" variant="secondary" onClick={onStop}>退出逐条审核</Button>
+            </>
+          ) : pendingCount ? (
+            <Button type="button" onClick={onStart}>
+              <Check className="h-4 w-4" aria-hidden />
+              开始逐条确认
+            </Button>
+          ) : null}
+        </div>
+      </div>
+      {reviewMode && pendingCount ? (
+        <ProgressMeter
+          value={progress}
+          label="本轮观点审核进度"
+          detail={`已确认 ${completedCount} 条，还剩 ${pendingCount} 条。`}
+          compact
+          className="mt-3"
+        />
+      ) : null}
+    </Panel>
+  );
+}
+
 function EvidenceCommandBar({
   suggestionCount,
   strongClaimCount,
@@ -701,6 +986,8 @@ function EvidenceCommandBar({
   evidenceCount,
   busy,
   onGenerate,
+  controlsOpen,
+  onToggleControls,
 }: {
   suggestionCount: number;
   strongClaimCount: number;
@@ -710,6 +997,8 @@ function EvidenceCommandBar({
   evidenceCount: number;
   busy: boolean;
   onGenerate: () => void;
+  controlsOpen: boolean;
+  onToggleControls: () => void;
 }) {
   const state =
     strongClaimCount > 0
@@ -726,7 +1015,7 @@ function EvidenceCommandBar({
       : usableClaimCount > 0
         ? {
             badge: "继续打磨",
-            title: `${usableClaimCount} 条观点已有证据，但还不够稳`,
+            title: `${usableClaimCount} 条观点已有来源，但还不够稳`,
             text: suggestionCount
               ? `先补页码、中文解释和第二篇文献支撑；${suggestionCount} 条候选推荐可以稍后再处理。`
               : "优先补页码、中文解释和第二篇文献支撑，再进入综述素材。",
@@ -771,33 +1060,49 @@ function EvidenceCommandBar({
                 };
 
   return (
-    <Panel className="mb-5 border-[#bfe8d8] bg-[#f7fffb] p-4">
+    <Panel className="lw-command-deck mb-5 p-5 pl-6">
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <div className="flex flex-wrap items-center gap-2">
+            <span className="lw-stage-dot text-[var(--stage-evidence)]" aria-hidden />
+            <span className="text-[10px] font-bold uppercase text-[var(--muted)]">证据指挥台</span>
             <Badge tone={state.tone}>{state.badge}</Badge>
             <Badge>{evidenceCount} 条原文证据</Badge>
           </div>
           <h2 className="mt-2 text-lg font-semibold text-[#18212f]">{state.title}</h2>
           <p className="mt-1 max-w-4xl text-sm leading-6 text-[#667085]">{state.text}</p>
         </div>
-        {state.href ? (
-          <a href={state.href} className="inline-flex min-h-10 shrink-0 items-center justify-center rounded-md border border-[#0f766e] bg-[#0f766e] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0b5f59]">
-            {state.actionLabel}
-          </a>
-        ) : (
-          <Button type="button" disabled={busy} onClick={onGenerate}>
-            <Sparkles className="h-4 w-4" aria-hidden />
-            {busy ? "正在生成" : state.actionLabel}
+        <div className="flex shrink-0 flex-wrap gap-2">
+          {state.href ? (
+            <a href={state.href} className="inline-flex min-h-10 items-center justify-center rounded-md border border-[#0f766e] bg-[#0f766e] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0b5f59]">
+              {state.actionLabel}
+            </a>
+          ) : (
+            <Button type="button" disabled={busy} onClick={onGenerate}>
+              <Sparkles className="h-4 w-4" aria-hidden />
+              {busy ? "正在生成" : state.actionLabel}
+            </Button>
+          )}
+          <Button type="button" variant="secondary" onClick={onToggleControls} aria-expanded={controlsOpen}>
+            <SlidersHorizontal className="h-4 w-4" aria-hidden />
+            {controlsOpen ? "收起筛选" : "筛选与新建"}
           </Button>
-        )}
+        </div>
       </div>
       <div className="mt-3 grid gap-2 md:grid-cols-4">
         <MiniStat label="候选推荐" value={suggestionCount} />
         <MiniStat label="可写观点" value={strongClaimCount} />
-        <MiniStat label="待打磨" value={Math.max(usableClaimCount - strongClaimCount, 0)} />
+        <MiniStat label="有来源待核" value={Math.max(usableClaimCount - strongClaimCount, 0)} />
         <MiniStat label="待补证据" value={weakClaimCount} />
       </div>
+      {busy ? (
+        <ProgressMeter
+          indeterminate
+          label="后台正在生成候选观点与证据"
+          detail="系统正在检查已解析正文、摘录和知识网络。完成后只会加入候选区，仍需你确认。"
+          className="mt-3"
+        />
+      ) : null}
     </Panel>
   );
 }
@@ -868,14 +1173,22 @@ function EvidenceWorkbenchPanel({
             证据链不是收藏夹。它应该告诉你：哪些观点已有足够支撑，哪些只能作为待验证想法，哪些相似观点需要合并成一个上位观点。
           </p>
           <p className="mt-2 text-sm leading-6 text-[#667085]">
-            加入证据后，每条观点都会出现“可编辑综述段落”和“复制段落”，方便直接进入文献综述草稿。
+            只有观点表述、原文来源和跨文献支撑都过门槛后，才会出现可编辑综述段落；其余材料只显示核验任务。
           </p>
           <div className="mt-3 rounded-md border border-[#d7eee7] bg-[#f3fbf8] px-3 py-2 text-sm leading-6 text-[#0f766e]">
             当前模式：{evidenceFilterLabel(activeFilter)}。下一步：{nextAction}
           </div>
+          <ProgressMeter
+            value={readiness}
+            label="证据材料准备度"
+            tone={tone}
+            compact
+            detail="按可追溯原文、跨文献支撑和可写观点比例计算；它表示材料准备程度，不代表结论一定正确。"
+            className="mt-3"
+          />
         </div>
         <div className="grid min-w-[260px] grid-cols-3 gap-2 text-center">
-          <MiniStat label="可用观点" value={usableClaimCount} />
+          <MiniStat label="有来源观点" value={usableClaimCount} />
           <MiniStat label="强证据" value={strongClaimCount} />
           <MiniStat label="待补证" value={weakClaimCount} />
         </div>
@@ -1023,7 +1336,7 @@ function buildEvidenceOutputFocus({
       summary: "系统已经从文献或摘录里找到了候选观点。确认前它们不会进入正式证据链，也不会进入综述素材。",
       actionLabel: "去确认候选证据",
       href: "#evidence-suggestions",
-      bullets: ["先看 AI 概括是否像一个学术判断。", "再检查原文证据是否完整、是否能回到 PDF。", "确认后会生成观点卡，并保留来源文献。"],
+      bullets: ["先看 AI 学术判断是否成立，再看‘为什么能支撑’是否对应原文。", "再检查原文证据是否完整、是否能回到 PDF。", "确认后会生成观点卡，并保留来源文献。"],
     };
   }
 
@@ -1198,6 +1511,12 @@ function SuggestionCard({
   const rawExplanation = cleanText(payload.explanationZh, 260);
   const explanation = rawExplanation && !looksLikeSystemTemplate(rawExplanation) ? rawExplanation : buildChineseEvidenceExplanation(payload.originalText, payload.topic || topicFromPaperTitle(suggestion.paper?.title));
   const writingUse = payload.writingUse || "文献综述";
+  const topic = payload.topic || topicFromPaperTitle(suggestion.paper?.title);
+  const cleanTitle = title.replace(/^候选观点[:：]\s*/, "");
+  const academicJudgment = `围绕“${topic}”，AI 建议把这条证据概括为：${/[。！？.!?]$/.test(cleanTitle) ? cleanTitle : `${cleanTitle}。`}`;
+  const supportReason = textsNearDuplicate(explanation, cleanTitle)
+    ? buildEvidenceSupportReason(payload.originalText, topic, writingUse)
+    : `这条原文能支撑上述判断，是因为：${normalizeChineseExplanation(explanation, topic)}`;
   const credibilityNote = payload.credibilityNote || (payload.sourceKind === "真实 AI 精读" ? "AI 已完成初步精读，但仍需核对原文页码和上下文。" : "本地规则推荐，建议人工核对后再采用。");
   const evidenceQuery = cleanText(payload.originalText, 120);
   const readerParams = new URLSearchParams();
@@ -1214,11 +1533,15 @@ function SuggestionCard({
         {payload.sourceKind ? <Badge>{payload.sourceKind}</Badge> : null}
         <Badge>{paperLabel.slice(0, 32)}</Badge>
       </div>
-      <div className="text-base font-semibold leading-6 text-[#18212f]">建议观点：{title.replace(/^候选观点[:：]\s*/, "")}</div>
+      <div className="text-base font-semibold leading-6 text-[#18212f]">建议观点：{cleanTitle}</div>
       <div className="mt-3 grid gap-3">
         <div className="rounded-md border border-[#f5dfae] bg-white px-3 py-2">
-          <div className="text-xs font-semibold text-[#92400e]">AI 概括</div>
-          <p className="mt-1 text-sm leading-6 text-[#344054]">{explanation}</p>
+          <div className="text-xs font-semibold text-[#92400e]">AI 学术判断</div>
+          <p className="mt-1 text-sm leading-6 text-[#344054]">{academicJudgment}</p>
+        </div>
+        <div className="rounded-md border border-[#d7eee7] bg-[#f3fbf8] px-3 py-2">
+          <div className="text-xs font-semibold text-[#0f766e]">为什么能支撑</div>
+          <p className="mt-1 text-sm leading-6 text-[#344054]">{supportReason}</p>
         </div>
       {payload.originalText ? (
           <div className="rounded-md border border-[#e4e7e2] bg-white px-3 py-2">
@@ -1228,7 +1551,7 @@ function SuggestionCard({
       ) : null}
       </div>
       <div className="mt-3 flex flex-wrap gap-2">
-        <Badge tone="green">{payload.topic || topicFromPaperTitle(suggestion.paper?.title)}</Badge>
+        <Badge tone="green">{topic}</Badge>
         <Badge tone="neutral">可用于：{writingUse}</Badge>
         <Badge tone={isAiReading ? "green" : "amber"}>{isAiReading ? "AI 已精读" : "规则兜底"}</Badge>
       </div>
@@ -1285,15 +1608,16 @@ function findSimilarClaimGroups(claims: Claim[]) {
     const similar = candidateClaims
       .filter((other) => other.id !== claim.id && !used.has(other.id))
       .map((other) => ({ claim: other, score: claimSimilarity(claim, other) }))
-      .filter((item) => item.score >= 0.34)
+      .filter((item) => item.score >= 0.55)
       .sort((a, b) => b.score - a.score)
-      .slice(0, 4);
+      .slice(0, 3);
 
     if (!similar.length) continue;
     const groupClaims = [claim, ...similar.map((item) => item.claim)];
     if (hasExistingOrganizedUpperClaim(groupClaims, organizedUpperClaims)) continue;
+    const papers = new Set(groupClaims.flatMap((item) => getClaimEvidenceItems(item).map((link) => canonicalPaperKey(link.paper))));
+    if (papers.size < 2) continue;
     groupClaims.forEach((item) => used.add(item.id));
-    const papers = new Set(groupClaims.flatMap((item) => getClaimEvidenceItems(item).map((link) => link.paper.id)));
     const evidenceCount = groupClaims.reduce((sum, item) => sum + getClaimEvidenceItems(item).length, 0);
     groups.push({
       id: groupClaims.map((item) => item.id).join("-"),
@@ -1327,10 +1651,14 @@ function hasExistingOrganizedUpperClaim(groupClaims: Claim[], organizedUpperClai
 }
 
 function evidenceKeyForClaimItem(item: ClaimEvidenceItem) {
-  return `${item.paper.id}:${normalizeForDisplayCompare(item.originalText).slice(0, 120)}`;
+  return `${canonicalPaperKey(item.paper)}:${normalizeForDisplayCompare(item.originalText).slice(0, 120)}`;
 }
 
 function claimSimilarity(a: Claim, b: Claim) {
+  const topicA = normalizedClaimTopic(a);
+  const topicB = normalizedClaimTopic(b);
+  const intentA = claimIntent(a);
+  const intentB = claimIntent(b);
   const left = claimTokens(a);
   const right = claimTokens(b);
   if (!left.size || !right.size) return 0;
@@ -1338,7 +1666,35 @@ function claimSimilarity(a: Claim, b: Claim) {
   left.forEach((token) => {
     if (right.has(token)) overlap += 1;
   });
-  return overlap / Math.min(left.size, right.size);
+  const lexical = overlap / Math.min(left.size, right.size);
+  if (topicA && topicB && topicA !== topicB && lexical < 0.78) return 0;
+  if (intentA !== "general" && intentB !== "general" && intentA !== intentB) return 0;
+  const topicBoost = topicA && topicA === topicB ? 0.08 : 0;
+  const intentBoost = intentA !== "general" && intentA === intentB ? 0.07 : 0;
+  return Math.min(1, lexical + topicBoost + intentBoost);
+}
+
+function normalizedClaimTopic(claim: Claim) {
+  const value = cleanDisplayClaimText(claim.topic, 80).replace(/\s+/g, "");
+  if (!value) return "";
+  if (/农业社会化服务|生产托管|农业服务业/.test(value)) return "农业社会化服务";
+  if (/数字乡村|数字农业|数字经济|人工智能/.test(value)) return "数字农业与数字乡村";
+  if (/农民增收|农户收入|共同富裕/.test(value)) return "农民增收";
+  if (/乡村振兴/.test(value)) return "乡村振兴";
+  return value.slice(0, 28);
+}
+
+function claimIntent(claim: Claim) {
+  const value = `${claim.title || ""} ${claim.statement || ""} ${claim.explanation || ""}`;
+  if (/不足|制约|约束|风险|困境|障碍|短板|局限|缺乏|失衡/.test(value)) return "limitation";
+  if (/异质性|差异|分化|门槛|边界条件|群体差别/.test(value)) return "heterogeneity";
+  if (/机制|路径|通过|中介|调节|渠道|交易成本/.test(value)) return "mechanism";
+  if (/抑制|降低|削弱|负向|不利/.test(value)) return "negative_effect";
+  if (/促进|提升|提高|增强|推动|改善|正向/.test(value)) return "positive_effect";
+  if (/方法|模型|指标|测度|识别|DID|固定效应|工具变量|问卷|访谈/i.test(value)) return "method";
+  if (/建议|对策|优化|纾解|治理路径/.test(value)) return "policy_path";
+  if (/概念|定义|内涵|框架/.test(value)) return "definition";
+  return "general";
 }
 
 function claimTokens(claim: Claim) {
@@ -1381,7 +1737,7 @@ function buildOrganizePlan(group: SimilarClaimGroup): OrganizePlan {
     statement,
     explanation: `这条上位观点由 ${group.claims.length} 条相似观点整理而来，保留 ${evidenceLinks.length} 条原文证据，涉及 ${group.paperCount} 篇文献。适合先放在“${applicableSection}”中作为综述材料；正式写作前仍需回到原文核对语境。${paperNames.length ? ` 来源包括：${paperNames.join("；")}。` : ""}`,
     applicableSection,
-    tags: "合并整理,上位观点,需核页码",
+    tags: "合并整理,上位观点,用户确认,需核页码",
     evidenceLinks,
   };
 }
@@ -1465,6 +1821,29 @@ function mostCommonValue(values: string[]) {
 
 const claimStopWords = new Set(["研究", "本文", "分析", "指出", "认为", "结果", "发现", "影响", "机制", "based", "using", "study", "paper"]);
 
+function confirmedClaimTags(value?: string | null) {
+  return markEvidenceTagsConfirmed(value).replace(/(?:^|,)AI\s*建议(?=,|$)/g, "").replace(/^,|,$/g, "");
+}
+
+function claimReviewPriority(claim: Claim) {
+  const profile = buildClaimEvidenceProfile(claim);
+  const crossPaper = hasExactTag(claim.tags, "AI跨文献综合") && profile.paperCount >= 2;
+  const usableCount = profile.materialQuality.usableEvidenceCount || 0;
+  const repairCount = Math.max(profile.items.length - usableCount, 0);
+  return (crossPaper ? 10000 : 0) + usableCount * 1000 + profile.paperCount * 100 + profile.items.length * 10 - repairCount * 250;
+}
+
+const unusableEvidenceMarker = /不可采用|AI复核未通过|证据无法定位|原文无法定位/;
+
+function isClaimUnusable(claim: Claim) {
+  return unusableEvidenceMarker.test(String(claim.tags || ""));
+}
+
+function isEvidenceItemUnusable(item: Pick<ClaimEvidenceItem, "tags" | "credibilityNote" | "relevanceNote">) {
+  const marker = `${item.tags || ""} ${item.credibilityNote || ""} ${item.relevanceNote || ""}`;
+  return unusableEvidenceMarker.test(marker) || extractEvidenceDecision(marker) === "exclude";
+}
+
 type ClaimEvidenceItem = {
   id: string;
   originalText: string;
@@ -1473,6 +1852,7 @@ type ClaimEvidenceItem = {
   paperPosition?: string | null;
   relevanceNote?: string | null;
   credibilityNote?: string | null;
+  tags?: string | null;
   paper: Paper;
 };
 
@@ -1491,14 +1871,69 @@ type ClaimEvidenceProfile = {
   nextAction: string;
 };
 
-function ClaimCard({ claim, highlight = false }: { claim: Claim; highlight?: boolean }) {
+function ClaimCard({ claim, highlight = false, onReload }: { claim: Claim; highlight?: boolean; onReload?: () => Promise<unknown> | void }) {
   const profile = buildClaimEvidenceProfile(claim);
   const reviewMaterial = buildClaimReviewMaterial(claim);
   const [paragraphDraft, setParagraphDraft] = useState(() => buildClaimReviewParagraph(claim));
+  const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [editTitle, setEditTitle] = useState(claim.title || claim.statement || "");
+  const [editStatement, setEditStatement] = useState(claim.statement || claim.title || "");
+  const [editExplanation, setEditExplanation] = useState(claim.explanation || "");
+  const [editSection, setEditSection] = useState(claim.applicableSection || "文献综述");
+  const [statusMessage, setStatusMessage] = useState("");
   const academicJudgment = buildAcademicJudgment(claim, profile);
   const plainExplanation = buildPlainChineseClaimExplanation(claim, profile);
   const sourceSummary = buildEvidenceSourceSummary(profile);
+  const methodLabels = claimMethodLabels(profile);
   const firstEvidence = profile.items[0];
+  const trace = claim.trace;
+  const firstTraceSource = trace?.sources.find((source) => source.status !== "blocked") ?? trace?.sources[0];
+  const unusableClaim = isClaimUnusable(claim);
+  const needsUserConfirmation = !unusableClaim && !profile.materialQuality.userConfirmed;
+  const coherenceAudit = assessCrossPaperStatementCoherence(claim.statement || claim.title);
+  const canConfirmStatement = needsUserConfirmation && profile.materialQuality.usableEvidenceCount > 0 && coherenceAudit.ok;
+
+  async function saveClaim(confirmAfterSave: boolean) {
+    const title = cleanClaimForWriting(editTitle, 160);
+    const statement = cleanClaimForWriting(editStatement, 500);
+    if (!title || !statement) {
+      setStatusMessage("请先补充清晰的观点标题和学术判断。");
+      return;
+    }
+    const editedCoherence = assessCrossPaperStatementCoherence(statement);
+    if (confirmAfterSave && !editedCoherence.ok) {
+      setStatusMessage(`暂不能确认：${editedCoherence.reasons[0]}。请先在“学术判断”中拆分或改写。`);
+      setEditing(true);
+      return;
+    }
+    setSaving(true);
+    setStatusMessage("");
+    const response = await fetch(`/api/claims/${claim.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title,
+        statement,
+        explanation: cleanDisplayClaimText(editExplanation, 600),
+        applicableSection: editSection,
+        tags: confirmAfterSave ? confirmedClaimTags(claim.tags) : claim.tags,
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    setSaving(false);
+    if (!response.ok) {
+      setStatusMessage(data.error || "观点保存失败，请稍后重试。");
+      return;
+    }
+    setEditing(false);
+    setStatusMessage(
+      confirmAfterSave
+        ? "观点表述已由你确认。系统会重新检查页码、证据数量和来源；未达标的内容仍只作为候选材料。"
+        : "观点修改已保存，尚未改变待复核状态。",
+    );
+    await onReload?.();
+  }
 
   return (
     <Panel id={`claim-${claim.id}`} className={`overflow-hidden ${highlight ? "ring-2 ring-[#0f766e] ring-offset-2" : ""}`}>
@@ -1510,26 +1945,130 @@ function ClaimCard({ claim, highlight = false }: { claim: Claim; highlight?: boo
               <Badge>{profile.items.length} 条原文证据</Badge>
               <Badge>{profile.paperCount} 篇文献</Badge>
               <Badge tone={profile.tone}>{profile.label}</Badge>
-              {highlight ? <Badge tone="violet">刚采用</Badge> : null}
+              {hasExactTag(claim.tags, "AI跨文献综合") ? (
+                <Badge tone={needsUserConfirmation ? "violet" : "green"}>AI 跨文献综合 · {needsUserConfirmation ? "待核验" : "已确认"}</Badge>
+              ) : null}
+              {highlight ? <Badge tone="violet">本轮刚处理</Badge> : null}
             </div>
             <h2 className="text-lg font-semibold leading-7 text-[#18212f]">{profile.title}</h2>
             <p className="mt-2 max-w-4xl text-sm leading-6 text-[#667085]">
               这一张卡只回答三件事：这个观点能不能用、证据来自哪里、下一步该补什么。
             </p>
           </div>
-          <Button type="button" variant="secondary" onClick={() => copyText(profile.canDraft ? paragraphDraft : reviewMaterial)} disabled={!profile.items.length}>
-            <Copy className="h-4 w-4" aria-hidden />
-            {profile.canDraft ? "复制综述草稿" : "复制核验清单"}
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            {unusableClaim ? (
+              <Badge tone="red">质量检查未通过</Badge>
+            ) : canConfirmStatement ? (
+              <Button type="button" onClick={() => saveClaim(true)} disabled={saving}>
+                <Check className="h-4 w-4" aria-hidden />
+                {saving ? "正在确认" : "确认这条观点"}
+              </Button>
+            ) : needsUserConfirmation ? (
+              <Badge tone="amber">{coherenceAudit.ok ? "先修复证据再确认" : "先拆分矛盾判断"}</Badge>
+            ) : (
+              <Badge tone="green">观点表述已确认</Badge>
+            )}
+            <Button type="button" variant="secondary" onClick={() => setEditing((current) => !current)}>
+              {editing ? "收起编辑" : "编辑观点"}
+            </Button>
+            <Button type="button" variant="secondary" onClick={() => copyText(profile.canDraft ? paragraphDraft : reviewMaterial)} disabled={!profile.items.length}>
+              <Copy className="h-4 w-4" aria-hidden />
+              {profile.canDraft ? "复制综述草稿" : "复制核验清单"}
+            </Button>
+          </div>
         </div>
+        {editing ? (
+          <div className="mt-4 grid gap-3 rounded-md border border-[#d9ded7] bg-white p-3 md:grid-cols-2">
+            <Field label="观点标题">
+              <Input value={editTitle} onChange={(event) => setEditTitle(event.target.value)} placeholder="用一句短标题说明观点" />
+            </Field>
+            <Field label="可写入位置">
+              <Select value={editSection} onChange={(event) => setEditSection(event.target.value)}>
+                <option>引言</option>
+                <option>文献综述</option>
+                <option>理论机制</option>
+                <option>方法说明</option>
+                <option>讨论部分</option>
+              </Select>
+            </Field>
+            <div className="md:col-span-2">
+              <Field label="学术判断">
+                <Textarea value={editStatement} onChange={(event) => setEditStatement(event.target.value)} rows={3} placeholder="概括这组证据支持什么判断" />
+              </Field>
+            </div>
+            <div className="md:col-span-2">
+              <Field label="为什么能支撑">
+                <Textarea value={editExplanation} onChange={(event) => setEditExplanation(event.target.value)} rows={3} placeholder="说明原文如何支持该判断，以及有哪些边界" />
+              </Field>
+            </div>
+            <div className="flex flex-wrap gap-2 md:col-span-2">
+              <Button type="button" variant="secondary" onClick={() => saveClaim(false)} disabled={saving}>只保存修改</Button>
+              <Button type="button" onClick={() => saveClaim(true)} disabled={saving || !assessCrossPaperStatementCoherence(editStatement).ok}>保存并确认观点</Button>
+            </div>
+          </div>
+        ) : null}
+        {unusableClaim ? (
+          <div className="mt-3 rounded-md border border-[#fecaca] bg-[#fff7f7] px-3 py-2 text-sm leading-6 text-[#b42318]">
+            这条旧观点的原文无法定位，或跨文献证据彼此不一致，已从正式材料中隔离。它不能直接确认或进入综述；请打开原文重新选句并生成新观点。
+          </div>
+        ) : null}
+        {!unusableClaim && !coherenceAudit.ok ? (
+          <div className="mt-3 rounded-md border border-[#f0d698] bg-[#fffaf0] px-3 py-2 text-sm leading-6 text-[#92400e]">
+            <span className="font-semibold">逻辑检查未通过：</span>{coherenceAudit.reasons[0]}。系统已禁止直接确认；点击“编辑观点”拆开后再核验。
+          </div>
+        ) : null}
+        {statusMessage ? <p className="mt-3 text-sm leading-6 text-[#0f766e]">{statusMessage}</p> : null}
+        {trace ? (
+          <div
+            className={`mt-3 flex flex-col gap-3 rounded-md border px-3 py-3 lg:flex-row lg:items-center lg:justify-between ${
+              trace.status === "complete"
+                ? "border-[#bfe8d8] bg-[#f0fbf6]"
+                : trace.status === "partial"
+                  ? "border-[#f0d698] bg-[#fffaf0]"
+                  : "border-[#fecaca] bg-[#fff7f7]"
+            }`}
+          >
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-semibold text-[#18212f]">证据追溯</span>
+                <Badge tone={trace.status === "complete" ? "green" : trace.status === "partial" ? "amber" : "red"}>
+                  {trace.score} 分
+                </Badge>
+                <Badge>页码 {trace.pageCoverage}%</Badge>
+                <Badge>完整来源 {trace.completeCount}/{trace.sourceCount}</Badge>
+                <Badge>{trace.paperCount} 篇文献</Badge>
+              </div>
+              <p className="mt-1 text-sm leading-6 text-[#475467]">{trace.summary}</p>
+              <p className={`text-xs leading-5 ${trace.status === "blocked" ? "text-[#b42318]" : "text-[#667085]"}`}>
+                下一步：{trace.nextAction}
+              </p>
+            </div>
+            {firstTraceSource ? (
+              <Link
+                href={firstTraceSource.readerHref}
+                className="inline-flex min-h-9 shrink-0 items-center justify-center gap-2 rounded-md border border-[#cfd8d3] bg-white px-3 py-2 text-sm font-semibold text-[#0f766e] hover:bg-[#eef6f3]"
+              >
+                <Link2 className="h-4 w-4" aria-hidden />
+                回到原文与页码
+              </Link>
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
       <div className="grid gap-4 p-4 xl:grid-cols-[minmax(0,1.1fr)_minmax(320px,0.9fr)]">
         <div className="space-y-4">
           <div className="grid gap-3 md:grid-cols-3">
-            <EvidencePlanBlock title="AI 概括出的学术判断" value={academicJudgment} />
-            <EvidencePlanBlock title="中文解释" value={plainExplanation} />
-            <EvidencePlanBlock title="可写入位置" value={`${profile.mainUse}。${profile.canDraft ? "可先作为素材草稿。" : "暂不建议进入正文。"}`} />
+            <EvidencePlanBlock title="AI 学术判断" value={academicJudgment} />
+            <EvidencePlanBlock title="为什么能支撑（中文解释）" value={plainExplanation} />
+            <EvidencePlanBlock
+              title="可写入位置"
+              value={
+                profile.canDraft
+                  ? `${profile.mainUse}。已达到素材门槛，写入前仍需核对原文语境和页码。`
+                  : `确认后可用于${profile.mainUse}；当前只作为待核验材料，不会进入正式综述。`
+              }
+            />
           </div>
 
           <div className="rounded-md border border-[#d9ded7] bg-white">
@@ -1539,7 +2078,7 @@ function ClaimCard({ claim, highlight = false }: { claim: Claim; highlight?: boo
             </div>
             <div className="divide-y divide-[#e4e7e2]">
               {profile.items.length ? (
-                profile.items.slice(0, 5).map((item, index) => <EvidenceSourceRow key={item.id} item={item} index={index} topic={profile.topic} />)
+                profile.items.slice(0, 5).map((item, index) => <EvidenceSourceRow key={item.id} item={item} index={index} topic={profile.topic} claim={claim} />)
               ) : (
                 <div className="p-4 text-sm leading-6 text-[#92400e]">这条观点还没有原文证据。请先从阅读页选中一句完整原文，保存为摘录，再加入证据链。</div>
               )}
@@ -1558,8 +2097,11 @@ function ClaimCard({ claim, highlight = false }: { claim: Claim; highlight?: boo
             <div className="mt-3 grid grid-cols-3 gap-2 text-center">
               <MiniStat label="证据" value={profile.trust.supportCount} />
               <MiniStat label="文献" value={profile.trust.paperCount} />
-              <MiniStat label="方法" value={profile.trust.methodCount} />
+              <MiniStat label="方法类型" value={methodLabels.length} />
             </div>
+            <p className="mt-2 text-xs leading-5 text-[#667085]">
+              {methodLabels.length ? `方法：${methodLabels.join("；")}` : "方法信息待补：不影响先确认观点，但会限制后续方法比较。"}
+            </p>
             <div className="mt-3 rounded-md bg-white px-3 py-2 text-sm leading-6 text-[#344054]">
               <span className="font-semibold">下一步：</span>
               {profile.nextAction}
@@ -1621,30 +2163,48 @@ function ClaimCard({ claim, highlight = false }: { claim: Claim; highlight?: boo
   );
 }
 
-function EvidenceSourceRow({ item, index, topic }: { item: ClaimEvidenceItem; index: number; topic: string }) {
+function EvidenceSourceRow({ item, index, topic, claim }: { item: ClaimEvidenceItem; index: number; topic: string; claim: Claim }) {
   const original = cleanEvidenceForSynthesis(item.originalText, 460);
-  const explanation = cleanEvidenceExplanation(item.chineseExplanation, { id: "", title: topic, topic, statement: topic, evidenceLinks: [] }, 240) || buildChineseEvidenceExplanation(original, topic);
+  const indexedRole = extractIndexedEvidenceRole(claim, index);
+  const explanation = indexedRole || cleanEvidenceExplanation(item.chineseExplanation, { id: "", title: topic, topic, statement: topic, evidenceLinks: [] }, 240) || buildChineseEvidenceExplanation(original, topic);
   const issues = evidenceTextIssues(original, item.chineseExplanation || "");
   const page = item.pageNumber ? `第 ${item.pageNumber} 页` : "页码待补";
+  const readerHref = buildEvidenceReaderHref(item, topic);
+  const evidenceDecision = extractEvidenceDecision(`${item.tags || ""} ${item.credibilityNote || ""} ${item.relevanceNote || ""}`);
+  const decisionLabel = {
+    support: "直接支持",
+    boundary: "限定边界",
+    counter: "反向证据",
+    exclude: "已排除",
+    unreviewed: "AI 已解释，作用待确认",
+  }[evidenceDecision];
   return (
     <div className="p-4">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
         <div className="flex items-center gap-2 text-sm font-medium text-[#0f766e]">
           <Link2 className="h-4 w-4" aria-hidden />
-          <Link href={`/papers/${item.paper.id}`} className="hover:underline">
+          <Link href={readerHref} className="hover:underline" title="在阅读页定位并核对这句原文">
             证据 {index + 1}：{displayPaperSource(item.paper)}
           </Link>
         </div>
         <div className="flex flex-wrap gap-2">
           <Badge tone={issues.length ? "amber" : "green"}>{issues.length ? "需核验" : "可核验"}</Badge>
+          <Badge tone={evidenceDecision === "support" ? "green" : evidenceDecision === "unreviewed" ? "amber" : "neutral"}>{decisionLabel}</Badge>
           <Badge>{page}</Badge>
           {item.paperPosition ? <Badge>用于：{item.paperPosition}</Badge> : null}
         </div>
       </div>
       <blockquote className="mt-3 border-l-2 border-[#0f766e] bg-[#f8faf7] px-3 py-2 text-sm leading-6 text-[#344054]">{original || "原文证据待补充"}</blockquote>
       <div className="mt-3 rounded-md border border-[#e4e7e2] bg-white px-3 py-2">
-        <div className="text-xs font-semibold text-[#475467]">中文解释</div>
+        <div className="text-xs font-semibold text-[#475467]">这条证据在组合中的作用</div>
         <p className="mt-1 text-sm leading-6 text-[#344054]">{explanation}</p>
+      </div>
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs leading-5 text-[#667085]">点击后会带入原句并定位到最接近的页段，不需要重新搜索。</span>
+        <Link href={readerHref} className="inline-flex min-h-9 items-center gap-2 rounded-md border border-[#b7e2d4] bg-[#eefaf5] px-3 py-1.5 text-sm font-semibold text-[#0f766e] hover:bg-[#e2f7ef]">
+          <FileCheck2 className="h-4 w-4" aria-hidden />
+          {item.pageNumber ? "打开原文核对" : "打开原文补页码"}
+        </Link>
       </div>
       {issues.length ? (
         <div className="mt-2 rounded-md border border-[#f0d698] bg-[#fffaf0] px-3 py-2 text-xs leading-5 text-[#92400e]">
@@ -1655,6 +2215,39 @@ function EvidenceSourceRow({ item, index, topic }: { item: ClaimEvidenceItem; in
   );
 }
 
+function claimMethodLabels(profile: ClaimEvidenceProfile) {
+  return Array.from(
+    new Set(
+      profile.items
+        .flatMap((item) => String(item.paper.researchMethod || "").split(/[;；、|]/))
+        .map((item) => item.trim())
+        .filter((item) => item && item !== "未识别" && item.length <= 36),
+    ),
+  ).slice(0, 4);
+}
+
+function buildEvidenceReaderHref(item: ClaimEvidenceItem, topic: string) {
+  const params = new URLSearchParams({
+    paperId: item.paper.id,
+    q: cleanEvidenceForReview(item.originalText, 520),
+    source: "evidence-review",
+    use: item.paperPosition || "文献综述",
+  });
+  if (item.pageNumber) params.set("page", String(item.pageNumber));
+  if (topic) params.set("claim", topic);
+  return `/reader?${params.toString()}`;
+}
+
+function extractIndexedEvidenceRole(claim: Claim, index: number) {
+  const source = cleanDisplayClaimText(`${claim.statement || ""} ${claim.explanation || ""}`, 1800);
+  if (!source) return "";
+  const label = index + 1;
+  const match = source.match(new RegExp(`证据\\s*${label}\\s*[：:]?\\s*([^；。！？!?]{12,220})`));
+  if (!match?.[1]) return "";
+  const role = match[1].replace(/^该文献\s*/, "").trim();
+  return role ? `在这组证据中，这篇文献${role}。` : "";
+}
+
 function buildClaimEvidenceProfile(claim: Claim): ClaimEvidenceProfile {
   const trust = analyzeClaimTrust(claim);
   const materialQuality = assessClaimMaterialQuality(claim);
@@ -1662,9 +2255,8 @@ function buildClaimEvidenceProfile(claim: Claim): ClaimEvidenceProfile {
   const topic = cleanDisplayClaimText(claim.topic, 60) || "待命名主题";
   const title = displayReviewTitle(claim, materialQuality);
   const mainUse = claim.applicableSection || items.find((item) => item.paperPosition)?.paperPosition || "文献综述";
-  const paperCount = new Set(items.map((item) => item.paper.id)).size;
+  const paperCount = new Set(items.map((item) => canonicalPaperKey(item.paper))).size;
   const issueCount = items.reduce((sum, item) => sum + evidenceTextIssues(cleanEvidenceForReview(item.originalText, 520), item.chineseExplanation || "").length, 0);
-  const hasPage = items.some((item) => item.pageNumber);
   const hasExplanation = items.some((item) => cleanEvidenceExplanation(item.chineseExplanation, claim, 120));
 
   let label = "证据不足";
@@ -1673,22 +2265,28 @@ function buildClaimEvidenceProfile(claim: Claim): ClaimEvidenceProfile {
   let nextAction = "先去阅读页选中完整原文句，保存为摘录，再回到这里建立证据链。";
 
   if (items.length) {
-    label = "待核验证据";
+    label = materialQuality.userConfirmed ? "已确认，待补强" : "待确认观点";
     tone = "amber";
-    shortStatus = "可留存，待核验";
-    nextAction = "补充页码和中文解释，并至少再找一篇文献交叉支撑。";
+    shortStatus = materialQuality.userConfirmed ? "观点已确认，证据待补" : "先确认学术判断";
+    nextAction = materialQuality.nextAction;
   }
   if (items.length && !issueCount && hasExplanation) {
-    label = "可用证据";
+    label = materialQuality.userConfirmed ? "证据可用，待交叉支撑" : "证据可用，待确认";
     tone = "amber";
-    shortStatus = "可做候选素材";
-    nextAction = hasPage ? "可以先生成综述素材，再回原文核对语境。" : "先补页码，再复制综述素材。";
+    shortStatus = materialQuality.userConfirmed ? "已确认，尚未达到写作门槛" : "先确认观点表述";
+    nextAction = materialQuality.nextAction;
   }
-  if (items.length >= 3 && paperCount >= 2 && !issueCount && hasExplanation) {
-    label = "强证据";
+  if (materialQuality.canDraft && paperCount >= 2) {
+    label = "可写综述";
     tone = "green";
     shortStatus = "可进入综述主干";
-    nextAction = "把这条观点关联到知识网络，并和相似观点合并成上位观点。";
+    nextAction = materialQuality.nextAction;
+  }
+  if (isClaimUnusable(claim)) {
+    label = "已隔离";
+    tone = "red";
+    shortStatus = "不可写入";
+    nextAction = "回到原文重新保存完整证据句，再建立新的候选观点。";
   }
 
   return {
@@ -1702,7 +2300,7 @@ function buildClaimEvidenceProfile(claim: Claim): ClaimEvidenceProfile {
     label,
     tone,
     shortStatus,
-    canDraft: materialQuality.canDraft && items.length > 0 && issueCount === 0 && paperCount >= 2,
+    canDraft: !isClaimUnusable(claim) && materialQuality.canDraft && items.length > 0 && issueCount === 0 && paperCount >= 2,
     nextAction,
   };
 }
@@ -1710,6 +2308,7 @@ function buildClaimEvidenceProfile(claim: Claim): ClaimEvidenceProfile {
 function getClaimEvidenceItems(claim: Claim): ClaimEvidenceItem[] {
   const byKey = new Map<string, ClaimEvidenceItem>();
   const add = (item: ClaimEvidenceItem) => {
+    if (isEvidenceItemUnusable(item)) return;
     const original = cleanEvidenceForReview(item.originalText, 500);
     if (!item.paper?.id || !original) return;
     const key = `${item.paper.id}:${normalizeForDisplayCompare(original).slice(0, 120)}`;
@@ -1740,6 +2339,7 @@ function getClaimEvidenceItems(claim: Claim): ClaimEvidenceItem[] {
       paperPosition: evidence.writingUse,
       relevanceNote: evidence.relationToTopic,
       credibilityNote: evidence.credibilityNote,
+      tags: evidence.tags,
       paper: evidence.paper,
     }),
   );
@@ -1754,8 +2354,8 @@ function buildAcademicJudgment(claim: Claim, profile: ClaimEvidenceProfile) {
     .map((item) => cleanEvidenceExplanation(item.chineseExplanation, claim, 220))
     .find(Boolean);
 
-  if (explanation && !looksLikeSystemTemplate(explanation) && !looksLikeUnsafeClaimSummary(explanation)) return ensureEvidenceJudgment(explanation, profile.topic);
   if (statement && !looksLikeRawEvidenceAsJudgment(statement) && !looksLikeUnsafeClaimSummary(statement)) return ensureEvidenceJudgment(statement, profile.topic);
+  if (explanation && !looksLikeSystemTemplate(explanation) && !looksLikeUnsafeClaimSummary(explanation)) return ensureEvidenceJudgment(explanation, profile.topic);
   if (firstExplanation && !looksLikeUnsafeClaimSummary(firstExplanation)) return ensureEvidenceJudgment(firstExplanation, profile.topic);
   const synthesized = synthesizeClaimJudgmentFromEvidence(claim, profile);
   if (synthesized) return synthesized;
@@ -1766,11 +2366,46 @@ function buildAcademicJudgment(claim: Claim, profile: ClaimEvidenceProfile) {
 }
 
 function buildPlainChineseClaimExplanation(claim: Claim, profile: ClaimEvidenceProfile) {
+  if (hasExactTag(claim.tags, "逐条语义核验v2") && profile.items.length) {
+    const roles = profile.items.slice(0, 4).map((item, index) => {
+      const source = displayPaperSource(item.paper) || `证据 ${index + 1}`;
+      return `${source}：${conciseEvidenceRole(item.originalText, profile.topic)}`;
+    });
+    return `交叉解释：${roles.join("；")}。这些证据承担的作用并不相同，合并后才构成上方判断；确认前仍要逐篇核对页码、样本、方法与适用边界。`;
+  }
   const first = profile.items[0];
   const direct = first ? cleanEvidenceExplanation(first.chineseExplanation, claim, 220) : "";
-  if (direct) return normalizeChineseExplanation(direct, profile.topic);
-  if (first?.originalText) return buildChineseEvidenceExplanation(first.originalText, profile.topic);
+  const judgment = buildAcademicJudgment(claim, profile);
+  const claimText = cleanClaimForWriting(claim.statement || claim.title, 220);
+  const addsEvidenceBoundary = Boolean(
+    direct &&
+      direct.length > claimText.length + 10 &&
+      /(但|然而|未说明|未涉及|不能|仅能|不代表|不等于|适用范围|边界)/.test(direct),
+  );
+  if (direct && (addsEvidenceBoundary || (!textsNearDuplicate(direct, judgment) && !textsNearDuplicate(direct, claimText)))) {
+    return `这条原文能支撑上述判断，是因为：${normalizeChineseExplanation(direct, profile.topic)}`;
+  }
+  if (first?.originalText) {
+    return `尚未形成可核验的逐条解释。现有原文只能证明文献涉及“${profile.topic}”，还需要说明它具体支持学术判断中的哪一部分，以及不能外推到什么范围。`;
+  }
   return "这条卡片目前只是一个观点占位，还需要原文句来说明它为什么成立。";
+}
+
+function conciseEvidenceRole(value: string | null | undefined, topic: string) {
+  const text = cleanEvidenceForSynthesis(value, 260);
+  if (/交易成本|搜寻成本|信息成本|外包成本/.test(text)) {
+    if (/垂直协作|紧密程度|服务质量|服务成本|土地生产率/.test(text)) return "表明垂直协作可降低服务外包交易成本，并改善服务质量、成本或生产率";
+    if (/制度冲突|制度环境|制度安排|生态系统|资源共享|价值共创/.test(text)) return "把高交易成本追溯到主体与制度冲突，并提出服务生态系统或制度改进路径";
+    if (/需求结构|供给结构|市场转型|深层逻辑/.test(text)) return "把外包交易成本识别为服务供需结构调整和市场转型的驱动因素";
+    return "说明交易成本的成因、变化或作用路径";
+  }
+  if (/生产率|技术效率|生产效率|全要素生产率/.test(text)) return "报告了生产率或技术效率方向的研究结果";
+  if (/农民增收|农户收入|收入质量|收入增长/.test(text)) return "报告了收入效应及其适用情境";
+  if (/供给模式|服务模式|供需匹配|价值共创|标准化|定制化|协同化/.test(text)) return "解释了服务供给模式或组织机制";
+  if (/风险偏好|农业保险|共担风险|不确定性/.test(text)) return "说明了风险行为或风险分担边界";
+  if (/数字|智慧农业|数智化/.test(text)) return "说明了数字化作用机制或应用约束";
+  if (/不足|制约|约束|困境|障碍|短板/.test(text)) return "指出了约束条件或研究边界";
+  return `提供了与“${topic}”直接相关的原文判断`;
 }
 
 function buildEvidenceSourceSummary(profile: ClaimEvidenceProfile) {
@@ -1790,6 +2425,30 @@ function buildChineseEvidenceExplanation(originalText?: string | null, topic = "
     return `这句话可理解为：文献围绕“${topic}”给出了一个研究发现或判断，适合先作为候选证据，正式使用前需要核对页码和上下文。`;
   }
   return `这句话与“${topic}”有关，但还需要你补一句中文解释：它支持什么观点、能写在论文哪个位置。`;
+}
+
+function buildEvidenceSupportReason(originalText: string | null | undefined, topic: string, writingUse: string) {
+  const original = cleanEvidenceForSynthesis(originalText, 260);
+  if (!original) return `当前还缺少能直接说明“${topic}”的原文，因此只能保留为候选观点。`;
+  if (looksMostlyEnglish(original)) {
+    return `这是英文来源句。它目前只能证明文献讨论了“${topic}”；请先完成中文精译，再判断它支撑的是机制、方法、结果还是局限。`;
+  }
+  if (/结果表明|研究发现|实证结果|回归结果|结果显示|显著/.test(original)) {
+    return `原文提供的是结果性证据，能够说明作者在特定样本和方法下得到了与“${topic}”有关的发现；适合放在“${writingUse}”，但不能脱离研究对象和识别方法外推。`;
+  }
+  if (/机制|通过|中介|调节|渠道|路径/.test(original)) {
+    return `原文明确给出了作用路径或机制线索，因此能支撑“为什么会发生”的解释；适合放在“${writingUse}”，下一步要补变量和方法证据。`;
+  }
+  if (/不足|制约|约束|风险|困境|障碍|短板|失衡/.test(original)) {
+    return `原文列出了约束条件或现实障碍，因此能支撑问题提出、局限性或研究空白讨论；它不能单独证明某种因果效应。`;
+  }
+  if (/建议|对策|应当|需要|优化|完善|推进/.test(original)) {
+    return `原文属于对策或规范性判断，适合支撑政策讨论和未来方向；它不是实证结果，不能写成“研究已经证明”。`;
+  }
+  if (/方法|模型|指标|测度|样本|数据|问卷|访谈|DID|固定效应|工具变量/i.test(original)) {
+    return `原文说明了研究如何取数、测量或识别，适合支撑方法比较；它本身不等于研究结论。`;
+  }
+  return `原文直接谈到“${topic}”，因此可以作为来源句保留；但它目前只说明文献涉及这一问题，仍需补充解释、页码和第二篇文献后才能形成稳定判断。`;
 }
 
 function inferAcademicJudgmentFromEvidence(evidence: string, topic: string) {
@@ -1918,9 +2577,9 @@ function buildClaimReviewMaterial(claim: Claim) {
     `- 支撑文献：${uniquePapers.length ? uniquePapers.join("；") : "待补充"}`,
       `- 证据强度：${profile.label}（${profile.shortStatus}）`,
       "",
-      `AI 概括出的学术判断：${buildAcademicJudgment(claim, profile)}`,
+      `AI 学术判断：${buildAcademicJudgment(claim, profile)}`,
       "",
-      `中文解释：${buildPlainChineseClaimExplanation(claim, profile)}`,
+      `为什么能支撑（中文解释）：${buildPlainChineseClaimExplanation(claim, profile)}`,
       "",
       "原文证据：",
       ...(evidenceLines.length ? evidenceLines : ["1. 待补充原文证据。"]),
@@ -2002,6 +2661,9 @@ function displayReviewTitle(claim: Claim, quality?: ClaimMaterialQuality) {
 
 function assessClaimMaterialQuality(claim: Claim): ClaimMaterialQuality {
   const reasons = new Set<string>();
+  const coherenceAudit = assessCrossPaperStatementCoherence(claim.statement || claim.title);
+  coherenceAudit.reasons.forEach((reason) => reasons.add(reason));
+  if (isClaimUnusable(claim)) reasons.add("质量检查未通过：原文无法定位，或多篇证据不能支持同一个稳定判断。");
   const links = getClaimEvidenceItems(claim);
   const usableLinks = links.filter((link) => {
     const text = cleanEvidenceForSynthesis(link.originalText, 500);
@@ -2009,25 +2671,58 @@ function assessClaimMaterialQuality(claim: Claim): ClaimMaterialQuality {
     const issues = evidenceTextIssues(text, link.chineseExplanation || "");
     issues.forEach((issue) => reasons.add(issue));
     if (!explanation) reasons.add("证据解释还是系统默认模板，尚未说明这句话到底支持什么观点。");
-    return issues.length === 0 && text.length >= 28;
+    return issues.length === 0 && text.length >= 28 && Boolean(explanation);
   });
+  const paperCount = new Set(usableLinks.map((link) => canonicalPaperKey(link.paper))).size;
+  const decisionItems = usableLinks.map((link) => ({
+    id: link.id,
+    paperId: canonicalPaperKey(link.paper),
+    decision: extractEvidenceDecision(`${link.tags || ""} ${link.credibilityNote || ""} ${link.relevanceNote || ""}`),
+  }));
+  const hasExplicitDecisions = decisionItems.some((item) => item.decision !== "unreviewed");
+  const decisionAudit = assessEvidenceDecisionSet(decisionItems);
+  const reviewState = assessEvidenceReviewState(claim.tags);
 
   if (!links.length) reasons.add("没有可追溯原文证据。");
   if (links.length && !usableLinks.length) reasons.add("当前证据句存在残片、拼接或解释不足，不能直接写成综述素材。");
   if (links.length === 1) reasons.add("目前只有 1 条证据，只能作为候选材料，不能写成稳定综述结论。");
   if (links.length && !links.some((link) => link.pageNumber)) reasons.add("还没有页码信息，正式引用前无法快速回到原文核验。");
-  if (/AI建议|待复核/.test(claim.tags || "")) reasons.add("这条观点仍标记为 AI 建议/待复核，说明尚未经过人工确认。");
+  if (usableLinks.length >= 2 && paperCount < 2) reasons.add("可用证据仍来自同一篇文献，尚未形成跨文献支撑。");
+  if (hasExplicitDecisions && !decisionAudit.ok) decisionAudit.reasons.forEach((reason: string) => reasons.add(reason));
+  if (!reviewState.confirmed) reasons.add("观点表述尚未经过用户确认，不能进入正式综述材料。");
+  if (reviewState.pending) reasons.add("这条观点仍处于 AI 建议/待复核状态，需要人工确认。");
   if (/^(候选观点|待确认观点)[:：]/.test(String(claim.title || claim.statement || ""))) reasons.add("观点标题仍是机器候选句，没有改写成清晰学术观点。");
 
-  const canDraft = usableLinks.length >= 2 && links.length >= 2 && !/AI建议|待复核/.test(claim.tags || "") && !/^(候选观点|待确认观点)[:：]/.test(String(claim.title || claim.statement || ""));
+  const canDraft =
+    !isClaimUnusable(claim) &&
+    coherenceAudit.ok &&
+    reviewState.confirmed &&
+    usableLinks.length >= 2 &&
+    paperCount >= 2 &&
+    (!hasExplicitDecisions || decisionAudit.ok) &&
+    !/^(候选观点|待确认观点)[:：]/.test(String(claim.title || claim.statement || ""));
   const uniqueReasons = Array.from(reasons).slice(0, 5);
-  const nextAction =
-    uniqueReasons.length > 0
-      ? "请打开原文，重新选取一个完整、单一、可追溯的原文句；把观点标题改成自己的学术表述，并补充中文解释和页码后再生成综述。"
-      : "可以生成草稿，但正式写作前仍需核对原文语境、页码和引用格式。";
+  const nextAction = !coherenceAudit.ok
+    ? "先把已报告结果与尚未报告的方向拆成两句话，再分别核对对应原文。"
+    : isClaimUnusable(claim) || (links.length > 0 && usableLinks.length === 0)
+    ? "回到原文重新选取完整证据句，并补充能说明支撑关系的中文解释。"
+    : !links.length
+      ? "先去阅读页选中完整原文句，保存为摘录并加入这条观点。"
+      : !reviewState.confirmed
+        ? "先对照原文检查学术判断；表述准确后点击“确认这条观点”。"
+        : hasExplicitDecisions && !decisionAudit.ok
+          ? "逐条标记证据作用，并确保至少两篇不同文献被标记为直接支持。"
+        : paperCount < 2
+          ? "再找一篇独立文献提供同向或相反证据，形成跨文献比较。"
+          : !links.some((link) => link.pageNumber)
+            ? "补充原文页码后即可进入综述素材。"
+            : canDraft
+              ? "可以生成素材草稿；正式写作前仍需核对原文语境、页码和引用格式。"
+              : "修复上方标出的证据残片或解释问题，再生成综述素材。";
 
   return {
     canDraft,
+    userConfirmed: reviewState.confirmed,
     label: canDraft ? "可生成草稿" : links.length ? "待核验" : "证据不足",
     tone: canDraft ? "green" : links.length ? "amber" : "red",
     reasons: uniqueReasons.length ? uniqueReasons : ["材料基本可用，但仍需人工复核。"],
@@ -2114,7 +2809,7 @@ function isUsableEvidenceSentence(value?: string | null) {
 function cleanEvidenceExplanation(value: string | null | undefined, claim: Claim, max = 180) {
   const cleaned = cleanEvidenceForSynthesis(value, max);
   if (!cleaned) return "";
-  if (/系统从可读原文|这是一条候选证据|请核对原文|系统推荐后由用户确认|该原文句来自|可用于支撑|正式写作前/.test(cleaned)) return "";
+  if (/系统从可读原文|这是一条候选证据|请核对原文|系统推荐后由用户确认|该原文句来自|可用于支撑|正式写作前|这句话可理解为|适合先作为候选证据|这句话与.+有关，但还需要/.test(cleaned)) return "";
   if (looksLikeUnsafeClaimSummary(cleaned) || looksLikeRawEvidenceAsJudgment(cleaned)) return "";
   const statement = cleanClaimForWriting(claim.statement || claim.title, 120);
   if (statement && normalizeForDisplayCompare(cleaned) === normalizeForDisplayCompare(statement)) return "";

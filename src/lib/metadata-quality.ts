@@ -22,7 +22,11 @@ export function isSuspiciousJournalForPaper(input: { title?: string | null; jour
 }
 
 export function sanitizeJournalForPaper(input: { title?: string | null; journal?: string | null; fileName?: string | null }) {
-  const journal = String(input.journal || "").trim();
+  const journal = String(input.journal || "")
+    .replace(/\s+(?:published by|Publication date|Document version|Publisher(?:'s)? Note|all rights reserved).*$/i, "")
+    .trim();
   if (!journal) return null;
-  return isSuspiciousJournalForPaper(input) ? null : journal;
+  if (/\b(?:review of (?:relevant )?literature|conduct of interviews|manure management practices from|publication date|document version)\b/i.test(journal)) return null;
+  if (journal.length > 140) return null;
+  return isSuspiciousJournalForPaper({ ...input, journal }) ? null : journal;
 }

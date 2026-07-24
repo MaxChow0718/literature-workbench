@@ -10,10 +10,16 @@ import { createStorageKey, storagePathForKey } from "@/lib/storage";
 import { extractPdfText } from "@/lib/pdf-service";
 import {
   assessTextQuality,
+  chooseBestMetadataTitle,
   choosePaperTitle,
   cleanExtractedText,
+  cleanReadablePageText,
   extractMetadataFromText,
   filenameTitle,
+  inferAcademicLanguage,
+  inferPublicationKind,
+  isLikelyCorruptedAuthorList,
+  isLikelyCorruptedPaperTitle,
   isUsefulFileTitle,
   isUsefulMetadataTitle,
   safeCleanValue,
@@ -24,7 +30,15 @@ import { collectKnowledgeNodeCandidates } from "@/lib/knowledge-extraction";
 import { isReliableInsight } from "@/lib/paper-insights";
 import { extractFirstPageTitleWithOcr, runPdfOcr } from "@/lib/ocr-service";
 import { sanitizeJournalForPaper } from "@/lib/metadata-quality";
-import { replaceOpenKeyInfoDraft } from "@/lib/key-info-lifecycle.mjs";
+import { inspectPublicationJournalIntegrity, inspectPublicationYearIntegrity } from "@/lib/metadata-integrity.mjs";
+import { createBackgroundTask, updateBackgroundTask } from "@/lib/background-tasks";
+import { regenerateGroundedKeyInfo } from "@/lib/grounded-key-info-client";
+import {
+  assertDirectUploadSize,
+  assertExtractedPdfSize,
+  assertZipManifestSafe,
+  uploadSafetyLimits,
+} from "@/lib/upload-safety.mjs";
 
 export const runtime = "nodejs";
 
@@ -64,6 +78,7 @@ type UploadProcessingResult = {
     doi?: string;
     keywords?: string;
     abstract?: string;
+    publicationKind?: MetadataGuess["publicationKind"];
   };
   missingFields: string[];
   steps: UploadProcessingStep[];
@@ -76,11 +91,20 @@ type PaperUploadSummary = {
   title: string;
   abstract?: string | null;
   journal?: string | null;
+  publisher?: string | null;
   year?: number | null;
   doi?: string | null;
   keywords?: string | null;
+  fileName?: string | null;
   authors?: { author: { name: string } }[];
 };
+
+type UploadTaskReporter = (input: {
+  stage: string;
+  message: string;
+  paperId?: string | null;
+  resultUrl?: string | null;
+}) => Promise<void>;
 
 export async function GET(request: Request) {
   const user = await getDefaultUser();
@@ -179,27 +203,113 @@ export async function POST(request: Request) {
 
 async function createFromFormData(request: Request) {
   const form = await request.formData();
-  const uploadItems = await collectUploadItems(form);
+  const userId = await getDefaultUserId();
+  const workspaceId = await getCurrentWorkspaceId();
+  const suppliedTaskId = formString(form, "backgroundTaskId");
+  const suppliedTask = suppliedTaskId
+    ? await prisma.backgroundTask.findFirst({ where: { id: suppliedTaskId, userId } })
+    : null;
+  let uploadItems: UploadItem[] = [];
+
+  try {
+    uploadItems = await collectUploadItems(form);
+  } catch (error) {
+    if (suppliedTask) {
+      await updateBackgroundTask(suppliedTask.id, userId, {
+        status: "failed",
+        stage: "failed",
+        resultUrl: "/library?tab=upload",
+        message: "无法读取本次上传文件。",
+        error: error instanceof Error ? error.message : "上传文件读取失败",
+      });
+    }
+    return NextResponse.json({ error: error instanceof Error ? error.message : "上传文件读取失败" }, { status: 400 });
+  }
 
   if (!uploadItems.length) {
+    if (suppliedTask) {
+      await updateBackgroundTask(suppliedTask.id, userId, {
+        status: "failed",
+        stage: "failed",
+        resultUrl: "/library?tab=upload",
+        message: "没有找到可处理的 PDF。",
+        error: "请选择 PDF 文件，或上传包含 PDF 的 ZIP 压缩包。",
+      });
+    }
     return NextResponse.json({ error: "请选择 PDF 文件，或上传包含 PDF 的 ZIP 压缩包。" }, { status: 400 });
   }
 
   const created: Record<string, unknown>[] = [];
   const processing: UploadProcessingResult[] = [];
   const errors: UploadError[] = [];
-  const autoFolderId = await ensureAutoFolder();
+  const backgroundTask =
+    suppliedTask ??
+    (await createBackgroundTask({
+      userId,
+      workspaceId,
+      kind: "paper_import",
+      title: uploadItems.length > 1 ? `导入并整理 ${uploadItems.length} 篇文献` : `导入并整理 ${uploadItems[0].fileName}`,
+      totalItems: uploadItems.length,
+      resultUrl: "/library?tab=review",
+    }));
+  let autoFolderId: string;
+  try {
+    autoFolderId = await ensureAutoFolder();
+  } catch (error) {
+    await updateBackgroundTask(backgroundTask.id, userId, {
+      status: "failed",
+      stage: "failed",
+      resultUrl: "/library?tab=upload",
+      message: "无法准备自动归档文件夹，本批文件尚未进入解析。",
+      error: error instanceof Error ? error.message : "自动归档初始化失败",
+    });
+    return NextResponse.json({ error: "无法准备文献归档，请刷新后重新上传。" }, { status: 500 });
+  }
   const sharedTags = Array.from(new Set([...parseTags(form.get("tags")?.toString()), "自动解析", "待复核"]));
 
-  for (const item of uploadItems) {
+  await updateBackgroundTask(backgroundTask.id, userId, {
+    status: "running",
+    stage: "saving",
+    totalItems: uploadItems.length,
+    message: `已接收 ${uploadItems.length} 个 PDF，开始保存并解析。`,
+  });
+
+  for (const [index, item] of uploadItems.entries()) {
+    const reportTask: UploadTaskReporter = async (input) => {
+      await updateBackgroundTask(backgroundTask.id, userId, {
+        status: "running",
+        stage: input.stage,
+        processedItems: index,
+        totalItems: uploadItems.length,
+        paperId: input.paperId,
+        resultUrl: input.resultUrl,
+        message: `${index + 1}/${uploadItems.length} · ${input.message}`,
+      });
+    };
     try {
-      const result = await createSingleUploadPaper(form, item, uploadItems.length, autoFolderId, sharedTags);
+      const result = await createSingleUploadPaper(request, form, item, uploadItems.length, autoFolderId, sharedTags, reportTask);
       created.push(serializeUploadPaper(result.paper));
       processing.push(result.processing);
+      await updateBackgroundTask(backgroundTask.id, userId, {
+        status: "running",
+        stage: index + 1 === uploadItems.length ? "verifying" : "saving",
+        processedItems: index + 1,
+        totalItems: uploadItems.length,
+        paperId: result.paper.id,
+        resultUrl: `/papers/${result.paper.id}`,
+        message: `${index + 1}/${uploadItems.length} · ${result.paper.title} 已完成解析。`,
+      });
     } catch (error) {
       errors.push({
         fileName: item.fileName,
         error: error instanceof Error ? error.message : "导入失败",
+      });
+      await updateBackgroundTask(backgroundTask.id, userId, {
+        status: "running",
+        stage: index + 1 === uploadItems.length ? "verifying" : "saving",
+        processedItems: index + 1,
+        totalItems: uploadItems.length,
+        message: `${index + 1}/${uploadItems.length} · ${item.fileName} 处理失败，继续处理其余文件。`,
       });
     }
   }
@@ -207,8 +317,30 @@ async function createFromFormData(request: Request) {
   await recordImport(uploadItems.length, created.length, errors);
 
   if (!created.length) {
+    await updateBackgroundTask(backgroundTask.id, userId, {
+      status: "failed",
+      stage: "failed",
+      processedItems: uploadItems.length,
+      totalItems: uploadItems.length,
+      resultUrl: "/library?tab=upload",
+      message: "本批文献没有成功导入。",
+      error: errors.map((item) => `${item.fileName}：${item.error}`).join("\n").slice(0, 1600),
+    });
     return NextResponse.json({ error: "没有文献导入成功。", errors }, { status: 400 });
   }
+
+  await updateBackgroundTask(backgroundTask.id, userId, {
+    status: "completed",
+    stage: "completed",
+    processedItems: uploadItems.length,
+    totalItems: uploadItems.length,
+    paperId: created.length === 1 ? String(created[0].id || "") || null : null,
+    resultUrl: created.length === 1 ? `/papers/${String(created[0].id)}` : "/library?tab=review",
+    message: errors.length
+      ? `已导入 ${created.length} 篇，另有 ${errors.length} 篇需要重新上传或处理。`
+      : `已导入并整理 ${created.length} 篇文献，等待你核对题录和 AI 精读建议。`,
+    error: errors.length ? errors.map((item) => `${item.fileName}：${item.error}`).join("\n").slice(0, 1600) : null,
+  });
 
   return NextResponse.json(
     {
@@ -217,6 +349,7 @@ async function createFromFormData(request: Request) {
       importedCount: created.length,
       processing,
       errors,
+      backgroundTaskId: backgroundTask.id,
       message: `已导入 ${created.length} 篇文献。系统已按“保存 PDF → 读取文本 → 识别题名/作者/期刊 → AI 快读 → 等待确认”完成处理。`,
     },
     { status: 201 },
@@ -258,46 +391,82 @@ function serializeUploadPaper(paper: Record<string, unknown>) {
 async function collectUploadItems(form: FormData) {
   const rawFiles = [...form.getAll("files"), ...form.getAll("file")];
   const items: UploadItem[] = [];
+  let bufferedPdfBytes = 0;
 
   for (const file of rawFiles) {
     if (!(file instanceof File) || file.size === 0) continue;
     const fileName = file.name;
-    const buffer = Buffer.from(await file.arrayBuffer());
     const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(fileName);
     const isZip = /zip/i.test(file.type) || /\.zip$/i.test(fileName);
 
+    if (!isPdf && !isZip) {
+      throw new Error(`不支持的文件类型：${fileName}。请上传 PDF，或上传包含 PDF 的 ZIP。`);
+    }
+
+    assertDirectUploadSize({ fileName, size: file.size, kind: isZip ? "zip" : "pdf" });
     if (isPdf) {
+      assertExtractedPdfSize({ fileName, size: file.size, expandedBytesBefore: bufferedPdfBytes });
+    }
+    const buffer = Buffer.from(await file.arrayBuffer());
+
+    if (isPdf) {
+      bufferedPdfBytes += buffer.byteLength;
       items.push({
         fileName,
         mimeType: file.type || "application/pdf",
         fileSize: file.size,
         buffer,
       });
+      if (items.length > uploadSafetyLimits.maxPdfCount) {
+        throw new Error(`一次最多上传 ${uploadSafetyLimits.maxPdfCount} 篇 PDF。请分批上传，已导入的文献不会重复处理。`);
+      }
       continue;
     }
 
     if (isZip) {
       const zip = new AdmZip(buffer);
-      for (const entry of zip.getEntries()) {
+      const entries = zip.getEntries();
+      assertZipManifestSafe(
+        entries.map((entry) => ({
+          fileName: entry.entryName,
+          size: entry.header.size,
+          compressedSize: entry.header.compressedSize,
+          isDirectory: entry.isDirectory,
+        })),
+      );
+      for (const entry of entries) {
         if (entry.isDirectory || !/\.pdf$/i.test(entry.entryName)) continue;
         const entryBuffer = entry.getData();
+        const safeFileName = entry.entryName.split(/[\\/]/).pop() || path.basename(entry.entryName);
+        assertExtractedPdfSize({ fileName: safeFileName, size: entryBuffer.byteLength, expandedBytesBefore: bufferedPdfBytes });
+        bufferedPdfBytes += entryBuffer.byteLength;
         items.push({
-          fileName: entry.entryName.split(/[\\/]/).pop() || path.basename(entry.entryName),
+          fileName: safeFileName,
           mimeType: "application/pdf",
           fileSize: entryBuffer.byteLength,
           buffer: entryBuffer,
         });
+        if (items.length > uploadSafetyLimits.maxPdfCount) {
+          throw new Error(`一次最多上传 ${uploadSafetyLimits.maxPdfCount} 篇 PDF。请拆分压缩包或分批上传。`);
+        }
       }
       continue;
     }
-
-    throw new Error(`不支持的文件类型：${fileName}。请上传 PDF，或上传包含 PDF 的 ZIP。`);
   }
 
   return items;
 }
 
-async function createSingleUploadPaper(form: FormData, item: UploadItem, total: number, folderId: string, tagNames: string[]) {
+async function createSingleUploadPaper(
+  request: Request,
+  form: FormData,
+  item: UploadItem,
+  total: number,
+  folderId: string,
+  tagNames: string[],
+  reportTask?: UploadTaskReporter,
+) {
+  await reportTask?.({ stage: "saving", message: `正在保存 ${item.fileName}` });
   const storageKey = await createStorageKey(item.fileName);
   await writeFile(storagePathForKey(storageKey), item.buffer);
 
@@ -325,11 +494,15 @@ async function createSingleUploadPaper(form: FormData, item: UploadItem, total: 
   };
 
   try {
+    await reportTask?.({ stage: "extracting", message: `正在提取 ${item.fileName} 的全文和页码` });
     const extracted = await extractPdfText(storageKey);
     const cleanedText = cleanExtractedText(extracted.text);
     const metadataText = extracted.metadataText || extracted.text;
     const quality = withExtractionQuality(assessTextQuality(cleanedText), extracted.extraction);
-    const extractedMetadata = extractMetadataFromText(metadataText, item.fileName);
+    const layoutMetadata = extractMetadataFromText(metadataText, item.fileName);
+    const readableMetadata = extractMetadataFromText(cleanedText, item.fileName);
+    const extractedMetadata = mergeReliableMetadata(layoutMetadata, readableMetadata, quality.usable);
+    extractedMetadata.title = chooseBestMetadataTitle(layoutMetadata.title, readableMetadata.title);
     textQuality = quality;
     textQualityUsable = quality.usable;
     metadata = mergeReliableMetadata(metadata, extractedMetadata, quality.usable);
@@ -348,9 +521,10 @@ async function createSingleUploadPaper(form: FormData, item: UploadItem, total: 
 
       const shouldAutoOcr = formBoolean(form, "autoOcr") ?? process.env.OCR_AUTO_ON_UPLOAD !== "false";
       if (shouldAutoOcr) {
+        await reportTask?.({ stage: "ocr", message: `${item.fileName} 的文字层质量不足，正在识别扫描页` });
         const ocr = await runPdfOcr(storageKey);
         if (ocr.quality.usable) {
-          parsedText = cleanExtractedText(ocr.text);
+          parsedText = cleanReadablePageText(ocr.text);
           pages = ocr.pages
             .map((page) => ({ pageNumber: page.pageNumber, content: page.content.trim() }))
             .filter((page) => page.content.length > 0);
@@ -396,11 +570,33 @@ async function createSingleUploadPaper(form: FormData, item: UploadItem, total: 
     preferFileName: true,
   });
   const titleSource = determineTitleSource({ title, manualTitle, fileName: item.fileName, metadataTitle: metadata.title, textQualityUsable });
+  const metadataYearInspection = inspectPublicationYearIntegrity({
+    year: metadata.year,
+    doi: formString(form, "doi") || metadata.doi,
+    fileName: item.fileName,
+    extractedText: parsedText,
+    pageTexts: pages,
+  });
+  const publicationKind = metadata.publicationKind || inferPublicationKind({ fileName: item.fileName, title, text: String(parsedText || "").slice(0, 8_000) });
+  const metadataJournalInspection = inspectPublicationJournalIntegrity({ journal: metadata.journal, pageTexts: pages });
+  const resolvedJournal =
+    formString(form, "journal") ||
+    (publicationKind === "journal-article"
+      ? (metadataJournalInspection.shouldReplace || metadataJournalInspection.shouldFill ? metadataJournalInspection.candidateJournal : metadata.journal)
+      : null) ||
+    null;
   const journal = sanitizeJournalForPaper({
     title,
     fileName: item.fileName,
-    journal: formString(form, "journal") || metadata.journal || null,
+    journal: resolvedJournal,
   });
+  const resolvedYear = yearValue
+    ? Number(yearValue)
+    : metadataYearInspection.shouldReplace || metadataYearInspection.shouldFill
+      ? metadataYearInspection.candidateYear
+      : metadata.year || null;
+
+  await reportTask?.({ stage: "metadata", message: `正在识别 ${item.fileName} 的题名、作者、期刊和年份` });
 
   const paper = await createPaper(
     {
@@ -408,15 +604,15 @@ async function createSingleUploadPaper(form: FormData, item: UploadItem, total: 
       authors: formString(form, "authors") || metadata.authors || undefined,
       abstract: formString(form, "abstract") || metadata.abstract || null,
       journal,
-      year: yearValue ? Number(yearValue) : metadata.year || null,
-      doi: formString(form, "doi") || metadata.doi || null,
+      year: resolvedYear,
+      doi: formString(form, "doi") || null,
       keywords: formString(form, "keywords") || metadata.keywords || null,
       sourceType: formString(form, "sourceType") || "user_upload",
       sourceUrl: formString(form, "sourceUrl"),
       openAccessUrl: formString(form, "openAccessUrl"),
       externalDatabaseUrl: formString(form, "externalDatabaseUrl"),
       databaseUrl: formString(form, "databaseUrl"),
-      language: formString(form, "language") || "en",
+      language: formString(form, "language") || inferAcademicLanguage(title, metadata.abstract, parsedText),
       status: "processed",
       isCore: formBoolean(form, "isCore") ?? false,
       folderId,
@@ -446,8 +642,10 @@ async function createSingleUploadPaper(form: FormData, item: UploadItem, total: 
   let aiCompleted = false;
   let aiError: string | null = null;
   try {
-    await autoSummarizeAndClassify(paper.id, analysisText, ocrStatus, extractionNote, paper.title, paper.keywords);
+    await reportTask?.({ stage: "ai_analysis", message: `正在精读《${paper.title}》并生成待确认卡片`, paperId: paper.id, resultUrl: `/papers/${paper.id}` });
+    await autoSummarizeAndClassify(request, paper.id, analysisText, ocrStatus, extractionNote, paper.title, paper.keywords);
     aiCompleted = true;
+    await reportTask?.({ stage: "knowledge", message: `正在把《${paper.title}》接入知识网络`, paperId: paper.id, resultUrl: `/papers/${paper.id}` });
   } catch (error) {
     aiError = error instanceof Error ? error.message : "AI 快读失败";
     await recordAiProcessingFailure(paper.id, analysisText, aiError);
@@ -554,7 +752,12 @@ function buildUploadProcessingResult(input: {
   steps: UploadProcessingStep[];
 }): UploadProcessingResult {
   const authorNames = input.paper.authors?.map((item) => item.author.name).filter(Boolean) ?? [];
-  const missingFields = missingPaperMetadataFields(input.paper);
+  const missingFields = missingPaperMetadataFields(input.paper, input.metadata.publicationKind);
+  const publicationKind = input.metadata.publicationKind || inferPublicationKind({
+    fileName: input.paper.fileName,
+    title: input.paper.title,
+    source: input.paper.publisher,
+  });
   const needsReview = missingFields.length > 0 || input.ocrStatus === "needs_ocr" || input.titleSource === "待人工确认" || Boolean(input.aiError);
   const metadataFields = [
     isUsefulMetadataTitle(input.paper.title) ? "题名" : "",
@@ -585,6 +788,7 @@ function buildUploadProcessingResult(input: {
       doi: input.paper.doi || input.metadata.doi,
       keywords: input.paper.keywords || input.metadata.keywords,
       abstract: safeCleanValue(input.paper.abstract || input.metadata.abstract, "", 220) || undefined,
+      publicationKind,
     },
     missingFields,
     steps: [
@@ -592,11 +796,13 @@ function buildUploadProcessingResult(input: {
       buildTextProcessingStep(input),
       {
         id: "metadata",
-        label: "识别题名/作者/期刊",
+        label: publicationKind === "journal-article" ? "识别题名/作者/期刊" : "识别题名/作者/来源",
         status: missingFields.length ? "warning" : "done",
         detail: missingFields.length
           ? `已识别：${metadataFields.join("、") || "题名线索"}；待你确认或补充：${missingFields.join("、")}。题名来源：${input.titleSource}。`
-          : `题名、作者、期刊和年份已识别。题名来源：${input.titleSource}。`,
+          : publicationKind === "journal-article"
+            ? `题名、作者、期刊和年份已识别。题名来源：${input.titleSource}。`
+            : `题名、作者、年份和文献类型已识别；${publicationKind === "dissertation" ? "学位论文不要求填写期刊" : "该类型不强制要求期刊"}。题名来源：${input.titleSource}。`,
       },
       {
         id: "ai",
@@ -653,12 +859,13 @@ function buildTextProcessingStep(input: {
   };
 }
 
-function missingPaperMetadataFields(paper: PaperUploadSummary) {
+function missingPaperMetadataFields(paper: PaperUploadSummary, knownKind?: MetadataGuess["publicationKind"]) {
   const missing: string[] = [];
   const authorNames = paper.authors?.map((item) => item.author.name).filter(Boolean) ?? [];
-  if (!isUsefulMetadataTitle(paper.title)) missing.push("题名");
-  if (!authorNames.length) missing.push("作者");
-  if (!paper.journal) missing.push("期刊");
+  const publicationKind = knownKind || inferPublicationKind({ fileName: paper.fileName, title: paper.title, source: paper.publisher });
+  if (!isUsefulMetadataTitle(paper.title) || isLikelyCorruptedPaperTitle(paper.title)) missing.push("题名");
+  if (!authorNames.length || isLikelyCorruptedAuthorList(authorNames.join("; "))) missing.push("作者");
+  if (!paper.journal && publicationKind === "journal-article") missing.push("期刊");
   if (!paper.year) missing.push("年份");
   if (!paper.abstract) missing.push("摘要");
   return missing;
@@ -768,20 +975,10 @@ async function saveExtractedPages(paperId: string, pages: { pageNumber: number; 
   );
 }
 
-async function autoSummarizeAndClassify(paperId: string, text: string, ocrStatus: string, extractionNote?: string | null, paperTitle?: string | null, keywords?: string | null) {
+async function autoSummarizeAndClassify(request: Request, paperId: string, text: string, ocrStatus: string, extractionNote?: string | null, paperTitle?: string | null, keywords?: string | null) {
   const userId = await getDefaultUserId();
   const workspaceId = await getCurrentWorkspaceId();
-  const [summary, keyInfo] = await Promise.all([
-    aiService.summarizePaper({ text, title: paperTitle || undefined, keywords: keywords || undefined }),
-    aiService.extractKeyInfoFromPaper({ text, title: paperTitle || undefined, keywords: keywords || undefined }),
-  ]);
-
-  await replaceOpenKeyInfoDraft(prisma, {
-    userId,
-    workspaceId,
-    paperId,
-    resultJson: JSON.stringify(keyInfo),
-  });
+  const summary = await aiService.summarizePaper({ text, title: paperTitle || undefined, keywords: keywords || undefined });
 
   await prisma.note.create({
     data: {
@@ -809,6 +1006,7 @@ async function autoSummarizeAndClassify(paperId: string, text: string, ocrStatus
     },
   });
 
+  const { keyInfo } = await regenerateGroundedKeyInfo(request, paperId);
   await createKnowledgeAndEvidenceSuggestions(paperId, userId, workspaceId, text, keyInfo, ocrStatus, paperTitle || undefined, keywords || undefined);
 }
 
@@ -971,9 +1169,8 @@ function formBoolean(form: FormData, key: string) {
 }
 
 function applyPdfTitleHints(metadata: ReturnType<typeof extractMetadataFromText>, metadataTitle?: string, titleGuess?: string) {
-  const sectionTitle = safeCleanValue(titleGuess, "", 180);
-  const pdfInfoTitle = safeCleanValue(metadataTitle, "", 180);
-
-  if (isUsefulMetadataTitle(sectionTitle)) metadata.title = sectionTitle;
-  if (isUsefulMetadataTitle(pdfInfoTitle) && !isUsefulMetadataTitle(metadata.title)) metadata.title = pdfInfoTitle;
+  const sectionTitle = safeCleanValue(titleGuess, "", 260);
+  const pdfInfoTitle = safeCleanValue(metadataTitle, "", 260);
+  const bestTitle = chooseBestMetadataTitle(metadata.title, sectionTitle, pdfInfoTitle);
+  if (bestTitle) metadata.title = bestTitle;
 }

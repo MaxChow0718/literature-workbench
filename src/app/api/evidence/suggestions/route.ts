@@ -4,6 +4,9 @@ import { prisma } from "@/lib/prisma";
 import { aiService } from "@/lib/ai-service";
 import { derivePaperInsights, isReliableInsight, PENDING_REVIEW, UNRELIABLE_FINDING } from "@/lib/paper-insights";
 import { isLikelyMojibake, safeCleanValue } from "@/lib/text-quality";
+import { classifyEvidenceWritingUse, isGenericEvidenceClaimTitle } from "@/lib/evidence-suggestion-policy.mjs";
+import { parseOptionalPaperIds } from "@/lib/paper-selection-request.mjs";
+import { assessClaimEvidenceSupport } from "@/lib/claim-evidence-semantics.mjs";
 
 type EvidenceSuggestionPaper = {
   id: string;
@@ -33,8 +36,17 @@ type EvidencePayload = {
 export async function POST(request: Request) {
   const userId = await getDefaultUserId();
   const workspaceId = await getCurrentWorkspaceId();
-  const body = await request.json().catch(() => ({}));
-  const paperIds = Array.isArray(body.paperIds) ? body.paperIds.map(String).filter(Boolean) : [];
+  let body: Record<string, unknown>;
+  try {
+    const parsed = await request.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid_body");
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return NextResponse.json({ error: "请求格式无效，请重新选择文献后再试。" }, { status: 400 });
+  }
+  const selection = parseOptionalPaperIds(body, { maxItems: 500 });
+  if (!selection.ok) return NextResponse.json({ error: selection.error }, { status: 400 });
+  const paperIds: string[] = selection.paperIds ?? [];
   const requestedLimit = Number(body.limit || 0);
   const batchLimit = paperIds.length ? Math.min(Math.max(paperIds.length, 1), 36) : Math.min(Math.max(requestedLimit || 18, 6), 24);
   const targetCreated = Math.min(Math.max(Number(body.targetCreated || 8), 3), 18);
@@ -48,6 +60,10 @@ export async function POST(request: Request) {
     orderBy: [{ updatedAt: "desc" }],
     take: batchLimit,
   });
+
+  if (selection.supplied && !papers.length) {
+    return NextResponse.json({ error: "没有找到所选文献，请刷新文献库后重新选择。" }, { status: 404 });
+  }
 
   const existing = await prisma.aiSuggestion.findMany({
     where: { userId, type: "evidence_claim", status: "pending" },
@@ -83,14 +99,22 @@ export async function POST(request: Request) {
   let fallbackCount = 0;
   let createdAiCount = 0;
   let createdFallbackCount = 0;
+  let rejectedAiCount = 0;
+  const rejectionReasons = new Map<string, number>();
   const rawAiLimit = body.aiLimit === undefined || body.aiLimit === null ? (paperIds.length ? 6 : 2) : Number(body.aiLimit);
-  let aiBudget = Math.min(Math.max(Number.isFinite(rawAiLimit) ? rawAiLimit : 0, 0), paperIds.length ? 12 : 4);
+  const aiBudget = Math.min(Math.max(Number.isFinite(rawAiLimit) ? rawAiLimit : 0, 0), paperIds.length ? 12 : 4);
+  const aiPayloadsByPaper = await buildAiPayloadMap(papers, aiBudget);
   let skipped = 0;
   for (const paper of papers) {
-    const aiPayloads = aiBudget > 0 ? await buildAiSuggestionPayloads(paper) : [];
+    const rawAiPayloads = aiPayloadsByPaper.get(paper.id) || [];
+    const aiPayloads = rawAiPayloads.filter((payload) => {
+      const issue = payloadDisplayIssue(payload, paper.id);
+      if (issue) rejectionReasons.set(`AI:${issue}`, (rejectionReasons.get(`AI:${issue}`) || 0) + 1);
+      return !issue;
+    });
+    rejectedAiCount += rawAiPayloads.length - aiPayloads.length;
     if (aiPayloads.length) {
       aiEnhancedCount += aiPayloads.length;
-      aiBudget -= 1;
     }
     const fallbackPayload = aiPayloads.length ? null : buildSuggestionPayload(paper);
     const payloads = aiPayloads.length ? aiPayloads : fallbackPayload ? [fallbackPayload] : [];
@@ -100,7 +124,11 @@ export async function POST(request: Request) {
     }
     if (!aiPayloads.length) fallbackCount += payloads.length;
 
-    const displayablePayloads = payloads.filter((payload) => isDisplayablePayload(payload, paper.id));
+    const displayablePayloads = payloads.filter((payload) => {
+      const issue = payloadDisplayIssue(payload, paper.id);
+      if (issue) rejectionReasons.set(`候选:${issue}`, (rejectionReasons.get(`候选:${issue}`) || 0) + 1);
+      return !issue;
+    });
     if (!displayablePayloads.length) {
       skipped += 1;
       continue;
@@ -121,7 +149,7 @@ export async function POST(request: Request) {
           type: "evidence_claim",
           content: JSON.stringify(payload),
           reason:
-            payload.sourceKind === "真实 AI 精读"
+            payload.sourceKind.startsWith("真实 AI 精读")
               ? "真实 AI 已把原文证据概括为候选学术判断；需人工核对语境和页码后进入正式证据链。"
               : "根据已解析文本、摘要、结论字段或用户摘录生成的证据候选，需人工确认后进入正式证据链。",
           sourceText: payload.originalText,
@@ -129,7 +157,7 @@ export async function POST(request: Request) {
         },
         select: { id: true, paperId: true },
       });
-      if (payload.sourceKind === "真实 AI 精读") createdAiCount += 1;
+      if (payload.sourceKind.startsWith("真实 AI 精读")) createdAiCount += 1;
       else createdFallbackCount += 1;
       existingKeys.add(key);
       created.push({
@@ -150,6 +178,8 @@ export async function POST(request: Request) {
     fallbackCount,
     createdAiCount,
     createdFallbackCount,
+    rejectedAiCount,
+    rejectionReasons: Object.fromEntries(rejectionReasons),
     hiddenLowQualityCount: lowQualityIds.length,
     skippedCount: skipped,
     processedCount: papers.length,
@@ -160,6 +190,18 @@ export async function POST(request: Request) {
   });
 }
 
+async function buildAiPayloadMap(papers: EvidenceSuggestionPaper[], limit: number) {
+  const result = new Map<string, EvidencePayload[]>();
+  const selected = papers.slice(0, limit);
+  const concurrency = 3;
+  for (let index = 0; index < selected.length; index += concurrency) {
+    const batch = selected.slice(index, index + concurrency);
+    const payloadGroups = await Promise.all(batch.map((paper) => buildAiSuggestionPayloads(paper)));
+    batch.forEach((paper, paperIndex) => result.set(paper.id, payloadGroups[paperIndex] || []));
+  }
+  return result;
+}
+
 async function buildAiSuggestionPayloads(paper: EvidenceSuggestionPaper): Promise<EvidencePayload[]> {
   if (paper.ocrStatus === "needs_ocr") return [];
   const analysisText = buildEvidenceAnalysisText(paper);
@@ -168,10 +210,31 @@ async function buildAiSuggestionPayloads(paper: EvidenceSuggestionPaper): Promis
   try {
     const result = await aiService.suggestClaims({ text: analysisText.slice(0, 12_000) });
     const claims = Array.isArray(result.claims) ? result.claims : [];
-    return claims
+    const payloads = claims
       .map((claim) => normalizeAiClaimPayload(claim, paper))
       .filter((payload): payload is EvidencePayload => Boolean(payload))
       .slice(0, 3);
+    if (payloads.length) return payloads;
+
+    const candidate = selectBestEvidenceCandidate(paper);
+    if (!candidate) return [];
+    const topic = topicFromTitle(paper.title) || chooseTopic(paper);
+    const interpreted = await aiService.interpretEvidence({
+      originalText: candidate.text,
+      paperTitle: paper.title,
+      researchTopic: topic,
+      writingUse: inferWritingUse(candidate.text),
+    });
+    if (interpreted.fallback || !interpreted.suggestion) return [];
+    const normalized = normalizeAiClaimPayload({
+      title: interpreted.suggestion.title,
+      topic,
+      explanation: interpreted.suggestion.explanationZh,
+      originalText: candidate.text,
+      writingUse: interpreted.suggestion.writingUse,
+      credibilityNote: interpreted.suggestion.credibilityNote,
+    }, paper);
+    return normalized ? [{ ...normalized, sourceKind: `真实 AI 精读（已定位原文：${candidate.sourceKind}）` }] : [];
   } catch {
     return [];
   }
@@ -201,18 +264,21 @@ function normalizeAiClaimPayload(
 ): EvidencePayload | null {
   const originalText = cleanEvidenceText(claim.originalText);
   if (!isUsableEvidenceText(originalText, paper.title)) return null;
+  if (!isGroundedInPaper(originalText, paper)) return null;
 
   const topic = chooseTopic(paper, claim.topic || undefined);
   const title = cleanAiClaimTitle(claim.title, originalText, topic);
   const explanationZh = cleanAiExplanation(claim.explanation, originalText, topic);
   if (!title || !explanationZh) return null;
+  const semanticSupport = assessClaimEvidenceSupport({ claimTitle: title, explanation: explanationZh, originalText, topic });
+  if (!semanticSupport.ok) return null;
 
   return {
     title,
     topic,
     originalText,
     explanationZh,
-    writingUse: normalizeWritingUse(claim.writingUse || inferWritingUse(originalText)),
+    writingUse: normalizeWritingUse(claim.writingUse || inferWritingUse(originalText), originalText),
     sourceKind: "真实 AI 精读",
     credibilityNote: normalizeCredibilityNote(claim.credibilityNote),
   };
@@ -220,6 +286,9 @@ function normalizeAiClaimPayload(
 
 function buildSuggestionPayload(paper: EvidenceSuggestionPaper): EvidencePayload | null {
   if (paper.ocrStatus === "needs_ocr") return null;
+  // English papers need a real AI-produced Chinese judgment. Concatenating a truncated English
+  // title with a Chinese suffix creates unreadable pseudo-claims and is worse than no candidate.
+  if (looksMostlyEnglish(paper.title)) return null;
 
   const insights = derivePaperInsights({
     title: paper.title,
@@ -227,20 +296,8 @@ function buildSuggestionPayload(paper: EvidenceSuggestionPaper): EvidencePayload
     keywords: paper.keywords,
     text: paper.pdfText || paper.extractedText,
   });
-  const topic = chooseTopic(paper, insights.researchTopic);
-  const candidates = [
-    ...(paper.excerpts || []).map((excerpt) => ({ text: excerpt.content, sourceKind: "用户摘录" })),
-    ...extractKeyInfoEvidenceCandidates(paper),
-    { text: paper.quotableStatements, sourceKind: "已提取可引用语句" },
-    { text: paper.mainFindings, sourceKind: "已提取主要结论" },
-    { text: insights.quotableStatements, sourceKind: "自动识别可引用语句" },
-    { text: insights.mainFindings, sourceKind: "自动识别主要结论" },
-  ];
-
-  const best = candidates
-    .map((candidate) => ({ ...candidate, text: cleanEvidenceText(candidate.text) }))
-    .find((candidate) => isUsableEvidenceText(candidate.text, paper.title));
-
+  const topic = topicFromTitle(paper.title) || chooseTopic(paper, insights.researchTopic);
+  const best = selectBestEvidenceCandidate(paper, insights);
   if (!best) return null;
 
   const interpretation = buildLocalEvidenceInterpretation(best.text, topic, best.sourceKind);
@@ -254,6 +311,30 @@ function buildSuggestionPayload(paper: EvidenceSuggestionPaper): EvidencePayload
     sourceKind: best.sourceKind,
     credibilityNote: interpretation.credibilityNote,
   };
+}
+
+function selectBestEvidenceCandidate(
+  paper: EvidenceSuggestionPaper,
+  providedInsights?: ReturnType<typeof derivePaperInsights>,
+) {
+  const insights = providedInsights || derivePaperInsights({
+    title: paper.title,
+    abstract: paper.abstract,
+    keywords: paper.keywords,
+    text: paper.pdfText || paper.extractedText,
+  });
+  const candidates = [
+    ...(paper.excerpts || []).map((excerpt) => ({ text: excerpt.content, sourceKind: "用户摘录" })),
+    ...extractKeyInfoEvidenceCandidates(paper),
+    { text: paper.quotableStatements, sourceKind: "已提取可引用语句" },
+    { text: paper.mainFindings, sourceKind: "已提取主要结论" },
+    { text: insights.quotableStatements, sourceKind: "自动识别可引用语句" },
+    { text: insights.mainFindings, sourceKind: "自动识别主要结论" },
+  ];
+
+  return candidates
+    .map((candidate) => ({ ...candidate, text: cleanEvidenceText(candidate.text) }))
+    .find((candidate) => isUsableEvidenceText(candidate.text, paper.title) && (candidate.sourceKind === "用户摘录" || isGroundedInPaper(candidate.text, paper)));
 }
 
 const keyInfoEvidenceFields = [
@@ -295,13 +376,50 @@ function extractKeyInfoEvidenceCandidates(paper: EvidenceSuggestionPaper) {
 }
 
 function isDisplayablePayload(payload: Partial<EvidencePayload>, paperId?: string) {
-  if (!paperId || !payload.originalText) return false;
-  if (!isUsableEvidenceText(payload.originalText, `${payload.title || ""} ${payload.topic || ""}`)) return false;
-  if (payload.title && (looksLikeBadClaimTitle(payload.title) || looksLikeSameTitle(payload.title, payload.originalText))) return false;
-  if (payload.explanationZh && looksLikeSameTitle(payload.explanationZh, payload.originalText)) return false;
-  if (payload.explanationZh && /系统先把原句概括成一个待确认学术判断：.{90,}原文/.test(payload.explanationZh)) return false;
-  if (payload.title && /具有.{8,80}(优势|潜力|特点|特征).{0,40}(促进|推动|提升|提高)/.test(payload.title)) return false;
-  return true;
+  return !payloadDisplayIssue(payload, paperId);
+}
+
+function payloadDisplayIssue(payload: Partial<EvidencePayload>, paperId?: string) {
+  if (!paperId || !payload.originalText) return "缺少文献或原文";
+  // The evidence language may differ from the AI's Chinese judgment title. Language compatibility
+  // is already checked against the real paper title when the payload is first normalized.
+  if (!isUsableEvidenceText(payload.originalText)) return "原文质量未通过";
+  if (payload.title && looksLikeBadClaimTitle(payload.title)) return "判断标题空泛或异常";
+  if (payload.title && looksLikeSameTitle(payload.title, payload.originalText)) return "判断标题照抄原文";
+  if (payload.explanationZh && looksLikeSameTitle(payload.explanationZh, payload.originalText)) return "解释照抄原文";
+  if (payload.explanationZh && /系统先把原句概括成一个待确认学术判断：.{90,}原文/.test(payload.explanationZh)) return "解释模板过长";
+  if (payload.title && /具有.{8,80}(优势|潜力|特点|特征).{0,40}(促进|推动|提升|提高)/.test(payload.title)) return "判断逻辑空泛";
+  if (payload.title && payload.originalText) {
+    const semanticSupport = assessClaimEvidenceSupport({
+      claimTitle: payload.title,
+      explanation: payload.explanationZh,
+      originalText: payload.originalText,
+      topic: payload.topic,
+    });
+    if (!semanticSupport.ok) return `观点与原文不匹配：${semanticSupport.reason}`;
+  }
+  return "";
+}
+
+function isGroundedInPaper(value: string, paper: EvidenceSuggestionPaper) {
+  const needle = normalizeGroundingText(value);
+  if (needle.length < 16) return false;
+  const corpus = normalizeGroundingText([
+    paper.title,
+    paper.abstract,
+    paper.pdfText,
+    paper.extractedText,
+    ...(paper.excerpts || []).map((excerpt) => excerpt.content),
+  ].filter(Boolean).join("\n"));
+  return corpus.includes(needle);
+}
+
+function normalizeGroundingText(value?: string | null) {
+  return String(value || "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/\u00ad/g, "")
+    .replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
 function chooseTopic(paper: EvidenceSuggestionPaper, derivedTopic?: string | null) {
@@ -324,10 +442,9 @@ function buildLocalEvidenceInterpretation(text: string, topic: string, sourceKin
   const topicLabel = compactTopicLabel(topic, evidence);
   const judgment = deriveEvidenceJudgment(evidence, topicLabel);
   const sourceLabel = sourceKind === "用户摘录" ? "用户摘录" : sourceKind.includes("精读来源句") ? "精读卡片的原文来源句" : "系统已解析正文";
-  const meaning = stripTerminalPunctuation(judgment.meaning);
   return {
     title: judgment.title,
-    explanationZh: `系统先把原句概括成一个待确认学术判断：${meaning}。它来自${sourceLabel}，不是最终论文结论；确认前请回到原文核对页码、语境和作者原意。`,
+    explanationZh: `原文可支持“${stripTerminalPunctuation(judgment.title)}”这一待确认判断。来源为${sourceLabel}；确认前请回到 PDF 核对页码、语境和作者原意。`,
     credibilityNote: `${judgment.confidenceNote} 建议至少补充页码和一条相邻文献证据，再把它写入综述材料。`,
   };
 }
@@ -573,8 +690,10 @@ function cleanAiClaimTitle(value: string | undefined, originalText: string, topi
   const title = safeCleanValue(value, "", 120)
     .replace(/^候选观点[:：]\s*/i, "")
     .replace(/^待确认观点[:：]\s*/i, "")
+    .replace(/采用畜禽粪便(?=$|[，。；：])/g, "施用畜禽粪便")
     .trim();
-  if (title && !looksLikeSameTitle(title, originalText) && !looksLikeBadClaimTitle(title)) return title;
+  const unsupportedNovelty = /填补.{0,24}空白|首次(?:发现|提出|证实|揭示)/.test(title) && !/填补.{0,24}空白|首次(?:发现|提出|证实|揭示)|fill(?:s|ed|ing)?.{0,24}gap|first (?:study|evidence|demonstrat|reveal|propos)/i.test(originalText);
+  if (title && !unsupportedNovelty && !looksLikeSameTitle(title, originalText) && !looksLikeBadClaimTitle(title)) return title;
   const action = hasMitigationSignal(originalText)
     ? "的约束缓解机制"
     : hasCostSavingSignal(originalText)
@@ -583,10 +702,12 @@ function cleanAiClaimTitle(value: string | undefined, originalText: string, topi
     ? "的促进作用"
     : /抑制|阻碍|制约|不利影响|负向影响|削弱|risk|reduce|decrease/i.test(originalText)
       ? "的制约机制"
+      : /研究(?:较少|鲜有|缺乏|缺少)|(?:较少|鲜有|缺乏|缺少)研究|few studies|little is known|remain(?:s)? unclear/i.test(originalText)
+        ? "的研究证据仍不足"
       : /机制|路径|mechanism|pathway/i.test(originalText)
         ? "的作用机制"
-        : "的候选判断";
-  return `${safeCleanValue(topic, "该主题", 40)}${action}`;
+        : "";
+  return action ? `${safeCleanValue(topic, "该主题", 40)}${action}` : "";
 }
 
 function cleanAiExplanation(value: string | undefined, originalText: string, topic: string) {
@@ -602,6 +723,8 @@ function cleanAiExplanation(value: string | undefined, originalText: string, top
 
 function looksLikeBadClaimTitle(value: string) {
   return (
+    isGenericEvidenceClaimTitle(value) ||
+    /[A-Za-z][A-Za-z\s'-]{12,}(?:存在作用机制|具有促进效应|存在制约因素|有待确认的研究发现|可作为方法或数据依据)$/.test(value) ||
     /感谢|致谢|基金|作者简介|通讯作者|参考文献|DOI|页码|关键词|摘要|Abstract|Keywords/i.test(value) ||
     /^(经济|发展|研究|结果|数据)(促进|推动|提升|提高|改善|影响)/.test(value) ||
     value.length < 4 ||
@@ -609,14 +732,8 @@ function looksLikeBadClaimTitle(value: string) {
   );
 }
 
-function normalizeWritingUse(value: string) {
-  const text = safeCleanValue(value, "", 40);
-  if (/引言/.test(text)) return "引言";
-  if (/理论|机制/.test(text)) return "理论机制";
-  if (/方法|数据/.test(text)) return "方法说明";
-  if (/结果|讨论|结论/.test(text)) return "结果讨论";
-  if (/不足|局限|未来|空白/.test(text)) return "研究不足";
-  return "文献综述";
+function normalizeWritingUse(value: string, originalText = "") {
+  return classifyEvidenceWritingUse(safeCleanValue(value, "", 40), originalText);
 }
 
 function normalizeCredibilityNote(value?: string) {
@@ -629,10 +746,7 @@ function normalizeCredibilityNote(value?: string) {
 }
 
 function inferWritingUse(text: string) {
-  if (/机制|作用|影响路径|传导|理论|mechanism/i.test(text)) return "理论机制";
-  if (/方法|模型|数据|样本|回归|DID|PSM|panel|regression/i.test(text)) return "方法说明";
-  if (/结论|发现|结果|表明|启示|建议|finding|result|suggest/i.test(text)) return "讨论部分";
-  return "文献综述";
+  return classifyEvidenceWritingUse("", text);
 }
 
 function cleanEvidenceText(value?: string | number | null) {
@@ -648,6 +762,7 @@ function isUsableEvidenceText(value?: string | null, paperTitle?: string | null)
   const text = cleanEvidenceText(value);
   if (!text || text === PENDING_REVIEW || text.startsWith(UNRELIABLE_FINDING) || /^未可靠识别[:：]/.test(text)) return false;
   if (text.length < 18 || text.length > 280) return false;
+  if (/(?:\.\.\.|…)/.test(text)) return false;
   if (isLikelyMojibake(text) || looksLikeEncodedMojibake(text) || looksLikeEncodedMojibake(paperTitle) || tooNumeric(text)) return false;
   if (!looksCompleteEvidenceSentence(text)) return false;
   if (looksLikeLiteratureReviewCitation(text)) return false;
@@ -662,6 +777,7 @@ function isUsableEvidenceText(value?: string | null, paperTitle?: string | null)
   if (/get-rid-of|reply of|Study\s*&\s*Exploration|Ｓｔｕｄｙ|E-GOVERNMENT|北京工商大学|作者简介|基金项目|DOI|参考文献|journal homepage/i.test(text)) {
     return false;
   }
+  if (/copyright|all rights reserved|creative commons|bona fide use|版权声明|保留所有权利|许可协议/i.test(text)) return false;
   if (/^党的.*报告指出|要致富，?先修路|^近年来[，,]|^随着|^在.*背景下|^本文以.*为例/i.test(text)) return false;
   if (/^10\.\d{4,9}\//i.test(text)) return false;
   return /研究|表明|发现|结果|影响|促进|提高|降低|机制|路径|问题|发展|农民|农业|乡村|数字|find|show|suggest|effect|impact|increase|decrease|promote|improve/i.test(text);

@@ -4,6 +4,9 @@ import { getDefaultUserId } from "@/lib/bootstrap";
 import type { KeyInfo } from "@/lib/ai-service";
 import { canonicalizeKnowledgeCandidate, isUsefulKnowledgeNodeTitle, type KnowledgeCandidate } from "@/lib/knowledge-extraction";
 import { confirmOpenKeyInfoDraft, KeyInfoLifecycleConflict } from "@/lib/key-info-lifecycle.mjs";
+import { selectConfirmedKeyInfoInput } from "@/lib/key-info-confirmation-policy.mjs";
+import { isLikelyMojibake } from "@/lib/text-quality";
+import { recordHumanReview } from "@/lib/task-observability";
 
 type Context = { params: Promise<{ id: string }> };
 type ConfirmedKeyInfo = {
@@ -25,6 +28,16 @@ type ConfirmedKeyInfo = {
   limitations: string | null;
   quotableStatements: string | null;
   relevanceToUser: string | null;
+};
+type ConfirmedEvidenceSource = {
+  field: keyof ConfirmedKeyInfo;
+  label: string;
+  sourceText: string;
+  sourceSection?: string;
+  confidence?: number;
+};
+type KeyInfoWithSources = KeyInfo & {
+  sources?: Record<string, { sourceText?: string; sourceSection?: string; label?: string; confidence?: number; quality?: string }>;
 };
 
 const confirmedKeyInfoLabels: Record<keyof ConfirmedKeyInfo, string> = {
@@ -80,29 +93,35 @@ export async function POST(request: Request, context: Context) {
       userId,
       extractionId,
       prepare(extraction: { resultJson: string }) {
-        const keyInfo = JSON.parse(extraction.resultJson) as KeyInfo;
+        const keyInfo = JSON.parse(extraction.resultJson) as KeyInfoWithSources;
+        const confirmedValue = (field: keyof ConfirmedKeyInfo) => {
+          const selected = selectConfirmedKeyInfoInput(userKeyInfo, keyInfo as Record<string, unknown>, field);
+          return cleanConfirmedKeyInfoValue(field, selected.value, { polish: !selected.fromUser });
+        };
         const confirmedKeyInfo = {
-          researchTopic: cleanConfirmedKeyInfoValue("researchTopic", userKeyInfo.researchTopic ?? keyInfo.researchTopic),
-          researchObject: cleanConfirmedKeyInfoValue("researchObject", userKeyInfo.researchObject ?? keyInfo.researchObject),
-          researchRegion: cleanConfirmedKeyInfoValue("researchRegion", userKeyInfo.researchRegion ?? keyInfo.researchRegion),
-          dataSources: cleanConfirmedKeyInfoValue("dataSources", userKeyInfo.dataSources ?? keyInfo.dataSources),
-          researchMethods: cleanConfirmedKeyInfoValue("researchMethods", userKeyInfo.researchMethods ?? keyInfo.researchMethods),
-          theoreticalBases: cleanConfirmedKeyInfoValue("theoreticalBases", userKeyInfo.theoreticalBases ?? keyInfo.theoreticalBases),
-          coreVariables: cleanConfirmedKeyInfoValue("coreVariables", userKeyInfo.coreVariables ?? keyInfo.coreVariables),
-          researchHypotheses: cleanConfirmedKeyInfoValue("researchHypotheses", userKeyInfo.researchHypotheses ?? keyInfo.researchHypotheses),
-          mainArguments: cleanConfirmedKeyInfoValue("mainArguments", userKeyInfo.mainArguments ?? keyInfo.mainArguments),
-          secondaryArguments: cleanConfirmedKeyInfoValue("secondaryArguments", userKeyInfo.secondaryArguments ?? keyInfo.secondaryArguments),
-          mainFindings: cleanConfirmedKeyInfoValue("mainFindings", userKeyInfo.mainFindings ?? keyInfo.mainFindings),
-          academicContribution: cleanConfirmedKeyInfoValue("academicContribution", userKeyInfo.academicContribution ?? keyInfo.academicContribution),
-          researchGaps: cleanConfirmedKeyInfoValue("researchGaps", userKeyInfo.researchGaps ?? keyInfo.researchGaps),
-          futureDirections: cleanConfirmedKeyInfoValue("futureDirections", userKeyInfo.futureDirections ?? keyInfo.futureDirections),
-          innovations: cleanConfirmedKeyInfoValue("innovations", userKeyInfo.innovations ?? keyInfo.innovations),
-          limitations: cleanConfirmedKeyInfoValue("limitations", userKeyInfo.limitations ?? keyInfo.limitations),
-          quotableStatements: cleanConfirmedKeyInfoValue("quotableStatements", userKeyInfo.quotableStatements ?? keyInfo.quotableStatements),
-          relevanceToUser: cleanConfirmedKeyInfoValue("relevanceToUser", userKeyInfo.relevanceToUser ?? keyInfo.relevanceToUser),
+          researchTopic: confirmedValue("researchTopic"),
+          researchObject: confirmedValue("researchObject"),
+          researchRegion: confirmedValue("researchRegion"),
+          dataSources: confirmedValue("dataSources"),
+          researchMethods: confirmedValue("researchMethods"),
+          theoreticalBases: confirmedValue("theoreticalBases"),
+          coreVariables: confirmedValue("coreVariables"),
+          researchHypotheses: confirmedValue("researchHypotheses"),
+          mainArguments: confirmedValue("mainArguments"),
+          secondaryArguments: confirmedValue("secondaryArguments"),
+          mainFindings: confirmedValue("mainFindings"),
+          academicContribution: confirmedValue("academicContribution"),
+          researchGaps: confirmedValue("researchGaps"),
+          futureDirections: confirmedValue("futureDirections"),
+          innovations: confirmedValue("innovations"),
+          limitations: confirmedValue("limitations"),
+          quotableStatements: confirmedValue("quotableStatements"),
+          relevanceToUser: confirmedValue("relevanceToUser"),
         };
         return {
           confirmedKeyInfo,
+          reviewMetrics: buildKeyInfoReviewMetrics(userKeyInfo, keyInfo, confirmedKeyInfo),
+          confirmedEvidenceSource: selectConfirmedEvidenceSource(keyInfo, confirmedKeyInfo),
           filteredFields: buildFilteredKeyInfoMessages(userKeyInfo, keyInfo, confirmedKeyInfo),
           polishedFields: buildPolishedKeyInfoMessages(userKeyInfo, keyInfo, confirmedKeyInfo),
           paperData: {
@@ -136,7 +155,7 @@ export async function POST(request: Request, context: Context) {
   }
 
   const { paper, prepared } = confirmation;
-  const { confirmedKeyInfo, filteredFields, polishedFields } = prepared;
+  const { confirmedKeyInfo, reviewMetrics, confirmedEvidenceSource, filteredFields, polishedFields } = prepared;
 
   const networkUpdates = await syncConfirmedKeyInfoToKnowledgeNetwork({
     userId,
@@ -150,6 +169,20 @@ export async function POST(request: Request, context: Context) {
     workspaceId: paper.workspaceId,
     paperId: id,
     keyInfo: confirmedKeyInfo,
+    source: confirmedEvidenceSource,
+  });
+  await recordHumanReview({
+    taskType: "paper_close_reading_review",
+    userId,
+    workspaceId: paper.workspaceId,
+    paperId: id,
+    reviewedItems: reviewMetrics.reviewedItems,
+    corrections: reviewMetrics.corrections,
+    metadata: {
+      extractionId: confirmation.extraction.id,
+      acceptedFields: reviewMetrics.acceptedFields,
+      correctedFields: reviewMetrics.correctedFields,
+    },
   });
 
   return NextResponse.json({
@@ -165,6 +198,35 @@ export async function POST(request: Request, context: Context) {
   });
 }
 
+function buildKeyInfoReviewMetrics(
+  userKeyInfo: Record<string, unknown>,
+  keyInfo: KeyInfo,
+  confirmed: ConfirmedKeyInfo,
+) {
+  const reviewedFields: string[] = [];
+  const correctedFields: string[] = [];
+  for (const field of Object.keys(confirmedKeyInfoLabels) as Array<keyof ConfirmedKeyInfo>) {
+    const suggestion = cleanConfirmedValue((keyInfo as Record<string, unknown>)[field]);
+    const userProvided = Object.prototype.hasOwnProperty.call(userKeyInfo, field);
+    const userValue = cleanConfirmedValue(userKeyInfo[field]);
+    const savedValue = confirmed[field];
+    if (suggestion || userProvided || savedValue) reviewedFields.push(field);
+    if (
+      userProvided &&
+      suggestion &&
+      normalizeConfirmedComparisonText(userValue || "") !== normalizeConfirmedComparisonText(suggestion)
+    ) {
+      correctedFields.push(field);
+    }
+  }
+  return {
+    reviewedItems: reviewedFields.length,
+    corrections: correctedFields.length,
+    acceptedFields: reviewedFields.filter((field) => !correctedFields.includes(field)),
+    correctedFields,
+  };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -175,10 +237,10 @@ function cleanConfirmedValue(value: unknown) {
   return text || null;
 }
 
-function cleanConfirmedKeyInfoValue(field: keyof ConfirmedKeyInfo, value: unknown) {
+function cleanConfirmedKeyInfoValue(field: keyof ConfirmedKeyInfo, value: unknown, options: { polish?: boolean } = {}) {
   const text = cleanConfirmedValue(value);
   if (!text) return null;
-  const polished = polishConfirmedKeyInfoValue(field, text);
+  const polished = options.polish === false ? text : polishConfirmedKeyInfoValue(field, text);
   const candidate = polished || text;
   if (looksLikeInvalidConfirmedKeyInfo(candidate)) return null;
   if (looksLikeUnusableConfirmedJudgment(field, candidate)) return null;
@@ -519,6 +581,7 @@ function stripConfirmedJudgmentPrefix(value: string) {
 }
 
 function looksLikeInvalidConfirmedKeyInfo(text: string) {
+  if (isLikelyMojibake(text)) return true;
   if (/^(Part|Section)\s+\d+\s+(describes|presents|introduces|reports|is\b)/i.test(text)) return true;
   if (/^Literature gaps\b|Thus far,\s+the research findings have concentrated/i.test(text)) return true;
   if (/锟|鑷|鎰|闂|绯|鐮|涓|鍏|鍙|瀛|浣|骞|鏈|熷|瑙|栫|灞|闄|缁|€|鈥/.test(text)) return true;
@@ -825,7 +888,10 @@ function cleanKnowledgeTitleCandidate(value: string) {
 }
 
 function shortFindingTitle(value: string | null) {
-  const text = String(value || "").replace(/\s+/g, " ").trim();
+  const text = String(value || "")
+    .replace(/\s+/g, " ")
+    .replace(/^(作者的核心观点可概括为|本文的可靠结论可概括为|可作为次要观点或机制线索的是|可能的学术贡献是|可记录的研究空白是|后续可发展方向是)[:：]\s*/i, "")
+    .trim();
   if (!text || text.length > 42) return null;
   return text;
 }
@@ -844,8 +910,9 @@ async function createEvidenceSuggestionFromConfirmedKeyInfo(input: {
   workspaceId: string | null;
   paperId: string;
   keyInfo: ConfirmedKeyInfo;
+  source?: ConfirmedEvidenceSource | null;
 }) {
-  const originalText = firstUsableEvidenceText(input.keyInfo.quotableStatements, input.keyInfo.mainArguments, input.keyInfo.mainFindings, input.keyInfo.researchGaps);
+  const originalText = cleanConfirmedSourceText(input.source?.sourceText);
   if (!originalText) return 0;
 
   const existing = await prisma.aiSuggestion.findFirst({
@@ -869,9 +936,10 @@ async function createEvidenceSuggestionFromConfirmedKeyInfo(input: {
         title: makeEvidenceSuggestionTitle(input.keyInfo),
         topic: input.keyInfo.researchTopic || "待命名主题",
         originalText,
-        explanationZh: input.keyInfo.relevanceToUser || "来自已确认关键字段。加入正式证据链前，请回到原文核对语境和页码。",
+        explanationZh: evidenceSuggestionExplanation(input.keyInfo, input.source?.field),
         writingUse: "文献综述",
-        sourceKind: "已确认关键字段",
+        sourceKind: input.source?.label || "已确认关键字段的原文证据",
+        credibilityNote: `来源定位：${input.source?.sourceSection || "页码待核"}；置信度 ${Math.round((input.source?.confidence || 0) * 100)}%。用户已确认学术判断，但仍需核对 PDF 页码和完整语境。`,
       }),
       reason: "根据用户确认的关键字段生成证据链候选，等待用户在证据链页确认。",
       sourceText: originalText,
@@ -881,12 +949,39 @@ async function createEvidenceSuggestionFromConfirmedKeyInfo(input: {
   return 1;
 }
 
-function firstUsableEvidenceText(...values: Array<string | null>) {
-  for (const value of values) {
-    const text = String(value || "").replace(/\s+/g, " ").trim();
-    if (text.length >= 18 && text.length <= 320 && !/未识别|待确认|文本质量不足|需要 OCR/.test(text)) return text;
+function selectConfirmedEvidenceSource(keyInfo: KeyInfoWithSources, confirmed: ConfirmedKeyInfo): ConfirmedEvidenceSource | null {
+  const preferredFields: Array<keyof ConfirmedKeyInfo> = ["mainArguments", "mainFindings", "researchGaps", "academicContribution", "quotableStatements"];
+  for (const field of preferredFields) {
+    if (!confirmed[field]) continue;
+    const source = keyInfo.sources?.[field];
+    const sourceText = cleanConfirmedSourceText(source?.sourceText);
+    if (!sourceText) continue;
+    if (source?.quality && /缺失|不可用|低|unusable/i.test(source.quality)) continue;
+    if (typeof source?.confidence === "number" && source.confidence < 0.5) continue;
+    return {
+      field,
+      label: source?.label || confirmedKeyInfoLabels[field],
+      sourceText,
+      sourceSection: source?.sourceSection,
+      confidence: source?.confidence,
+    };
   }
-  return "";
+  return null;
+}
+
+function cleanConfirmedSourceText(value?: string | null) {
+  const text = String(value || "").replace(/\s+/g, " ").trim();
+  if (text.length < 24 || text.length > 900) return "";
+  if (/未识别|待确认|文本质量不足|需要 OCR|作者简介|基金项目|参考文献|致谢|[�]{2,}/i.test(text)) return "";
+  return text;
+}
+
+function evidenceSuggestionExplanation(keyInfo: ConfirmedKeyInfo, sourceField?: keyof ConfirmedKeyInfo) {
+  if (sourceField === "researchGaps" && keyInfo.researchGaps) return `该原文用于支撑已确认的研究空白判断：${keyInfo.researchGaps}`;
+  if (sourceField === "academicContribution" && keyInfo.academicContribution) return `该原文用于支撑已确认的学术贡献判断：${keyInfo.academicContribution}`;
+  if (keyInfo.mainArguments) return `该原文用于支撑已确认的核心观点：${keyInfo.mainArguments}`;
+  if (keyInfo.mainFindings) return `该原文用于支撑已确认的主要结论：${keyInfo.mainFindings}`;
+  return keyInfo.relevanceToUser || "该原文来自已确认关键字段；加入正式证据链前仍需核对语境和页码。";
 }
 
 function makeEvidenceSuggestionTitle(keyInfo: ConfirmedKeyInfo) {

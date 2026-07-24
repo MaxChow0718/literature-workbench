@@ -31,7 +31,7 @@ export function PdfPageViewer({ sourceUrl, title, pageNumber, heightClass = "h-[
   const [hostWidth, setHostWidth] = useState(0);
   const [status, setStatus] = useState("正在加载 PDF 页面...");
   const [failed, setFailed] = useState(false);
-  const [useNativePreview, setUseNativePreview] = useState(false);
+  const [useNativePreview, setUseNativePreview] = useState(true);
   const [nativePreviewLoadedUrl, setNativePreviewLoadedUrl] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -51,12 +51,16 @@ export function PdfPageViewer({ sourceUrl, title, pageNumber, heightClass = "h-[
     let loadingTask: PdfLoadingTask | null = null;
     let renderTask: { cancel?: () => void; promise?: Promise<unknown> } | null = null;
     let textLayer: PdfTextLayer | null = null;
-    const renderTimeout = window.setTimeout(() => {
-      if (!cancelled) {
-        setFailed(true);
-        setStatus("PDF 文字层渲染超过 12 秒，已切换到浏览器原生预览。若预览区空白，请点“新标签打开”或“下载 PDF”核对原文。");
-      }
-    }, 12_000);
+    let renderTimeout = 0;
+
+    function rejectAfterTimeout(message: string) {
+      return new Promise<never>((_, reject) => {
+        renderTimeout = window.setTimeout(() => {
+          renderTask?.cancel?.();
+          reject(new Error(message));
+        }, 10_000);
+      });
+    }
 
     async function renderPage() {
       try {
@@ -85,8 +89,7 @@ export function PdfPageViewer({ sourceUrl, title, pageNumber, heightClass = "h-[
         const viewport = page.getViewport({ scale });
         const canvas = canvasRef.current;
         const textLayerElement = textLayerRef.current;
-        const context = canvas?.getContext("2d");
-        if (!canvas || !context || !textLayerElement) return;
+        if (!canvas || !textLayerElement) return;
 
         const outputScale = window.devicePixelRatio || 1;
         canvas.width = Math.floor(viewport.width * outputScale);
@@ -99,11 +102,12 @@ export function PdfPageViewer({ sourceUrl, title, pageNumber, heightClass = "h-[
 
         renderTask = page.render({
           canvas,
-          canvasContext: context,
           viewport,
           transform: outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : undefined,
         });
-        await renderTask.promise;
+        if (!renderTask.promise) throw new Error("PDF 页面没有返回可等待的渲染任务。");
+        await Promise.race([renderTask.promise, rejectAfterTimeout("PDF 文字层渲染超过 10 秒。")]);
+        window.clearTimeout(renderTimeout);
         if (cancelled) return;
 
         const textContent = await page.getTextContent();
@@ -120,14 +124,14 @@ export function PdfPageViewer({ sourceUrl, title, pageNumber, heightClass = "h-[
           setStatus(`PDF 文字层渲染失败，已切换到浏览器原生预览。原因：${formatPdfRenderError(error)}`);
         }
       } finally {
-        window.clearTimeout(renderTimeout);
+        if (renderTimeout) window.clearTimeout(renderTimeout);
       }
     }
 
     void renderPage();
     return () => {
       cancelled = true;
-      window.clearTimeout(renderTimeout);
+      if (renderTimeout) window.clearTimeout(renderTimeout);
       renderTask?.cancel?.();
       textLayer?.cancel?.();
       void loadingTask?.destroy?.();
@@ -142,10 +146,15 @@ export function PdfPageViewer({ sourceUrl, title, pageNumber, heightClass = "h-[
   const nativeUrl = `${sourceUrl}#page=${pageNumber || 1}`;
   const shouldShowNativePreview = failed || useNativePreview;
   const nativePreviewLoaded = nativePreviewLoadedUrl === nativeUrl;
+  const visibleStatus = shouldShowNativePreview
+    ? nativePreviewLoaded
+      ? `PDF 原文已加载，当前定位第 ${pageNumber || 1} 页。`
+      : `浏览器原生 PDF 预览 · 第 ${pageNumber || 1} 页`
+    : status;
 
   const toolbar = (
     <div className="mb-2 flex flex-col gap-2 rounded-md border border-[#d9ded7] bg-white px-3 py-2 text-xs text-[#667085] sm:flex-row sm:items-center sm:justify-between">
-      <span className="min-w-0 flex-1 leading-5">{status}</span>
+      <span className="min-w-0 flex-1 leading-5">{visibleStatus}</span>
       <div className="flex flex-wrap gap-2">
         <button
           type="button"
@@ -187,7 +196,15 @@ export function PdfPageViewer({ sourceUrl, title, pageNumber, heightClass = "h-[
           <span className="ml-2 text-[#475467]">{nativePreviewLoaded ? "浏览器已返回预览页面。" : "正在等待浏览器加载预览页面。"}</span>
         </div>
         <div className="min-h-[520px] flex-1 overflow-hidden rounded-md border border-[#d9ded7] bg-white">
-          <iframe title={title} src={nativeUrl} className="h-full w-full bg-[#f1f3ef]" onLoad={() => setNativePreviewLoadedUrl(nativeUrl)} />
+          <iframe
+            title={title}
+            src={nativeUrl}
+            className="h-full w-full bg-[#f1f3ef]"
+            onLoad={() => {
+              setNativePreviewLoadedUrl(nativeUrl);
+              setStatus(`PDF 原文已加载，当前定位第 ${pageNumber || 1} 页。`);
+            }}
+          />
         </div>
       </div>
     );

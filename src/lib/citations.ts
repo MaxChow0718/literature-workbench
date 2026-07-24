@@ -18,40 +18,8 @@ function authors(paper: CitationPaper) {
   return paper.authors?.map((item) => item.author.name).filter(Boolean) ?? [];
 }
 
-function joinAuthors(names: string[], style: "apa" | "plain" | "gb" = "plain") {
-  if (!names.length) return "Unknown author";
-  if (style === "apa") {
-    return names.length > 1 ? `${names.slice(0, -1).join(", ")} & ${names.at(-1)}` : names[0];
-  }
-  if (style === "gb") return names.join(", ");
-  return names.join(", ");
-}
-
-function clean(parts: (string | null | undefined)[]) {
-  return parts.filter(Boolean).join(" ");
-}
-
 export function formatCitation(paper: CitationPaper, style: string) {
-  const names = authors(paper);
-  const year = paper.year ?? "n.d.";
-  const journal = paper.journal ?? "";
-  const volumeIssue = paper.volume ? `${paper.volume}${paper.issue ? `(${paper.issue})` : ""}` : "";
-  const pages = paper.pages ? `, ${paper.pages}` : "";
-  const doi = paper.doi ? ` https://doi.org/${paper.doi.replace(/^https?:\/\/doi.org\//, "")}` : "";
-
-  switch (style.toLowerCase()) {
-    case "apa":
-      return clean([`${joinAuthors(names, "apa")} (${year}).`, `${paper.title}.`, journal ? `${journal},` : "", volumeIssue ? `${volumeIssue}${pages}.` : "", doi]).trim();
-    case "mla":
-      return clean([`${joinAuthors(names)}.`, `"${paper.title}."`, journal ? `${journal},` : "", `${year}${pages ? pages : ""}.`, doi || paper.url]).trim();
-    case "chicago":
-      return clean([`${joinAuthors(names)}.`, `${year}.`, `"${paper.title}."`, journal ? `${journal}` : "", volumeIssue ? `${volumeIssue}${pages}.` : "", doi || paper.url]).trim();
-    case "gbt7714":
-    case "gb/t 7714":
-      return clean([`${joinAuthors(names, "gb")}.`, `${paper.title}[J].`, journal ? `${journal},` : "", `${year}${paper.volume ? `, ${paper.volume}` : ""}${paper.issue ? `(${paper.issue})` : ""}${paper.pages ? `: ${paper.pages}` : ""}.`, paper.doi ? `DOI:${paper.doi}.` : ""]).trim();
-    default:
-      return formatCitation(paper, "apa");
-  }
+  return formatCitationRecord(paper, authors(paper), style);
 }
 
 export function citationCompleteness(paper: CitationPaper) {
@@ -100,6 +68,7 @@ export function paperToBibTex(paper: CitationPaper) {
 }
 
 export function paperToRis(paper: CitationPaper) {
+  const pageRange = splitPageRange(paper.pages);
   const lines = [
     "TY  - JOUR",
     `TI  - ${paper.title}`,
@@ -108,8 +77,9 @@ export function paperToRis(paper: CitationPaper) {
     paper.journal ? `JO  - ${paper.journal}` : "",
     paper.volume ? `VL  - ${paper.volume}` : "",
     paper.issue ? `IS  - ${paper.issue}` : "",
-    paper.pages ? `SP  - ${paper.pages}` : "",
-    paper.doi ? `DO  - ${paper.doi}` : "",
+    pageRange.start ? `SP  - ${pageRange.start}` : "",
+    pageRange.end ? `EP  - ${pageRange.end}` : "",
+    paper.doi ? `DO  - ${normalizeCitationDoi(paper.doi)}` : "",
     paper.url ? `UR  - ${paper.url}` : "",
     paper.abstract ? `AB  - ${paper.abstract}` : "",
     paper.keywords ? `KW  - ${paper.keywords}` : "",
@@ -121,3 +91,4 @@ export function paperToRis(paper: CitationPaper) {
 function escapeBibTexValue(value: string) {
   return value.replace(/[{}]/g, "");
 }
+import { formatCitationRecord, normalizeCitationDoi, splitPageRange } from "@/lib/citation-format.mjs";
