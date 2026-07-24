@@ -1,17 +1,17 @@
-export function sanitizeStandaloneServerSource(source, projectRoot) {
+export function sanitizeStandaloneText(source, projectRoot) {
   let content = String(source);
-  const roots = new Set([
+  const rootVariants = new Set([
     String(projectRoot),
     String(projectRoot).replaceAll("\\", "/"),
+    String(projectRoot).replaceAll("\\", "\\\\"),
   ]);
   let replacements = 0;
 
-  for (const root of roots) {
-    if (!root) continue;
-    const serialized = JSON.stringify(root);
-    const occurrences = content.split(serialized).length - 1;
+  for (const rootVariant of rootVariants) {
+    if (!rootVariant) continue;
+    const occurrences = content.split(rootVariant).length - 1;
     if (!occurrences) continue;
-    content = content.replaceAll(serialized, JSON.stringify("."));
+    content = content.replaceAll(rootVariant, ".");
     replacements += occurrences;
   }
 

@@ -2,7 +2,7 @@ import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promi
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import nextEnv from "@next/env";
-import { containsStandaloneIdentityPath, sanitizeStandaloneServerSource } from "./standalone-safety.mjs";
+import { containsStandaloneIdentityPath, sanitizeStandaloneText } from "./standalone-safety.mjs";
 
 const { loadEnvConfig } = nextEnv;
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -32,13 +32,6 @@ if (await exists(publicSource)) {
   await cp(publicSource, publicTarget, { recursive: true, force: true });
 }
 
-const standaloneServer = path.join(standaloneRoot, "server.js");
-const serverSource = await readFile(standaloneServer, "utf8");
-const sanitizedServer = sanitizeStandaloneServerSource(serverSource, projectRoot);
-if (sanitizedServer.content !== serverSource) {
-  await writeFile(standaloneServer, sanitizedServer.content, "utf8");
-}
-
 const files = await walkFiles(standaloneRoot);
 const forbidden = files.filter((file) => isForbiddenDeploymentFile(path.relative(standaloneRoot, file).replaceAll("\\", "/")));
 if (forbidden.length) {
@@ -53,13 +46,21 @@ const secrets = envKeys
 const textFiles = files.filter(isTextDeploymentFile);
 const leaked = [];
 const identityLeaks = [];
+let sanitizedPathOccurrences = 0;
 for (const file of textFiles) {
-  const content = await readFile(file);
-  if (containsStandaloneIdentityPath(content.toString("utf8"), projectRoot)) {
+  const originalContent = await readFile(file, "utf8");
+  const sanitized = sanitizeStandaloneText(originalContent, projectRoot);
+  if (sanitized.content !== originalContent) {
+    await writeFile(file, sanitized.content, "utf8");
+    sanitizedPathOccurrences += sanitized.replacements;
+  }
+  if (containsStandaloneIdentityPath(sanitized.content, projectRoot)) {
     identityLeaks.push(path.relative(standaloneRoot, file));
   }
   for (const secret of secrets) {
-    if (content.includes(Buffer.from(secret.value))) leaked.push({ key: secret.key, file: path.relative(standaloneRoot, file) });
+    if (Buffer.from(sanitized.content).includes(Buffer.from(secret.value))) {
+      leaked.push({ key: secret.key, file: path.relative(standaloneRoot, file) });
+    }
   }
 }
 if (identityLeaks.length) {
@@ -78,7 +79,7 @@ console.log(
       protectedFiles: 0,
       embeddedRuntimeSecrets: 0,
       embeddedLocalIdentityPaths: 0,
-      sanitizedServerPaths: sanitizedServer.replacements,
+      sanitizedLocalPathOccurrences: sanitizedPathOccurrences,
     },
     null,
     2,
